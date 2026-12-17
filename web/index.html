@@ -9,12 +9,15 @@
       (function () {
         try {
           var saved = localStorage.getItem("115deck.theme");
-          var theme =
-            saved === "dark" || saved === "light"
-              ? saved
-              : window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
+          var theme;
+          if (saved === "dark" || saved === "light") {
+            theme = saved;
+          } else {
+            theme =
+              window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
                 ? "dark"
                 : "light";
+          }
           document.documentElement.setAttribute("data-theme", theme);
         } catch (_err) {
           document.documentElement.setAttribute("data-theme", "light");
