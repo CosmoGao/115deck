@@ -1,0 +1,104 @@
+package provider
+
+import (
+	"errors"
+	"fmt"
+	"time"
+)
+
+var (
+	// ErrAuthExpired 表示访问令牌或 Cookie 凭据已失效，需要重新授权。
+	ErrAuthExpired = errors.New("115 authentication expired")
+	// ErrRateLimited 表示触发 HTTP 405/429 或业务频率限制。
+	ErrRateLimited = errors.New("115 rate limited")
+	// ErrCaptchaRequired 表示账号触发风控验证码或安全验证。
+	ErrCaptchaRequired = errors.New("115 captcha verification required")
+	// ErrOpenAPIUnavailable 表示 115 开放平台服务暂不可用、维护中或网络超时。
+	ErrOpenAPIUnavailable = errors.New("115 openapi service unavailable")
+	// ErrNameConflict 表示远端目标目录已存在同名文件或目录。
+	ErrNameConflict = errors.New("115 target name conflict")
+	// ErrInvalidName 表示文件名或目录名不符合 115 命名规则。
+	ErrInvalidName = errors.New("115 invalid file or directory name")
+	// ErrChannelNotConfigured 表示所请求的认证通道尚未配置。
+	ErrChannelNotConfigured = errors.New("115 provider channel is not configured")
+	// ErrFallbackDisabled 表示 OpenAPI 不可用但账号未开启 Cookie 自动降级。
+	ErrFallbackDisabled = errors.New("cookie fallback is disabled for account")
+	// ErrNotFound 表示远端目录或文件不存在。
+	ErrNotFound = errors.New("115 remote object not found")
+)
+
+// APIError 封装 115 上游协议返回的标准化错误，同时保留 HTTP 状态码与业务码用于排障。
+// 注意：Message 中严禁包含 Cookie、AccessToken、RefreshToken 等敏感字段。
+type APIError struct {
+	Sentinel   error
+	Channel    ChannelType
+	Operation  string
+	HTTPStatus int
+	Code       int64
+	Message    string
+	RetryAfter time.Duration
+	Cause      error
+}
+
+func (e *APIError) Error() string {
+	base := "115 api error"
+	if e.Sentinel != nil {
+		base = e.Sentinel.Error()
+	}
+	if e.Message != "" {
+		return fmt.Sprintf("%s (channel=%s op=%s http=%d code=%d msg=%s)",
+			base, e.Channel, e.Operation, e.HTTPStatus, e.Code, e.Message)
+	}
+	if e.Cause != nil {
+		return fmt.Sprintf("%s (channel=%s op=%s http=%d code=%d): %v",
+			base, e.Channel, e.Operation, e.HTTPStatus, e.Code, e.Cause)
+	}
+	return fmt.Sprintf("%s (channel=%s op=%s http=%d code=%d)",
+		base, e.Channel, e.Operation, e.HTTPStatus, e.Code)
+}
+
+func (e *APIError) Unwrap() error {
+	if e.Sentinel != nil {
+		return e.Sentinel
+	}
+	return e.Cause
+}
+
+// Is 支持 errors.Is 同时匹配 Sentinel 与底层 Cause。
+func (e *APIError) Is(target error) bool {
+	if e == nil {
+		return false
+	}
+	if e.Sentinel != nil && errors.Is(e.Sentinel, target) {
+		return true
+	}
+	if e.Cause != nil && errors.Is(e.Cause, target) {
+		return true
+	}
+	return false
+}
+
+// IsAuthExpired 判断错误是否属于认证失效。
+func IsAuthExpired(err error) bool {
+	return errors.Is(err, ErrAuthExpired)
+}
+
+// IsRateLimited 判断错误是否属于限流。
+func IsRateLimited(err error) bool {
+	return errors.Is(err, ErrRateLimited)
+}
+
+// IsCaptchaRequired 判断错误是否属于验证码风控。
+func IsCaptchaRequired(err error) bool {
+	return errors.Is(err, ErrCaptchaRequired)
+}
+
+// IsOpenAPIUnavailable 判断错误是否属于 OpenAPI 不可用。
+func IsOpenAPIUnavailable(err error) bool {
+	return errors.Is(err, ErrOpenAPIUnavailable)
+}
+
+// IsRiskTrigger 判断错误是否应立即触发全局单账号风控熔断。
+func IsRiskTrigger(err error) bool {
+	return IsRateLimited(err) || IsCaptchaRequired(err)
+}
