@@ -118,10 +118,11 @@ def find_go_license_files(mod_dir: Path) -> list[Path]:
     return candidates
 
 
-def check_go_modules() -> tuple[int, list[str]]:
+def check_go_modules() -> tuple[int, list[str], list[tuple[str, str]]]:
     errors: list[str] = []
+    inventory: list[tuple[str, str]] = []
     if not (ROOT / "go.mod").exists():
-        return 0, ["go.mod not found"]
+        return 0, ["go.mod not found"], []
 
     subprocess.run(["go", "mod", "download"], cwd=ROOT, check=True)
     proc = subprocess.run(
@@ -151,6 +152,7 @@ def check_go_modules() -> tuple[int, list[str]]:
             continue
         path = mod.get("Path", "")
         version = mod.get("Version", "")
+        inventory.append((path, version))
         mod_dir = mod.get("Dir", "")
         if not mod_dir and path and version:
             dl = subprocess.run(
@@ -190,7 +192,7 @@ def check_go_modules() -> tuple[int, list[str]]:
         elif not detected:
             errors.append(f"[Go] {path}@{version}: unrecognized license in {[f.name for f in lic_files]} (UNKNOWN)")
 
-    return checked, errors
+    return checked, errors, inventory
 
 
 def tokenize_spdx(expr: str) -> list[str]:
@@ -269,25 +271,30 @@ def is_npm_dev_toolchain_exception(pkg_key: str, meta: dict, lic: str) -> bool:
     return False
 
 
-def check_npm_packages() -> tuple[int, int, list[str], list[str]]:
+def check_npm_packages() -> tuple[int, int, int, list[str], list[str], list[tuple[str, str]]]:
     errors: list[str] = []
     dev_exceptions_used: list[str] = []
+    inventory: list[tuple[str, str]] = []
     lock_path = ROOT / "web" / "package-lock.json"
     if not lock_path.exists():
-        return 0, 0, ["web/package-lock.json not found"], []
+        return 0, 0, 0, ["web/package-lock.json not found"], [], []
 
     data = json.loads(lock_path.read_text(encoding="utf-8"))
     packages = data.get("packages", {})
     if not isinstance(packages, dict):
-        return 0, 0, ["web/package-lock.json missing 'packages' map (lockfileVersion 2/3 required)"], []
+        return 0, 0, 0, ["web/package-lock.json missing 'packages' map (lockfileVersion 2/3 required)"], [], []
 
     runtime_checked = 0
     dev_checked = 0
+    license_files_scanned = 0
     for pkg_key, meta in sorted(packages.items()):
         if pkg_key == "":
             continue
         if not isinstance(meta, dict):
             continue
+        pkg_name = pkg_key.split("node_modules/")[-1]
+        pkg_ver = str(meta.get("version", ""))
+        inventory.append((pkg_name, pkg_ver))
         if meta.get("dev") is True:
             dev_checked += 1
         else:
@@ -309,27 +316,71 @@ def check_npm_packages() -> tuple[int, int, list[str], list[str]]:
                     lic = " OR ".join(t for t in types if t)
 
         if not lic or not isinstance(lic, str):
-            errors.append(f"[npm] {pkg_key}@{meta.get('version', '?')}: missing/UNKNOWN license")
+            errors.append(f"[npm] {pkg_key}@{pkg_ver or '?'}: missing/UNKNOWN license")
             continue
 
+        is_dev_exc = False
         ok, detail = evaluate_spdx_expression(lic)
         if not ok:
             if is_npm_dev_toolchain_exception(pkg_key, meta, lic.strip()):
-                dev_exceptions_used.append(f"{pkg_key.split('node_modules/')[-1]}@{meta.get('version', '?')} ({lic.strip()})")
+                is_dev_exc = True
+                dev_exceptions_used.append(f"{pkg_name}@{pkg_ver or '?'} ({lic.strip()})")
+            else:
+                errors.append(f"[npm] {pkg_key}@{pkg_ver or '?'}: disallowed license {lic!r} ({detail})")
                 continue
-            errors.append(f"[npm] {pkg_key}@{meta.get('version', '?')}: disallowed license {lic!r} ({detail})")
 
-    return runtime_checked, dev_checked, errors, dev_exceptions_used
+        # 若 node_modules 已安装，进一步检查包内 LICENSE/COPYING 文本，防止声明 MIT 却内嵌 GPL/LICENSE_zh 等冲突条款。
+        # （跳过已审计的 MPL-2.0 编译期 lightningcss* 例外，因 MPL-2.0 第 1.12 条正文按标准提及 GPL/LGPL/AGPL 次级许可定义。）
+        pkg_dir = ROOT / "web" / pkg_key
+        if pkg_dir.is_dir() and not (is_dev_exc and (pkg_name == "lightningcss" or pkg_name.startswith("lightningcss-"))):
+            for lf in find_go_license_files(pkg_dir):
+                license_files_scanned += 1
+                lf_text = lf.read_text(encoding="utf-8", errors="ignore")
+                for label, pat in FORBIDDEN_TEXT_PATTERNS:
+                    if pat.search(lf_text):
+                        errors.append(
+                            f"[npm] {pkg_key}@{pkg_ver or '?'}: forbidden license text ({label}) found in {lf.name}"
+                        )
+                        break
+
+    return runtime_checked, dev_checked, license_files_scanned, errors, dev_exceptions_used, inventory
 
 
-go_count, go_errors = check_go_modules()
-npm_runtime_count, npm_dev_count, npm_errors, npm_dev_exceptions = check_npm_packages()
-all_errors = go_errors + npm_errors
+def check_third_party_notices(
+    go_inventory: list[tuple[str, str]],
+    npm_inventory: list[tuple[str, str]],
+) -> list[str]:
+    notices_path = ROOT / "THIRD_PARTY_NOTICES.md"
+    if not notices_path.is_file():
+        return ["THIRD_PARTY_NOTICES.md is missing"]
+
+    text = notices_path.read_text(encoding="utf-8")
+    errors: list[str] = []
+    for mod_path, mod_ver in go_inventory:
+        needle = f"`{mod_path}` | `{mod_ver}`"
+        if needle not in text:
+            errors.append(f"[NOTICE] missing Go module entry in THIRD_PARTY_NOTICES.md: {mod_path}@{mod_ver}")
+    seen_npm: set[tuple[str, str]] = set()
+    for pkg_name, pkg_ver in npm_inventory:
+        if (pkg_name, pkg_ver) in seen_npm:
+            continue
+        seen_npm.add((pkg_name, pkg_ver))
+        needle = f"`{pkg_name}` | `{pkg_ver}`"
+        if needle not in text:
+            errors.append(f"[NOTICE] missing npm package entry in THIRD_PARTY_NOTICES.md: {pkg_name}@{pkg_ver}")
+    return errors
+
+
+go_count, go_errors, go_inventory = check_go_modules()
+npm_runtime_count, npm_dev_count, npm_lic_files, npm_errors, npm_dev_exceptions, npm_inventory = check_npm_packages()
+notice_errors = check_third_party_notices(go_inventory, npm_inventory)
+all_errors = go_errors + npm_errors + notice_errors
 
 print(
     f"Checked Go modules: {go_count}, "
     f"npm runtime packages: {npm_runtime_count}, "
-    f"npm dev packages: {npm_dev_count}"
+    f"npm dev packages: {npm_dev_count}, "
+    f"npm LICENSE files scanned: {npm_lic_files}"
 )
 if npm_dev_exceptions:
     print(f"Audited build-time-only npm dev toolchain exceptions ({len(npm_dev_exceptions)}): {', '.join(npm_dev_exceptions)}")
@@ -339,5 +390,5 @@ if all_errors:
         print(f"  - {err}", file=sys.stderr)
     sys.exit(1)
 
-print("License whitelist check PASSED (0 forbidden or unknown licenses).")
+print("License whitelist & THIRD_PARTY_NOTICES sync check PASSED (0 forbidden, unknown, or undocumented licenses).")
 PYEOF

@@ -1,47 +1,75 @@
 # 115Deck Agent 开发与维护约定
 
-本文档定义 **115Deck**（公开开源仓库，`Apache-2.0`，默认分支 `main`）的硬性工程红线、常用校验命令与前端规范接入条款。所有贡献者与开发 Agent 必须严格遵守。
+本文档定义 **115Deck**（公开开源仓库，`Apache-2.0`，默认分支 `main`）的硬性工程红线、完整代码库索引、本地校验命令与前端规范接入条款。所有贡献者与开发 Agent 必须严格遵守。
 
 ## 1. 仓库合规与安全红线（最高优先级）
 
 1. **开源协议与依赖白名单（Apache-2.0）**：
    - 本仓库固定采用 `Apache-2.0` 许可证。
-   - Go（`go.mod`）与前端（`web/package-lock.json`）的全部直接及传递依赖仅允许宽松开源许可：`Apache-2.0`、`MIT`、`BSD-2-Clause`、`BSD-3-Clause`、`ISC` 及等效公共领域宽松许可（`0BSD`、`CC0-1.0`、`Unlicense`、`BlueOak-1.0.0`、`MIT-0`）。
-   - **严禁引入**任何 `GPL`、`AGPL`、`LGPL`、`SSPL`、`EUPL` 或未知许可证依赖，严禁拷贝未明确授权的上游源码。
+   - Go（`go.mod` 与 `go list -m all`）及前端运行时（`web/package-lock.json` 非 `dev` 包）的全部直接及传递依赖仅允许宽松开源许可：`Apache-2.0`、`MIT`、`BSD-2-Clause`、`BSD-3-Clause`、`ISC` 及等效公共领域宽松许可（`0BSD`、`CC0-1.0`、`Unlicense`、`BlueOak-1.0.0`、`MIT-0`）。
+   - 前端构建期 `devDependencies`（`dev: true`，绝不进入 `web/dist` 或容器运行时镜像）仅允许经 `scripts/check-licenses.sh` 显式审计登记的窄口径工具链例外（`lightningcss*` `MPL-2.0`、`caniuse-lite` `CC-BY-4.0`）。
+   - **严禁引入**任何 `GPL`、`AGPL`、`LGPL`、`SSPL`、`EUPL` 或未知许可证依赖，严禁拷贝未明确授权的上游源码；任何依赖变更必须同步更新 `THIRD_PARTY_NOTICES.md` 并通过 `scripts/check-licenses.sh` 校验。
 2. **公开仓库净空红线**：
-   - 严禁提交私网 IP（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`100.64.0.0/10`；示例统一使用 `127.0.0.1`、RFC 5737 测试网段或 `example.com`）与内部域名。
-   - 严禁提交本机绝对路径、真实 NAS 目录结构或隐私文件名。
-   - 严禁提交任何密钥、密码、Cookie、Token、私钥或内部工单链接。
+   - 严禁提交私网 IP（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`100.64.0.0/10` 及 IPv6 ULA `fc00::/7`；示例统一使用 `127.0.0.1`、RFC 5737 测试网段或 `example.com`）与内部域名。
+   - 严禁提交本机绝对路径、真实 NAS 底层卷路径或隐私文件名。
+   - 严禁提交任何密钥、密码、Cookie、Token、Webhook 真实密钥、私钥或内部工单/mention 链接。
    - **严禁硬编码任何第三方公共 115 `AppID`**：OpenAPI `AppID` 必须由用户在运行时自行配置。
 3. **源盘 `:ro` 零写入与云端只增不删红线**：
-   - 本地同步源目录一律按只读（`:ro`）假设设计，同步逻辑严禁对源目录执行任何创建、修改、重命名或删除操作（包括禁止通过写临时文件探测只读态）。
-   - 同步模块对 115 云端坚持**只增不删、绝不覆盖**：同名异 SHA-1 文件仅记录至冲突队列（`conflict_policy = 'skip_and_record'`），严禁覆盖、删除或静默重命名远端已有文件。
+   - 本地同步源目录一律按只读（`:ro`）假设设计，同步逻辑严禁对源目录执行任何创建、修改、重命名或删除操作（包括禁止通过写临时文件探测只读态；挂载态仅通过读取 `/proc/self/mountinfo` 判断）。
+   - 同步模块对 115 云端坚持**只增不删、绝不覆盖**：数据库 `CHECK` 约束与 API 层均仅允许 `conflict_policy = 'skip_and_record'`；同名异 SHA-1 文件仅记录至冲突队列，严禁提供覆盖、删除或静默重命名远端已有文件的接口或按钮。
 4. **单实例与滚动令牌保护红线**：
    - 启动必须独占 `/data/115deck.lock` 文件锁（`flock`），禁止多实例共享同一 `/data`。
-   - OpenAPI `refresh_token` 为一次性滚动令牌，必须通过账号级互斥锁、单调递增 `token_version` 校验、SQLite 事务原子回写与加密备份双写保障零作废。
-   - 凭据与主密钥必须加密存储（AES-256-GCM），自动生成的 `/data/.master.key` 权限必须为 `0600`。
+   - OpenAPI `refresh_token` 为一次性滚动令牌，必须通过进程锁 `flock`、账号级内存互斥锁、单调递增 `token_version` Double-Check、SQLite `BEGIN IMMEDIATE` 事务原子回写与 `/data/auth_state.<account_id>.enc` 加密备份双写保障零作废。
+   - 凭据与通知渠道敏感配置必须使用 AES-256-GCM 加密存储，自动生成的 `/data/.master.key` 权限必须为 `0600`。
+   - 上游 115 账号凭据失效统一返回 HTTP `409`（`code: "upstream_auth_expired"`），严禁返回 `401` 以免误判管理员会话失效。
 
-## 2. 仓库目录结构与常用命令
+## 2. 仓库目录结构索引
 
-- `cmd/115deck/`：单二进制入口（含服务启动与 `healthcheck` 子命令）
-- `internal/buildinfo/`：构建版本与元信息
-- `internal/config/`：环境变量解析与配置校验
-- `internal/lock/`：进程级 `flock` 独占锁
-- `internal/crypto/`：AES-256-GCM 凭证加解密与主密钥原子生成
-- `internal/db/`：SQLite WAL 连接初始化与前向编号 SQL 迁移器（`migrations/`）
+### 核心入口、部署与文档
+- `cmd/115deck/main.go`：单二进制入口（服务启动、优雅停机、`healthcheck` 与 `version` 子命令）
+- `Dockerfile` / `.dockerignore`：多阶段、多架构（`linux/amd64`、`linux/arm64`）非 root（`10001:10001`）单容器构建配置
+- `compose.yaml`：标准 Docker Compose 部署模板
+- `deploy/qnap-portainer-compose.yaml`：QNAP Portainer Stack 专用部署模板（含 `:ro` 源卷与 UID/GID 说明）
+- `README.md` / `README.zh-CN.md`：中英文主文档（部署、环境变量、双模接入、冷备份升级/回退、本地构建）
+- `CHANGELOG.md`：版本变更记录（`v0.1.0` 起）
+- `THIRD_PARTY_NOTICES.md`：基于 `go.mod` 与 `web/package-lock.json` 的全量第三方依赖与 SPDX 许可证清单
+- `docs/design.md`：已确认的总体架构设计文档（D1–D5 基线）
+- `docs/api.md`：v0.1 MVP REST API 与 SSE 实时事件流契约
+- `docs/protocol-spike.md`：115 OpenAPI 与独立端扫码 Cookie 协议核验与选型报告
+- `docs/frontend-standard/`：`Frontend Standard v1.0.0` 仓内固定副本（含 `MANIFEST.sha256`、`validate.py`）
+
+### Go 后端模块（`internal/`）
+- `internal/buildinfo/`：构建期版本、Commit、构建时间与 Go 运行时信息
+- `internal/config/`：环境变量解析（`DECK_*`）与健康检查探测地址构造
+- `internal/lock/`：进程级非阻塞独占文件锁 `flock`（`/data/115deck.lock`）
+- `internal/crypto/`：AES-256-GCM 凭证加解密与 `0600` 主密钥原子生成
+- `internal/db/`：SQLite WAL 连接管理（`modernc.org/sqlite`）与编号前向 SQL 迁移器（`migrations/001_init.sql`）
 - `internal/authweb/`：管理员初始化、Argon2id 密码哈希、Session Cookie 与鉴权中间件
-- `internal/module/`：`DeckModule` 强类型扩展接口与注册表
-- `internal/events/`：进程内轻量事件总线（支撑 SSE 实时事件流）
-- `internal/server/`：`chi` HTTP 路由与内嵌前端静态托管
-- `web/`：React 19 + TypeScript + Vite + Tailwind CSS v4 前端工程及 Go `embed` 入口
-- `docs/design.md`：已确认的总体架构设计文档
-- `docs/frontend-standard/`：`Frontend Standard v1.0.0` 固定副本
-- `scripts/check-licenses.sh`：Go + npm 全依赖许可证白名单门禁
-- `scripts/check-hygiene.sh`：公开仓库敏感信息与净空检查
+- `internal/auth/`：OpenAPI PKCE 会话、一次性 `refresh_token` 四重锁控与双写自愈、独立端扫码 Cookie 守护
+- `internal/provider/`：统一 `CloudProvider` 抽象、错误体系与双模路由（`router.go`），含 `openapi/` 与 `cookie/` 两个独立适配器
+- `internal/risk/`：全局单账号令牌桶限流、随机文件间隔抖动、405/429/验证码熔断与指数退避守卫
+- `internal/accounts/`：115 账号生命周期管理、活体双模路由器注册表、定时探活与状态持久化
+- `internal/transfer/`：单遍流式 SHA-1（`preid`+`fileid`）与区间二次校验、阿里云 OSS SDK v2 自适应分片续传、`upload_checkpoints`、STS 续签、`x-oss-callback` 严格校验与上行限速
+- `internal/redact/`：面向通知、错误摘要与诊断导出的敏感凭据/路径脱敏器
+- `internal/module/`：`DeckModule` 强类型模块扩展接口与注册表
+- `internal/events/`：进程内轻量事件总线（支撑 SSE 实时事件流与告警订阅）
+- `internal/modules/sync/`：单向增量同步 `DeckModule`（`:ro` 挂载检测 `mountinfo.go`、默认排除 `exclude.go`、命名预检 `naming.go`、扫描器 `scanner.go`、执行器 `executor.go`、Cron 与重启恢复调度器 `scheduler.go`）
+- `internal/modules/notify/`：通知告警 `DeckModule`（飞书 v2 加签、通用 Webhook 加签、脱敏与测试发送）
+- `internal/server/`：`chi` HTTP 路由、账号/设置/SSE/脱敏诊断导出处理器与内嵌前端 SPA 静态托管
+
+### 前端与校验脚本
+- `web/`：React 19 + TypeScript + Vite + Tailwind CSS v4 前端工程（`project-brand.json`、`public/brand/`、`src/` 及 Go `embed.go` 入口）
+- `scripts/check-licenses.sh`：Go + npm 全依赖许可证白名单、`node_modules` `LICENSE` 扫描与 `THIRD_PARTY_NOTICES.md` 同步门禁
+- `scripts/check-hygiene.sh`：公开仓库敏感信息、私网地址、真实路径与硬编码凭据净空门禁
+- `scripts/smoke-e2e.sh`：冷启动端到端冒烟校验脚本（被本地联调与 GitHub Actions Docker CI 共同调用）
+- `.github/workflows/ci.yml`：CI 门禁（前端规范校验、净空扫描、前端构建、许可证门禁、`go vet`、`go test -race`、Compose 校验、多架构 `buildx` 验证及单容器冷启动 `:ro` + `flock` + 重启恢复全链路验收）
+
+## 3. 提交 PR 前必跑校验命令
 
 提交 PR 前必须在本地依次跑通以下检查：
 
 ```bash
+(cd docs/frontend-standard && sha256sum -c MANIFEST.sha256)
 python3 docs/frontend-standard/validate.py
 bash scripts/check-hygiene.sh
 (cd web && npm ci && npm run typecheck && npm run build)
@@ -49,10 +77,17 @@ go mod download
 bash scripts/check-licenses.sh
 go vet ./...
 go test -race -count=1 ./...
-go build ./cmd/115deck
+CGO_ENABLED=0 go build ./cmd/115deck
 ```
 
-## 3. 前端与 VI 基线
+如涉及 Compose 或容器改动，另验证：
+
+```bash
+docker compose -f compose.yaml config -q
+docker compose -f deploy/qnap-portainer-compose.yaml config -q
+```
+
+## 4. 前端与 VI 基线
 
 涉及 UI/前端页面、主题、组件或品牌呈现的任务时：
 1. 完整读取 `docs/frontend-standard/FRONTEND-SPEC.md`（v1.0）。

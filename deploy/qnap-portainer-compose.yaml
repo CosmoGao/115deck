@@ -1,0 +1,60 @@
+# 115Deck — QNAP Portainer Stack Compose Template (v0.1.0)
+#
+# 使用说明（Portainer -> Stacks -> Add stack -> Web editor）：
+# 1. 在 QNAP NAS 提前创建持久化数据目录，例如 /share/Container/115deck/data，并赋予运行 UID:GID 读写权限：
+#      mkdir -p /share/Container/115deck/data
+#      chown -R 10001:10001 /share/Container/115deck/data
+# 2. 将下方 /sources/* 卷路径替换为你的 NAS 共享目录，并【务必保留末尾 :ro 只读标志】。
+#    如需读取仅特定属主可读的 NAS 共享目录，可将 user 调整为具备该目录只读权限的 "UID:GID"，
+#    并同步将 /share/Container/115deck/data 的属主调整为同一 UID:GID。
+# 3. 安全访问方式（二选一）：
+#    - 推荐（HTTPS 反向代理）：保持端口 "127.0.0.1:8115:8115" 与 DECK_ALLOW_INSECURE_HTTP: "false"，
+#      由 QNAP Reverse Proxy / Nginx / Caddy 提供 HTTPS 转发并关闭 SSE 缓冲。
+#    - 仅受信任局域网明文 HTTP：将端口改为 "8115:8115"，并将 DECK_ALLOW_INSECURE_HTTP 设为 "true"。
+# 4. 单实例约束：严禁启动多个共享同一 /data 卷的 115Deck 容器（内置 flock 会拒绝第二实例）。
+
+services:
+  115deck:
+    # 生产环境建议固定发布版本标签（如 ghcr.io/cosmogao/115deck:v0.1.0）
+    image: ghcr.io/cosmogao/115deck:latest
+    container_name: 115deck
+    restart: unless-stopped
+    # 预留略大于 DECK_SHUTDOWN_TIMEOUT 的优雅停机窗口，确保 SQLite WAL 与分片断点安全落盘
+    stop_grace_period: 20s
+    # 默认非 root 用户 10001:10001；若需匹配 NAS 共享目录的只读属主，请同步修改此处与 /data 目录属主
+    user: "10001:10001"
+    ports:
+      # 默认仅监听宿主机回环端口，供本机 HTTPS 反向代理接入；纯局域网直连可改为 "8115:8115"
+      - "127.0.0.1:8115:8115"
+    environment:
+      TZ: "Asia/Shanghai"
+      DECK_DATA_DIR: "/data"
+      DECK_LISTEN_ADDR: ":8115"
+      # 经 HTTPS 反代访问保持 "false"（Cookie 强制 Secure=true）；仅纯局域网 HTTP 访问时改为 "true"
+      DECK_ALLOW_INSECURE_HTTP: "false"
+      DECK_SHUTDOWN_TIMEOUT: "15s"
+      DECK_LOG_LEVEL: "info"
+      # 可选：自定义 32 字节（64 位十六进制或 Base64）主密钥。
+      # 未设置时，程序首次启动会在 /data/.master.key 自动原子生成（权限 0600）；
+      # 无论哪种方式，升级或迁移时请务必妥善备份主密钥，否则已加密凭据无法解密。
+      # DECK_MASTER_KEY: ""
+      # 可选：首次启动自动初始化管理员账号（至少 8 位强密码；初始化后可移除或留空）
+      # DECK_ADMIN_USER: "admin"
+      # DECK_ADMIN_PASSWORD: "replace-with-a-strong-password"
+    volumes:
+      # 持久化读写卷：保存 SQLite WAL（115deck.db / -wal / -shm）、115deck.lock、.master.key 与 auth_state.*.enc
+      - /share/Container/115deck/data:/data
+      # 本地待同步源目录示例（务必保持 :ro 只读挂载，严禁以读写模式挂载源盘）
+      - /share/Public/example-archive:/sources/example-archive:ro
+      - /share/Public/example-media:/sources/example-media:ro
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/115deck", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -143,11 +143,26 @@ func TestHealthCapabilitiesAPINotFoundAndSPAFallback(t *testing.T) {
 		t.Fatalf("expected JSON 404 for unknown API route, got %d %q", rec.Code, rec.Header().Get("Content-Type"))
 	}
 
-	// 5. 静态资源正常服务、点文件返回 404、前端路由回落 index.html。
+	// 5. 静态资源正常服务（含不可变缓存头）、缺失资产与点文件返回 404、前端路由回落 index.html。
 	rec = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/assets/app.js", nil))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "console.log") {
 		t.Fatalf("expected static asset 200, got %d %q", rec.Code, rec.Body.String())
+	}
+	if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "immutable") {
+		t.Fatalf("expected immutable Cache-Control on /assets/*, got %q", cc)
+	}
+
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/assets/missing-chunk.js", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected missing /assets/* to return 404, got %d", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/brand/missing.svg", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected missing /brand/* to return 404, got %d", rec.Code)
 	}
 
 	rec = httptest.NewRecorder()

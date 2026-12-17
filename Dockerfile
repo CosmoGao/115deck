@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM node:22-alpine AS web-builder
+FROM --platform=$BUILDPLATFORM node:22-alpine AS web-builder
 WORKDIR /src
 
 COPY docs/frontend-standard ./docs/frontend-standard
@@ -10,9 +10,11 @@ RUN cd web && npm ci
 COPY web ./web
 RUN cd web && npm run typecheck && npm run build
 
-FROM golang:1.24-alpine AS go-builder
+FROM --platform=$BUILDPLATFORM golang:1.24-alpine AS go-builder
 WORKDIR /src
 
+ARG TARGETOS
+ARG TARGETARCH
 ARG VERSION=0.1.0-dev
 ARG COMMIT=unknown
 ARG BUILD_DATE=unknown
@@ -25,7 +27,7 @@ COPY internal ./internal
 COPY web/embed.go ./web/embed.go
 COPY --from=web-builder /src/web/dist ./web/dist
 
-RUN CGO_ENABLED=0 go build -trimpath \
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
     -ldflags="-s -w -X github.com/CosmoGao/115deck/internal/buildinfo.Version=${VERSION} -X github.com/CosmoGao/115deck/internal/buildinfo.Commit=${COMMIT} -X github.com/CosmoGao/115deck/internal/buildinfo.BuildDate=${BUILD_DATE}" \
     -o /out/115deck ./cmd/115deck
 

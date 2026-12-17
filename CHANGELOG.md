@@ -1,0 +1,46 @@
+# Changelog
+
+All notable changes to **115Deck** are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-12-17
+
+Initial **v0.1 MVP** release of **115Deck**, a self-hosted, single-container (`Apache-2.0`) 115 Cloud Drive workbench for personal servers and home NAS deployments.
+
+### Added
+
+#### Single-Container Foundation & Security Base
+- Single-binary **Go 1.24 + SQLite (WAL, pure-Go `modernc.org/sqlite`, zero CGO) + embedded React 19 / TypeScript** architecture (`cmd/115deck`, `web/embed.go`).
+- Process-level non-blocking exclusive file lock (`flock /data/115deck.lock`) preventing concurrent instances from sharing the same `/data` directory (`internal/lock`).
+- AES-256-GCM encrypted credential vault (`internal/crypto`) with versioned ciphertext (`v1:`) and automatic `0600` atomic master key generation at `/data/.master.key` when `DECK_MASTER_KEY` is unset.
+- Numbered forward-only SQLite migration runner (`schema_migrations`, `internal/db/migrations/001_init.sql`) enforcing `WAL`, `foreign_keys = ON`, `busy_timeout = 5000`, and `synchronous = FULL`.
+- Built-in lightweight admin authentication (`internal/authweb`) using Argon2id password hashing and `HttpOnly + SameSite=Lax` session cookies (`Secure=true` by default; `DECK_ALLOW_INSECURE_HTTP` opt-in for trusted LAN HTTP).
+- Strongly typed `DeckModule` extensibility registry (`internal/module`), `/api/v1/health`, `/api/v1/capabilities`, in-memory event bus (`internal/events`), and `115deck healthcheck` / `115deck version` subcommands.
+- Multi-arch (`linux/amd64`, `linux/arm64`) non-root (`10001:10001`) `Dockerfile` (`alpine:3.21`), root `compose.yaml`, and QNAP Portainer stack template (`deploy/qnap-portainer-compose.yaml`).
+
+#### Dual-Mode 115 Auth Guardian, Protocol Adapters & Global Risk Guard
+- Protocol Spike verification report (`docs/protocol-spike.md`) and clean `CloudProvider` abstraction (`internal/provider`).
+- **115 OpenAPI adapter** (`internal/provider/openapi`): user-supplied `AppID` (zero hardcoded third-party public `AppID`), RFC 7636 PKCE QR login (`code_verifier` memory-only and erased upon exchange), and 4-layer rolling `refresh_token` protection (`flock` + per-account mutex + monotonic `token_version` double-check + SQLite `BEGIN IMMEDIATE` transaction & atomic `auth_state.<account_id>.enc` dual-write reconciliation + proactive keepalive).
+- **Independent client QR Cookie adapter** (`internal/provider/cookie`): supports `alipaymini` (recommended), `wechatmini`, `tv`, and `qandroid` QR login plus emergency Cookie import, constant-time NIST P-224 ECDH (`filippo.io/nistec`) + AES-128-CBC + bounds-checked LZ4 block decoding for `uplb/4.0/initupload.php`.
+- Explicit account-level dual-mode router (`openapi_only`, `cookie_only`, `openapi_preferred` with explicit `allow_cookie_fallback` opt-in and periodic OpenAPI recovery probing).
+- Global per-account risk guard (`internal/risk`): token bucket rate limiting, randomized inter-file jitter, HTTP `405`/`429`/captcha circuit breaking with exponential backoff (`1m -> 5m -> 15m -> 60m`), and manual circuit resume.
+
+#### Streaming SHA-1 & Aliyun OSS v2 Resumable Transfer Engine
+- Single-pass streaming SHA-1 hasher (`internal/transfer/hasher.go`) computing both `preid` (first `128 KiB`) and `fileid` (full file) in one sequential read, plus targeted `io.SectionReader` range verification for `>= 1 MiB` `sign_check` challenges.
+- Aliyun OSS SDK v2 (`Apache-2.0`) multipart resumable uploader (`internal/transfer/oss_uploader.go`): automatic adaptive part sizing (`10 MiB` default; auto-scaled above `80 GiB` to stay `<= 10000` parts), SQLite-persisted `upload_checkpoints` resume across interruptions, automatic STS credential refresh on expiry, strict `x-oss-callback` / `x-oss-callback-var` pass-through & response validation, and live hot-adjustable upload bandwidth throttling.
+
+#### One-Way Incremental Sync Engine, Naming Preflight, Alerts & REST/SSE API
+- Strictly read-only source scanner (`internal/modules/sync`): zero writes to source directories, `/proc/self/mountinfo` `:ro`/`rw` detection with writable-source warning, built-in NAS junk exclusions (`@Recycle`, `.@__thumb`, `@eaDir`, `.DS_Store`, temporary download extensions, etc.), `min_file_size_bytes` filter, and small-file density warning.
+- Large-file-first queue (`size DESC, rel_path ASC`), incremental `local_file_index` caching, strict append-only / zero-overwrite cloud policy (`conflict_policy = 'skip_and_record'` enforced in both API and SQLite `CHECK`), non-destructive conflict acknowledgment, and read-only naming compatibility preflight (leading/trailing spaces & sibling collisions, `> 255` UTF-8 bytes, control characters `0x00–0x1F` / `0x7F`).
+- Cron scheduler (`robfig/cron/v3`), manual run/pause/cancel controls, and startup recovery for interrupted runs and expired checkpoints.
+- Redacted notification engine (`internal/modules/notify`, `internal/redact`): Feishu custom bot (v2 HMAC-SHA256 signing) and generic Webhook (`X-115Deck-Signature` / `X-115Deck-Timestamp`), with encrypted channel storage and test delivery.
+- Complete REST API, SSE live event stream (`/api/v1/events` with heartbeat & graceful shutdown drain), and strictly redacted diagnostics snapshot export (`/api/v1/diagnostics/export`), documented in `docs/api.md`.
+
+#### WebUI (Frontend Standard v1.0.0 Compliant)
+- Full React 19 + TypeScript + Vite + Tailwind CSS v4 interface embedded via Go `embed` (`web/`), strictly implementing the vendored `Frontend Standard v1.0.0` (`docs/frontend-standard/`) with light/dark semantic tokens and original `115Deck` brand assets (`web/project-brand.json`).
+- Complete pages: first-boot setup & login (`Auth`), live dashboard with SSE telemetry (`Dashboard`), sync jobs / runs / queue / conflicts & naming issues / remote directory picker (`Sync`), dual-mode 115 account & QR auth manager (`Connections`), and notifications / global risk thresholds / password / theme / redacted diagnostics export (`Settings`).
+
+#### Compliance, Documentation & CI Gates
+- Bilingual documentation (`README.md` and `README.zh-CN.md`), architecture design (`docs/design.md`), API contract (`docs/api.md`), protocol spike report (`docs/protocol-spike.md`), and complete third-party dependency license inventory (`THIRD_PARTY_NOTICES.md`).
+- Hardened CI & local verification scripts: `scripts/check-licenses.sh` (D1 permissive license whitelist + `node_modules` `LICENSE` text inspection + `THIRD_PARTY_NOTICES.md` sync check), `scripts/check-hygiene.sh` (public repository hygiene & secret scan), and `scripts/smoke-e2e.sh` (end-to-end cold-start smoke test used in GitHub Actions multi-arch Docker CI).
