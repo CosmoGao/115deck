@@ -20,8 +20,13 @@ import (
 	"github.com/CosmoGao/115deck/internal/crypto"
 	"github.com/CosmoGao/115deck/internal/db"
 	"github.com/CosmoGao/115deck/internal/events"
+	"github.com/CosmoGao/115deck/internal/insights/compare"
+	"github.com/CosmoGao/115deck/internal/insights/naming"
+	"github.com/CosmoGao/115deck/internal/insights/snapshot"
+	"github.com/CosmoGao/115deck/internal/insights/storage"
 	"github.com/CosmoGao/115deck/internal/lock"
 	"github.com/CosmoGao/115deck/internal/module"
+	insightsmod "github.com/CosmoGao/115deck/internal/modules/insights"
 	"github.com/CosmoGao/115deck/internal/modules/notify"
 	syncmod "github.com/CosmoGao/115deck/internal/modules/sync"
 	"github.com/CosmoGao/115deck/internal/provider/cookie"
@@ -228,6 +233,50 @@ func runServer() error {
 		return fmt.Errorf("register sync module: %w", err)
 	}
 
+	snapshotSvc := snapshot.NewService(snapshot.ServiceConfig{
+		DB:       database,
+		Accounts: accountMgr,
+		EventBus: eventBus,
+	})
+	compareSvc := compare.NewService(compare.ServiceConfig{
+		DB:       database,
+		EventBus: eventBus,
+	})
+	namingSvc := naming.NewService(naming.ServiceConfig{
+		DB:       database,
+		EventBus: eventBus,
+	})
+	storageSvc := storage.NewService(storage.ServiceConfig{
+		DB: database,
+	})
+	insightsModule := insightsmod.NewModule(insightsmod.Config{
+		DB:        database,
+		Accounts:  accountMgr,
+		Snapshots: snapshotSvc,
+		Compares:  compareSvc,
+		Naming:    namingSvc,
+		Storage:   storageSvc,
+		EventBus:  eventBus,
+	})
+	insightsRecovery, err := insightsModule.Start(appCtx)
+	if err != nil {
+		scheduler.Stop(context.Background())
+		return fmt.Errorf("start insights module: %w", err)
+	}
+	if insightsRecovery != nil && insightsRecovery.Total() > 0 {
+		logger.Warn("insights startup recovery completed",
+			"recovered_snapshots", insightsRecovery.RecoveredSnapshots,
+			"recovered_compares", insightsRecovery.RecoveredCompares,
+			"recovered_naming_audits", insightsRecovery.RecoveredNamingAudits,
+			"recovered_patrol_runs", insightsRecovery.RecoveredPatrolRuns,
+		)
+	}
+	if err := registry.Register(insightsModule); err != nil {
+		insightsModule.Stop(context.Background())
+		scheduler.Stop(context.Background())
+		return fmt.Errorf("register insights module: %w", err)
+	}
+
 	// 8. 装配内嵌前端静态资源与 HTTP 服务。
 	staticFS, err := web.DistFS()
 	if err != nil {
@@ -278,13 +327,15 @@ func runServer() error {
 	select {
 	case serveErr := <-errCh:
 		cancelApp()
+		insightsModule.Stop(context.Background())
 		scheduler.Stop(context.Background())
 		return serveErr
 	case <-sigCtx.Done():
-		logger.Info("shutdown signal received, draining connections and sync workers")
+		logger.Info("shutdown signal received, draining connections and background workers")
 		cancelApp()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 		defer cancel()
+		insightsModule.Stop(shutdownCtx)
 		scheduler.Stop(shutdownCtx)
 		if shutdownErr := httpServer.Shutdown(shutdownCtx); shutdownErr != nil {
 			return fmt.Errorf("graceful shutdown failed: %w", shutdownErr)

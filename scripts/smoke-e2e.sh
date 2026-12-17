@@ -122,7 +122,7 @@ if mode == "post-restart":
     assert st == 200
     caps = json.loads(body.decode("utf-8"))
     mod_ids = sorted(m["id"] for m in caps.get("modules", []))
-    assert mod_ids == ["notify", "sync"], f"unexpected modules after restart: {caps}"
+    assert mod_ids == ["insights", "notify", "sync"], f"unexpected modules after restart: {caps}"
 
     st, _, body = req_raw("GET", "/api/v1/modules/sync/jobs")
     assert st == 200
@@ -155,7 +155,7 @@ st, _, body = req_raw("GET", "/api/v1/capabilities")
 assert st == 200, f"GET /api/v1/capabilities failed: {st} {body!r}"
 caps = json.loads(body.decode("utf-8"))
 mod_ids = sorted(m["id"] for m in caps.get("modules", []))
-assert mod_ids == ["notify", "sync"], f"unexpected modules: {caps}"
+assert mod_ids == ["insights", "notify", "sync"], f"unexpected modules: {caps}"
 print(f"[smoke:{mode}] admin setup/login & capabilities OK (modules={mod_ids})")
 
 # 6. Create mock 115 account (with synthetic AppID to verify redaction later)
