@@ -38,8 +38,7 @@ func main() {
 		case "healthcheck":
 			os.Exit(runHealthcheck())
 		case "version":
-			info := buildinfo.Current()
-			fmt.Printf("115deck %s (commit=%s, built=%s, go=%s)\n", info.Version, info.Commit, info.BuildDate, info.GoVersion)
+			fmt.Println(buildinfo.Current().String())
 			return
 		}
 	}
