@@ -3,10 +3,12 @@ module github.com/CosmoGao/115deck
 go 1.24.0
 
 require (
+	github.com/aliyun/alibabacloud-oss-go-sdk-v2 v1.6.2
 	github.com/go-chi/chi/v5 v5.2.1
 	github.com/google/uuid v1.6.0
 	golang.org/x/crypto v0.36.0
 	golang.org/x/sys v0.31.0
+	golang.org/x/time v0.11.0
 	modernc.org/sqlite v1.36.0
 )
 
