@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -520,5 +521,106 @@ func TestFullRESTAPIAuthBoundaryAndSSE(t *testing.T) {
 		if strings.Contains(diagText, secretLit) {
 			t.Fatalf("diagnostics export leaked sensitive literal %q!", secretLit)
 		}
+	}
+
+	// 10. 校验 PUT /api/v1/modules/sync/jobs/{id} 禁止携带不可变更的 account_id，允许合法编辑字段（对齐 docs/api.md）。
+	resp, _ = doAPIReq(t, http.MethodPut, ts.URL+"/api/v1/modules/sync/jobs/"+jobID, sessCookie, map[string]any{
+		"account_id": accID,
+		"name":       "ShouldReject",
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when PUT sync job includes immutable account_id, got %d", resp.StatusCode)
+	}
+	resp, raw = doAPIReq(t, http.MethodPut, ts.URL+"/api/v1/modules/sync/jobs/"+jobID, sessCookie, map[string]any{
+		"name":            "NAS Photos Updated",
+		"rate_limit_kbps": 1024,
+	})
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"NAS Photos Updated"`) {
+		t.Fatalf("expected 200 on valid PUT sync job, got %d %s", resp.StatusCode, string(raw))
+	}
+}
+
+func TestSSEExitsImmediatelyOnShutdownContext(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	database, err := db.Open(ctx, filepath.Join(dir, "deck.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer func() { _ = database.Close() }()
+	if err := database.Migrate(ctx); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+
+	authSvc := authweb.NewService(database, true)
+	bus := events.NewMemoryBus()
+
+	appCtx, cancelApp := context.WithCancel(context.Background())
+	defer cancelApp()
+
+	srv := server.New(server.Options{
+		Config:               config.Config{DataDir: dir, AllowInsecureHTTP: true},
+		DB:                   database,
+		Auth:                 authSvc,
+		Registry:             module.NewRegistry(),
+		Events:               bus,
+		StaticFS:             fstest.MapFS{"index.html": {Data: []byte("<html>ok</html>")}},
+		SSEHeartbeatInterval: 30 * time.Second,
+		ShutdownCtx:          appCtx,
+	})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	httpServer := &http.Server{
+		Handler:     srv.Handler(),
+		BaseContext: func(net.Listener) context.Context { return appCtx },
+	}
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- httpServer.Serve(ln)
+	}()
+	baseURL := "http://" + ln.Addr().String()
+
+	// 初始化管理员并建立持久 SSE 长连接。
+	resp, raw := doAPIReq(t, http.MethodPost, baseURL+"/api/v1/auth/setup", nil, map[string]string{
+		"username": "admin",
+		"password": "StrongPassword123!",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("setup failed: %d %s", resp.StatusCode, string(raw))
+	}
+	sessCookie := resp.Cookies()[0]
+
+	sseReq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/events", nil)
+	sseReq.AddCookie(sessCookie)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("SSE connect failed: %v", err)
+	}
+	defer func() { _ = sseResp.Body.Close() }()
+
+	// 先读取首帧 connected 确认长连接已进入等待循环。
+	reader := bufio.NewReader(sseResp.Body)
+	firstLine, err := reader.ReadString('\n')
+	if err != nil || !strings.Contains(firstLine, "event: connected") {
+		t.Fatalf("expected initial connected event, got %q err=%v", firstLine, err)
+	}
+
+	// 模拟 SIGTERM：取消 appCtx 并执行优雅停机，必须在 1 秒内无超时完成！
+	start := time.Now()
+	cancelApp()
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelShutdown()
+	if err := httpServer.Shutdown(shutdownCtx); err != nil {
+		t.Fatalf("httpServer.Shutdown failed with active SSE client: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("expected immediate SSE shutdown (<1s), took %v", elapsed)
+	}
+	if err := <-serveDone; err != nil && err != http.ErrServerClosed {
+		t.Fatalf("unexpected serve error: %v", err)
 	}
 }

@@ -47,9 +47,16 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	ticker := time.NewTicker(hbInterval)
 	defer ticker.Stop()
 
+	var shutdownDone <-chan struct{}
+	if s.opts.ShutdownCtx != nil {
+		shutdownDone = s.opts.ShutdownCtx.Done()
+	}
+
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-shutdownDone:
 			return
 		case <-ticker.C:
 			hb, _ := json.Marshal(map[string]any{

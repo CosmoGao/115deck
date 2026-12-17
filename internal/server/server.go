@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"io/fs"
 	"log/slog"
@@ -33,6 +34,7 @@ type Options struct {
 	StaticFS             fs.FS
 	Logger               *slog.Logger
 	SSEHeartbeatInterval time.Duration
+	ShutdownCtx          context.Context
 	OnDensityThreshold   func(threshold int)
 }
 

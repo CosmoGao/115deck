@@ -378,13 +378,12 @@ func (m *Manager) UpdateAccount(ctx context.Context, id string, in UpdateAccount
 		return nil, fmt.Errorf("update account %s: %w", id, err)
 	}
 
+	policyChanged := mode != row.RoutingMode || allowFallback != row.AllowCookieFallback
 	m.mu.Lock()
-	mr, exists := m.routers[id]
+	_, exists := m.routers[id]
 	m.mu.Unlock()
-	if exists && mr.router != nil {
-		mr.router.UpdatePolicy(mode, allowFallback)
-		m.syncStatusToDB(ctx, id, mr.router.AccountStatus())
-	} else {
+	if policyChanged || !exists {
+		// 统一经 RefreshRouter 按最新凭据与活跃风控状态重建路由，避免覆写 risk_paused / auth_expired。
 		_, _ = m.RefreshRouter(ctx, id)
 	}
 
@@ -530,11 +529,11 @@ func (m *Manager) RefreshRouter(ctx context.Context, accountID string) (*provide
 	m.mu.Unlock()
 
 	// 若当前账号处于活跃风控熔断窗口，保持 risk_paused 不被覆盖；
-	// 若两个凭据都已存在且均处于 expired，则保持 auth_expired。
+	// 若无可用非过期凭据且存在已过期凭据（或原状态为 auth_expired），保持 auth_expired。
 	targetStatus := router.AccountStatus()
 	if m.riskGuard != nil && m.riskGuard.State(accountID).Paused {
 		targetStatus = provider.StatusRiskPaused
-	} else if targetStatus == provider.StatusUnconfigured && hasExpiredCredential(creds) {
+	} else if targetStatus == provider.StatusUnconfigured && (hasExpiredCredential(creds) || row.Status == provider.StatusAuthExpired) {
 		targetStatus = provider.StatusAuthExpired
 	}
 	if targetStatus == provider.StatusActiveOpenAPI || targetStatus == provider.StatusActiveCookie || targetStatus == provider.StatusDegradedCookie {
@@ -657,10 +656,7 @@ func (m *Manager) ProbeAccount(ctx context.Context, accountID string) (*provider
 	info, err := router.UserInfo(ctx)
 	if err != nil {
 		if provider.IsAuthExpired(err) {
-			ch := string(router.LastChannel())
-			if ch == "" {
-				ch = auth.AuthTypeOpenAPI
-			}
+			ch := resolveAuthChannel(err, router)
 			_ = m.MarkAuthExpired(ctx, accountID, ch, err.Error())
 		}
 		return nil, nil, err
@@ -703,10 +699,11 @@ func (m *Manager) ResumeRisk(ctx context.Context, accountID string) (*AccountVie
 	nowStr := formatTS(m.now())
 	_, _ = m.db.ExecContext(ctx, `
 		UPDATE accounts
-		SET status = ?, risk_paused_until = NULL, risk_reason = '', updated_at = ?
+		SET risk_paused_until = NULL, risk_reason = '', updated_at = ?
 		WHERE id = ?`,
-		string(router.AccountStatus()), nowStr, accountID,
+		nowStr, accountID,
 	)
+	_, _ = m.RefreshRouter(ctx, accountID)
 	_ = m.recordAudit(ctx, accountID, "risk", "info", risk.EventCircuitResumed, "risk circuit manually resumed by admin")
 	return m.GetAccount(ctx, accountID)
 }
@@ -730,10 +727,7 @@ func (m *Manager) ListRemoteDirs(ctx context.Context, accountID, cid string, off
 	listing, err := router.ListDir(ctx, cid, offset, limit)
 	if err != nil {
 		if provider.IsAuthExpired(err) {
-			ch := string(router.LastChannel())
-			if ch == "" {
-				ch = auth.AuthTypeOpenAPI
-			}
+			ch := resolveAuthChannel(err, router)
 			_ = m.MarkAuthExpired(ctx, accountID, ch, err.Error())
 		}
 		return nil, err
@@ -773,9 +767,19 @@ func (m *Manager) MarkAuthExpired(ctx context.Context, accountID, authType, reas
 
 	if m.authStore != nil {
 		_ = m.authStore.MarkAccountAuthExpired(ctx, accountID, authType, safeReason, now)
+	} else if m.db != nil {
+		_, _ = m.db.ExecContext(ctx, `
+			UPDATE auth_credentials
+			SET refresh_status = ?, last_error = ?, updated_at = ?
+			WHERE account_id = ? AND auth_type = ?`,
+			auth.RefreshStatusExpired, safeReason, formatTS(now), accountID, authType,
+		)
 	}
 	_, _ = m.db.ExecContext(ctx, `UPDATE accounts SET status = ?, updated_at = ? WHERE id = ?`,
 		string(provider.StatusAuthExpired), formatTS(now), accountID)
+
+	// 同步重建双模路由器，立即摘除已失效的协议通道（并保留 auth_expired 状态）。
+	_, _ = m.RefreshRouter(ctx, accountID)
 
 	if !alreadyAlerted && m.eventBus != nil {
 		evType := auth.EventAuthExpired
@@ -1007,6 +1011,22 @@ func (m *Manager) buildAccountView(ctx context.Context, row accountRow) (*Accoun
 	}
 
 	return view, nil
+}
+
+func resolveAuthChannel(err error, router *provider.Router) string {
+	var apiErr *provider.APIError
+	if errors.As(err, &apiErr) && apiErr.Channel != "" {
+		return string(apiErr.Channel)
+	}
+	if router != nil {
+		if ch := router.LastChannel(); ch != "" {
+			return string(ch)
+		}
+		if ch := router.ActiveChannel(); ch != "" {
+			return string(ch)
+		}
+	}
+	return auth.AuthTypeOpenAPI
 }
 
 func hasExpiredCredential(creds map[string]credMetaRow) bool {

@@ -225,7 +225,7 @@
 | `GET /api/v1/modules/sync/jobs` | 列举同步任务（含 `source_mount`、`source_writable_warning`、运行态与队列计数） | 无 | `200`: `{ "items": [JobView] }` |
 | `POST /api/v1/modules/sync/jobs` | 创建同步任务（仅允许 `conflict_policy="skip_and_record"`，否则返回 400） | `{ "account_id", "name", "local_root", "remote_cid"?: "0", "remote_path_display"?: "", "enabled"?: true, "schedule_cron"?: "", "concurrency"?: 1, "file_interval_ms"?: 2000, "jitter_ms"?: 500, "rate_limit_kbps"?: 0, "min_file_size_bytes"?: 0, "exclude_rules"?: [], "conflict_policy"?: "skip_and_record" }` | `201`: `{ "job": JobView }` |
 | `GET /api/v1/modules/sync/jobs/{id}` | 获取任务详情及默认排除规则 | 无 | `200`: `{ "job": JobView, "default_exclude_rules": ExcludeDefaults }` |
-| `PUT /api/v1/modules/sync/jobs/{id}` / `PATCH` | 更新任务（支持运行中热更新 `rate_limit_kbps` 与重载 Cron） | 同创建字段（全部可选） | `200`: `{ "job": JobView }` |
+| `PUT /api/v1/modules/sync/jobs/{id}` / `PATCH` | 更新任务（支持运行中热更新 `rate_limit_kbps` 与重载 Cron；`account_id` 创建后不可变更，请求体不得携带 `account_id`） | `{ "name"?: "...", "local_root"?: "...", "remote_cid"?: "0", "remote_path_display"?: "", "enabled"?: true, "schedule_cron"?: "", "concurrency"?: 1, "file_interval_ms"?: 2000, "jitter_ms"?: 500, "rate_limit_kbps"?: 0, "min_file_size_bytes"?: 0, "exclude_rules"?: [], "conflict_policy"?: "skip_and_record" }`（全部可选，严禁携带未知字段或 `account_id`） | `200`: `{ "job": JobView }` |
 | `DELETE /api/v1/modules/sync/jobs/{id}` | 删除任务（若运行中先安全取消） | 无 | `200`: `{ "ok": true }` |
 | `POST /api/v1/modules/sync/jobs/{id}/run` | 手动异步触发一次同步批次（运行中返回 409） | 无 | `202`: `{ "run": Run }` |
 | `POST /api/v1/modules/sync/jobs/{id}/pause` | 暂停运行中的同步批次（保留分片断点） | 无 | `200`: `{ "ok": true, "status": "pausing" }` |
@@ -311,6 +311,8 @@ data: {"id":"42","type":"sync.transfer_progress","timestamp":"2026-12-17T08:00:0
 | `heartbeat` | 定时保活心跳 | `{ "type": "heartbeat", "timestamp": "..." }`（顶层直接为 JSON 对象） |
 | `sync.transfer_progress` | 单文件哈希、秒传初始化、分片上传实时速率与进度更新 | `job_id`, `run_id`, `account_id`, `file_index_id`, `rel_path`, `phase` (`hashing`\|`init`\|`uploading`\|`rapid_hit`\|`completed`), `channel`, `bytes_transferred`, `total_bytes`, `bytes_per_second`, `current_part`, `total_parts`, `completed_parts`, `resumed`, `timestamp` |
 | `sync.run_updated` | 同步批次启动、进度计数变化或终态完成/暂停/熔断/失败 | `account_id`, `job_id`, `job_name`, `run` (`Run` 对象) |
+| `sync.run_failed` | 同步批次扫描/执行失败（同时由通知模块消费并下发 `sync_failed` 告警） | `account_id`, `job_id`, `job_name`, `run_id`, `status`, `failed_count`, `error_message` |
+| `sync.run_conflict` | 本批次发现新增同名异哈希冲突或命名拦截项（同时由通知模块消费并下发 `sync_conflict` 摘要告警） | `account_id`, `job_id`, `job_name`, `run_id`, `conflict_count`, `naming_blocked_count` |
 | `sync.issue_detected` | 扫描或同步过程中新增同名冲突或命名拦截项 | `job_id`, `run_id`, `file_id`, `rel_path`, `issue_type`, `reason`, `suggestion` |
 | `provider.status_changed` | 双模账号状态机迁移（激活、降级至 Cookie、探测恢复、风控暂停、认证过期） | `account_id`, `from`, `to`, `channel`, `reason`, `occurred_at` |
 | `auth.token_refreshed` / `auth.token_reconciled` | OpenAPI 滚动令牌续期成功或启动自愈 | `account_id`, `auth_type`, `token_version`, `reason`, `occurred_at` |

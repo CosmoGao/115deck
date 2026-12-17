@@ -373,7 +373,7 @@ func (e *Executor) processFile(
 			out.conflicts = 1
 			return out
 		}
-		return e.handleTransferError(ctx, job, runID, item, dirErr, riskGuard, out)
+		return e.handleTransferError(ctx, job, runID, item, cloud, dirErr, riskGuard, out)
 	}
 
 	// 2. 同名检查（只增不删红线）：严禁覆盖、删除或静默重命名远端已有文件。
@@ -391,7 +391,7 @@ func (e *Executor) processFile(
 		// 计算本地 SHA-1 与远端同名文件比对。
 		preSHA1, fullSHA1, hashErr := e.ensureLocalHash(ctx, job, runID, item, fullLocalPath)
 		if hashErr != nil {
-			return e.handleTransferError(ctx, job, runID, item, hashErr, riskGuard, out)
+			return e.handleTransferError(ctx, job, runID, item, cloud, hashErr, riskGuard, out)
 		}
 		_ = preSHA1
 
@@ -416,7 +416,7 @@ func (e *Executor) processFile(
 	// 3. 远端不存在同名项：流式计算 pre_sha1 + full_sha1 并缓存至 local_file_index。
 	preSHA1, fullSHA1, hashErr := e.ensureLocalHash(ctx, job, runID, item, fullLocalPath)
 	if hashErr != nil {
-		return e.handleTransferError(ctx, job, runID, item, hashErr, riskGuard, out)
+		return e.handleTransferError(ctx, job, runID, item, cloud, hashErr, riskGuard, out)
 	}
 
 	_ = e.markFileState(context.Background(), item.ID, FileStateUploading, "")
@@ -442,11 +442,11 @@ func (e *Executor) processFile(
 	var initRes *provider.UploadInitResult
 	for attempt := 0; attempt < 3; attempt++ {
 		if err := waitRiskIfDirectProvider(ctx, cloud, riskGuard, job.AccountID); err != nil {
-			return e.handleTransferError(ctx, job, runID, item, err, riskGuard, out)
+			return e.handleTransferError(ctx, job, runID, item, cloud, err, riskGuard, out)
 		}
 		res, err := cloud.UploadInit(ctx, initReq)
 		if err != nil {
-			return e.handleTransferError(ctx, job, runID, item, err, riskGuard, out)
+			return e.handleTransferError(ctx, job, runID, item, cloud, err, riskGuard, out)
 		}
 		if res.ChannelUsed != "" {
 			out.channelUsed = string(res.ChannelUsed)
@@ -459,7 +459,7 @@ func (e *Executor) processFile(
 		// 二次区间 SHA-1 校验（严格只读读取闭区间）。
 		signVal, rangeErr := e.hashRange(ctx, fullLocalPath, res.SignCheck)
 		if rangeErr != nil {
-			return e.handleTransferError(ctx, job, runID, item, fmt.Errorf("compute sign_check range %q: %w", res.SignCheck, rangeErr), riskGuard, out)
+			return e.handleTransferError(ctx, job, runID, item, cloud, fmt.Errorf("compute sign_check range %q: %w", res.SignCheck, rangeErr), riskGuard, out)
 		}
 		initReq.PickCode = res.PickCode
 		initReq.SignKey = res.SignKey
@@ -467,7 +467,7 @@ func (e *Executor) processFile(
 	}
 
 	if initRes == nil {
-		return e.handleTransferError(ctx, job, runID, item, errors.New("empty upload init response"), riskGuard, out)
+		return e.handleTransferError(ctx, job, runID, item, cloud, errors.New("empty upload init response"), riskGuard, out)
 	}
 
 	// 5A. 秒传命中：零字节上传！
@@ -503,7 +503,7 @@ func (e *Executor) processFile(
 	}
 
 	if initRes.Status != provider.StatusNeedOSSUpload || initRes.OSS == nil {
-		return e.handleTransferError(ctx, job, runID, item, fmt.Errorf("unexpected upload init status %q", initRes.Status), riskGuard, out)
+		return e.handleTransferError(ctx, job, runID, item, cloud, fmt.Errorf("unexpected upload init status %q", initRes.Status), riskGuard, out)
 	}
 
 	// 5B. 秒传未命中：桥接 T3 阿里云 OSS v2 分片断点续传 + T2 UploadResumeToken 换签 + 任务限速器。
@@ -573,7 +573,7 @@ func (e *Executor) processFile(
 		},
 	})
 	if upErr != nil {
-		return e.handleTransferError(ctx, job, runID, item, upErr, riskGuard, out)
+		return e.handleTransferError(ctx, job, runID, item, cloud, upErr, riskGuard, out)
 	}
 
 	pickCode := nonEmpty(upRes.PickCode, nonEmpty(ossParams.PickCode, initRes.PickCode))
@@ -649,6 +649,7 @@ func (e *Executor) handleTransferError(
 	job Job,
 	runID string,
 	item FileIndexItem,
+	cloud provider.CloudProvider,
 	err error,
 	riskGuard *risk.Guard,
 	out fileProcessOutcome,
@@ -672,14 +673,11 @@ func (e *Executor) handleTransferError(
 		return out
 	}
 
-	// 2. 认证过期：回退当前文件为 pending（保留断点），标记账号 auth_expired 并发射告警，暂停任务。
+	// 2. 认证过期：回退当前文件为 pending（保留断点），准确归因失效通道（OpenAPI 或 Cookie），标记账号 auth_expired 并发射告警，暂停任务。
 	if provider.IsAuthExpired(err) {
 		_ = e.markFileState(context.Background(), item.ID, FileStatePending, "")
 		if e.accounts != nil {
-			authType := out.channelUsed
-			if authType == "" {
-				authType = auth.AuthTypeOpenAPI
-			}
+			authType := resolveAuthExpiredChannel(err, cloud, out.channelUsed)
 			_ = e.accounts.MarkAuthExpired(context.Background(), job.AccountID, authType, safeMsg)
 		}
 		_ = e.recordAudit(context.Background(), job.AccountID, job.ID, runID, "auth", "error", "sync.paused_auth",
@@ -1271,6 +1269,30 @@ func waitRiskIfDirectProvider(ctx context.Context, cloud provider.CloudProvider,
 		return nil
 	}
 	return guard.WaitRequest(ctx, accountID)
+}
+
+func resolveAuthExpiredChannel(err error, cloud provider.CloudProvider, channelUsed string) string {
+	var apiErr *provider.APIError
+	if errors.As(err, &apiErr) && apiErr.Channel != "" {
+		return string(apiErr.Channel)
+	}
+	if router, ok := cloud.(*provider.Router); ok && router != nil {
+		if ch := router.LastChannel(); ch != "" {
+			return string(ch)
+		}
+		if ch := router.ActiveChannel(); ch != "" {
+			return string(ch)
+		}
+	}
+	if strings.TrimSpace(channelUsed) != "" {
+		return strings.TrimSpace(channelUsed)
+	}
+	if cloud != nil {
+		if ch := cloud.Capabilities().Channel; ch != "" {
+			return string(ch)
+		}
+	}
+	return auth.AuthTypeOpenAPI
 }
 
 func resolveExternalStop(fn func() string) string {

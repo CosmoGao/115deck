@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -245,12 +246,14 @@ func runServer() error {
 		Events:             eventBus,
 		StaticFS:           staticFS,
 		Logger:             logger,
+		ShutdownCtx:        appCtx,
 		OnDensityThreshold: scheduler.UpdateSmallFileDensityThreshold,
 	})
 
 	httpServer := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           srv.Handler(),
+		BaseContext:       func(net.Listener) context.Context { return appCtx },
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}

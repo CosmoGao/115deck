@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/CosmoGao/115deck/internal/db"
@@ -244,4 +245,60 @@ func TestScannerMinSizeAndSmallFileDensityWarning(t *testing.T) {
 	if auditCnt != 1 {
 		t.Fatalf("expected 1 small_file_density audit event, got %d", auditCnt)
 	}
+}
+
+func TestScannerConcurrentThresholdUpdateNoRace(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	database, err := db.Open(ctx, filepath.Join(tmp, "deck.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer func() { _ = database.Close() }()
+	if err := database.Migrate(ctx); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+
+	srcDir := filepath.Join(tmp, "concurrent_src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	for i := 0; i < 4; i++ {
+		_ = os.WriteFile(filepath.Join(srcDir, "f_"+string(rune('a'+i))+".dat"), []byte("tiny"), 0o644)
+	}
+
+	nowStr := "2026-12-17T08:00:00.000000000Z"
+	_, _ = database.ExecContext(ctx, `INSERT INTO accounts (id, name, created_at, updated_at) VALUES ('acc-race', 'Race', ?, ?)`, nowStr, nowStr)
+	_, _ = database.ExecContext(ctx, `
+		INSERT INTO sync_jobs (id, account_id, name, local_root, remote_cid, created_at, updated_at)
+		VALUES ('job-race', 'acc-race', 'RaceJob', ?, '0', ?, ?)`, srcDir, nowStr, nowStr)
+
+	scanner := NewScanner(ScannerConfig{DB: database, SmallFileDensityThreshold: 10})
+	job := Job{ID: "job-race", AccountID: "acc-race", Name: "RaceJob", LocalRoot: srcDir}
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 1; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+				scanner.SetSmallFileDensityThreshold(1 + (i % 50))
+			}
+		}
+	}()
+
+	for i := 0; i < 8; i++ {
+		if _, err := scanner.Scan(ctx, job, "run-race"); err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("Scan #%d: %v", i, err)
+		}
+	}
+	close(stop)
+	wg.Wait()
 }

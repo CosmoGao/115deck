@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -45,7 +46,7 @@ type Scanner struct {
 	checkpointStore           transfer.CheckpointStore
 	eventBus                  events.Bus
 	smallFileBytes            int64
-	smallFileDensityThreshold int
+	smallFileDensityThreshold atomic.Int64
 	now                       func() time.Time
 }
 
@@ -63,20 +64,21 @@ func NewScanner(cfg ScannerConfig) *Scanner {
 	if clock == nil {
 		clock = func() time.Time { return time.Now().UTC() }
 	}
-	return &Scanner{
-		db:                        cfg.DB,
-		checkpointStore:           cfg.CheckpointStore,
-		eventBus:                  cfg.EventBus,
-		smallFileBytes:            sfBytes,
-		smallFileDensityThreshold: sfThreshold,
-		now:                       clock,
+	s := &Scanner{
+		db:              cfg.DB,
+		checkpointStore: cfg.CheckpointStore,
+		eventBus:        cfg.EventBus,
+		smallFileBytes:  sfBytes,
+		now:             clock,
 	}
+	s.smallFileDensityThreshold.Store(int64(sfThreshold))
+	return s
 }
 
-// SetSmallFileDensityThreshold 热更新单目录小文件密度预警阈值。
+// SetSmallFileDensityThreshold 热更新单目录小文件密度预警阈值（并发安全）。
 func (s *Scanner) SetSmallFileDensityThreshold(threshold int) {
 	if threshold > 0 {
-		s.smallFileDensityThreshold = threshold
+		s.smallFileDensityThreshold.Store(int64(threshold))
 	}
 }
 
@@ -247,16 +249,17 @@ func (s *Scanner) Scan(ctx context.Context, job Job, runID string) (*ScanStats, 
 	}
 
 	// 单目录小文件密度预警（写入 audit_events，仅使用相对目录，绝不泄露宿主机根路径）。
+	densityThreshold := int(s.smallFileDensityThreshold.Load())
 	for relDir, count := range smallFileCounts {
-		if count > s.smallFileDensityThreshold {
+		if count > densityThreshold {
 			stats.HighDensityDirs = append(stats.HighDensityDirs, relDir)
 			_ = s.recordAudit(ctx, job.AccountID, job.ID, runID, "sync", "warning", "sync.small_file_density",
 				fmt.Sprintf("目录 %q 含 %d 个小于 %d KiB 的小文件（超过阈值 %d），可能增加 115 接口调用频次",
-					relDir, count, s.smallFileBytes/1024, s.smallFileDensityThreshold),
+					relDir, count, s.smallFileBytes/1024, densityThreshold),
 				map[string]any{
 					"rel_dir":        relDir,
 					"small_files":    count,
-					"threshold":      s.smallFileDensityThreshold,
+					"threshold":      densityThreshold,
 					"size_limit_kib": s.smallFileBytes / 1024,
 				})
 		}
@@ -284,14 +287,13 @@ func (s *Scanner) reconcileFile(
 	namingRes := CheckNaming(relPath, siblingsByParent)
 	if !namingRes.Valid {
 		issueText := namingRes.FormattedIssue()
-		// 若该文件此前已被管理员标记已知晓且本地未变化，则继续保持 acknowledged 且绝不上传。
-		if hasExisting && existing.SyncState == FileStateAcknowledged &&
-			existing.Size == size && existing.MtimeNS == mtimeNS && existing.NamingIssue == issueText {
+		// 若该文件此前已被管理员标记已知晓或已记录相同命名拦截且本地未变化，则跳过且不重复触发告警。
+		if hasExisting && existing.Size == size && existing.MtimeNS == mtimeNS && existing.NamingIssue == issueText &&
+			(existing.SyncState == FileStateAcknowledged || existing.SyncState == FileStateNamingBlocked) {
 			stats.SkippedUnchanged++
 			return nil
 		}
 
-		isNewOrChanged := !hasExisting || existing.SyncState != FileStateNamingBlocked || existing.NamingIssue != issueText
 		id := uuid.NewString()
 		if hasExisting {
 			id = existing.ID
@@ -300,29 +302,27 @@ func (s *Scanner) reconcileFile(
 			return err
 		}
 		stats.NamingBlocked++
-		if isNewOrChanged {
-			_ = s.recordAudit(ctx, job.AccountID, job.ID, runID, "sync", "warning", "sync.naming_blocked",
-				fmt.Sprintf("命名预检拦截 %q：%s", relPath, issueText),
-				map[string]any{
+		_ = s.recordAudit(ctx, job.AccountID, job.ID, runID, "sync", "warning", "sync.naming_blocked",
+			fmt.Sprintf("命名预检拦截 %q：%s", relPath, issueText),
+			map[string]any{
+				"rel_path":   relPath,
+				"codes":      namingRes.Codes,
+				"suggestion": namingRes.Suggestion,
+			})
+		if s.eventBus != nil {
+			s.eventBus.Publish(events.Event{
+				Type:      EventIssueDetected,
+				Timestamp: now,
+				Payload: map[string]any{
+					"job_id":     job.ID,
+					"run_id":     runID,
+					"file_id":    id,
 					"rel_path":   relPath,
-					"codes":      namingRes.Codes,
+					"issue_type": FileStateNamingBlocked,
+					"reason":     namingRes.Reason,
 					"suggestion": namingRes.Suggestion,
-				})
-			if s.eventBus != nil {
-				s.eventBus.Publish(events.Event{
-					Type:      EventIssueDetected,
-					Timestamp: now,
-					Payload: map[string]any{
-						"job_id":     job.ID,
-						"run_id":     runID,
-						"file_id":    id,
-						"rel_path":   relPath,
-						"issue_type": FileStateNamingBlocked,
-						"reason":     namingRes.Reason,
-						"suggestion": namingRes.Suggestion,
-					},
-				})
-			}
+				},
+			})
 		}
 		return nil
 	}
@@ -333,8 +333,8 @@ func (s *Scanner) reconcileFile(
 		case FileStateSynced:
 			stats.SkippedUnchanged++
 			return nil
-		case FileStateConflict, FileStateAcknowledged:
-			// 已记录的同名异哈希冲突或已确认记录在本地文件未修改前保持原态、不重复上传。
+		case FileStateConflict, FileStateNamingBlocked, FileStateAcknowledged:
+			// 已记录的同名异哈希冲突、上游命名拒绝或已确认记录在本地文件未修改前保持原态、不重复上传或重试。
 			stats.SkippedUnchanged++
 			return nil
 		case FileStatePending, FileStateUploading, FileStateFailed:

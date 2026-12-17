@@ -1009,6 +1009,295 @@ func (p *expiringSTSProvider) UploadInit(ctx context.Context, req provider.Uploa
 	return res, err
 }
 
+func TestE2E_CookieOnlyAuthExpiredAttributionAndAlert(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	database, err := db.Open(ctx, filepath.Join(tmp, "deck.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer func() { _ = database.Close() }()
+	if err := database.Migrate(ctx); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+	key, err := crypto.LoadOrGenerateMasterKey("", filepath.Join(tmp, ".master.key"))
+	if err != nil {
+		t.Fatalf("master key: %v", err)
+	}
+	vault, err := crypto.NewVault(key)
+	if err != nil {
+		t.Fatalf("vault: %v", err)
+	}
+
+	bus := events.NewMemoryBus()
+	var (
+		mu          sync.Mutex
+		gotPayloads []map[string]any
+	)
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var m map[string]any
+		_ = json.Unmarshal(b, &m)
+		mu.Lock()
+		gotPayloads = append(gotPayloads, m)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer whSrv.Close()
+
+	notifySvc := notify.NewService(notify.ServiceConfig{DB: database, Vault: vault, EventBus: bus})
+	bgCtx, cancelBg := context.WithCancel(ctx)
+	defer cancelBg()
+	notifySvc.Start(bgCtx)
+	if _, err := notifySvc.CreateChannel(ctx, notify.CreateChannelInput{
+		Name: "CookieAlertHook", ChannelType: notify.ChannelWebhook, WebhookURL: whSrv.URL + "/hook",
+	}); err != nil {
+		t.Fatalf("CreateChannel: %v", err)
+	}
+
+	// 订阅进程内总线验证发出的事件名为 auth.cookie_expired。
+	evCh, unsub := bus.Subscribe(bgCtx, 32)
+	defer unsub()
+
+	ckCloud := newMockCloudProvider("http://127.0.0.1:1")
+	ckCloud.channel = provider.ChannelCookie
+	ckCloud.injectedErr = &provider.APIError{
+		Sentinel:   provider.ErrAuthExpired,
+		Channel:    provider.ChannelCookie,
+		Operation:  "listDir",
+		HTTPStatus: http.StatusUnauthorized,
+		Message:    "cookie session expired",
+	}
+
+	authStore := auth.NewStore(database, vault, tmp)
+	ckMgr := auth.NewCookieManager(auth.CookieManagerConfig{Store: authStore, EventBus: bus})
+	guard := risk.NewGuard(risk.Config{RequestsPerSecond: 1000, Burst: 100, FileInterval: 0, FileJitter: 0, EventBus: bus})
+	accMgr := accounts.NewManager(accounts.ManagerConfig{
+		DB:            database,
+		Vault:         vault,
+		AuthStore:     authStore,
+		CookieManager: ckMgr,
+		RiskGuard:     guard,
+		EventBus:      bus,
+		CookieProviderFactory: func(accountID string) provider.CloudProvider {
+			return ckCloud
+		},
+	})
+
+	acc, err := accMgr.CreateAccount(ctx, accounts.CreateAccountInput{
+		Name:        "CookieOnlyAcc",
+		RoutingMode: provider.RoutingCookieOnly,
+	})
+	if err != nil {
+		t.Fatalf("CreateAccount: %v", err)
+	}
+	if _, _, err := accMgr.ImportCookie(ctx, acc.ID, "UID=2001_A1_1; CID=cid_ck_only; SEID=seid_ck_only", auth.ChannelAlipayMini); err != nil {
+		t.Fatalf("ImportCookie: %v", err)
+	}
+
+	srcDir := filepath.Join(tmp, "ck_src")
+	_ = os.MkdirAll(srcDir, 0o755)
+	_ = os.WriteFile(filepath.Join(srcDir, "doc.bin"), []byte("hello"), 0o644)
+
+	exec := NewExecutor(ExecutorConfig{DB: database, Accounts: accMgr, EventBus: bus})
+	sched := NewScheduler(SchedulerConfig{DB: database, Executor: exec, EventBus: bus})
+	zeroInt := 0
+	job, err := sched.CreateJob(ctx, CreateJobInput{
+		AccountID: acc.ID, Name: "CookieJob", LocalRoot: srcDir, RemoteCID: "0",
+		FileIntervalMS: &zeroInt, JitterMS: &zeroInt,
+	})
+	if err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+
+	run, err := sched.RunJobSync(ctx, job.ID, TriggerManual)
+	if err != nil {
+		t.Fatalf("RunJobSync: %v", err)
+	}
+	if run.Status != RunStatusPaused {
+		t.Fatalf("expected paused run on cookie auth expiration, got %+v", run)
+	}
+
+	// 断言 1：auth_credentials 中 auth_type='cookie' 被正确标为 expired。
+	var cookieRefreshStatus string
+	if err := database.QueryRowContext(ctx, `SELECT refresh_status FROM auth_credentials WHERE account_id = ? AND auth_type = 'cookie'`, acc.ID).Scan(&cookieRefreshStatus); err != nil {
+		t.Fatalf("query cookie credential: %v", err)
+	}
+	if cookieRefreshStatus != auth.RefreshStatusExpired {
+		t.Fatalf("expected cookie credential refresh_status=expired, got %q", cookieRefreshStatus)
+	}
+
+	// 断言 2：事件总线收到 auth.cookie_expired，而非 auth.expired。
+	gotCookieEv := false
+	deadline := time.After(2 * time.Second)
+	for !gotCookieEv {
+		select {
+		case ev := <-evCh:
+			if ev.Type == auth.EventAuthExpired {
+				t.Fatalf("expected auth.cookie_expired, but received OpenAPI auth.expired: %+v", ev)
+			}
+			if ev.Type == auth.EventCookieExpired {
+				gotCookieEv = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for auth.cookie_expired event")
+		}
+	}
+
+	// 断言 3：Webhook 收到 auth_type="cookie" 且标题明确指向独立端 Cookie。
+	waitForAlerts(t, &mu, func() int { return len(gotPayloads) }, 1)
+	mu.Lock()
+	defer mu.Unlock()
+	p := gotPayloads[0]
+	title, _ := p["title"].(string)
+	details, _ := p["details"].(map[string]any)
+	if details["auth_type"] != auth.AuthTypeCookie || !strings.Contains(title, "Cookie") {
+		t.Fatalf("expected cookie alert attribution, got title=%q details=%+v", title, details)
+	}
+}
+
+type invalidNameProvider struct {
+	*mockCloudProvider
+	badNames map[string]bool
+}
+
+func (p *invalidNameProvider) UploadInit(ctx context.Context, req provider.UploadInitRequest) (*provider.UploadInitResult, error) {
+	p.mu.Lock()
+	isBad := p.badNames[req.FileName]
+	if isBad {
+		p.initCalls++
+	}
+	p.mu.Unlock()
+	if isBad {
+		return nil, &provider.APIError{
+			Sentinel:  provider.ErrInvalidName,
+			Channel:   p.channel,
+			Operation: "uploadInit",
+			Code:      20022,
+			Message:   "invalid filename rejected by upstream",
+		}
+	}
+	return p.mockCloudProvider.UploadInit(ctx, req)
+}
+
+func TestE2E_NamingBlockedNoRetryLoopAndNoDuplicateAlerts(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	database, err := db.Open(ctx, filepath.Join(tmp, "deck.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer func() { _ = database.Close() }()
+	if err := database.Migrate(ctx); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+	key, err := crypto.LoadOrGenerateMasterKey("", filepath.Join(tmp, ".master.key"))
+	if err != nil {
+		t.Fatalf("master key: %v", err)
+	}
+	vault, err := crypto.NewVault(key)
+	if err != nil {
+		t.Fatalf("vault: %v", err)
+	}
+	nowStr := time.Now().UTC().Format(utcTimestampLayout)
+	_, _ = database.ExecContext(ctx, `INSERT INTO accounts (id, name, status, created_at, updated_at) VALUES ('acc-nb', 'NamingAcc', 'active_openapi', ?, ?)`, nowStr, nowStr)
+
+	bus := events.NewMemoryBus()
+	var (
+		alertMu     sync.Mutex
+		alertBodies []string
+	)
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		alertMu.Lock()
+		alertBodies = append(alertBodies, string(b))
+		alertMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer whSrv.Close()
+
+	notifySvc := notify.NewService(notify.ServiceConfig{DB: database, Vault: vault, EventBus: bus})
+	bgCtx, cancelBg := context.WithCancel(ctx)
+	defer cancelBg()
+	notifySvc.Start(bgCtx)
+	if _, err := notifySvc.CreateChannel(ctx, notify.CreateChannelInput{
+		Name: "NamingHook", ChannelType: notify.ChannelWebhook, WebhookURL: whSrv.URL + "/hook",
+	}); err != nil {
+		t.Fatalf("CreateChannel: %v", err)
+	}
+
+	srcDir := filepath.Join(tmp, "naming_loop_src")
+	_ = os.MkdirAll(srcDir, 0o755)
+	_ = os.WriteFile(filepath.Join(srcDir, " lead_space.txt"), []byte("local-bad"), 0o644)
+	_ = os.WriteFile(filepath.Join(srcDir, "upstream_bad.bin"), []byte("upstream-bad"), 0o644)
+
+	baseCloud := newMockCloudProvider("http://127.0.0.1:1")
+	cloud := &invalidNameProvider{
+		mockCloudProvider: baseCloud,
+		badNames:          map[string]bool{"upstream_bad.bin": true},
+	}
+	guard := risk.NewGuard(risk.Config{RequestsPerSecond: 1000, Burst: 100, FileInterval: 0, FileJitter: 0})
+	rt := &simpleTestRuntime{provider: cloud, guard: guard}
+
+	exec := NewExecutor(ExecutorConfig{DB: database, Accounts: rt, EventBus: bus})
+	sched := NewScheduler(SchedulerConfig{DB: database, Executor: exec, EventBus: bus})
+	zeroInt := 0
+	job, err := sched.CreateJob(ctx, CreateJobInput{
+		AccountID: "acc-nb", Name: "NamingLoopJob", LocalRoot: srcDir, RemoteCID: "0",
+		FileIntervalMS: &zeroInt, JitterMS: &zeroInt,
+	})
+	if err != nil {
+		t.Fatalf("CreateJob: %v", err)
+	}
+
+	// 第 1 轮：本地拦截 1 个、上游 ErrInvalidName 拦截 1 个，共产生 2 项命名异常并发送 1 次摘要告警。
+	run1, err := sched.RunJobSync(ctx, job.ID, TriggerManual)
+	if err != nil {
+		t.Fatalf("RunJobSync #1: %v", err)
+	}
+	if run1.Status != RunStatusCompleted || run1.NamingBlockedCount != 2 {
+		t.Fatalf("expected run1 completed with naming_blocked_count=2, got %+v", run1)
+	}
+	if baseCloud.initCalls != 1 {
+		t.Fatalf("expected exactly 1 UploadInit call on run1 for upstream_bad.bin, got %d", baseCloud.initCalls)
+	}
+	waitForAlerts(t, &alertMu, func() int { return len(alertBodies) }, 1)
+
+	// 第 2 轮（本地无任何改动）：两文件均保持 naming_blocked，零上游重试，且绝不重复发送告警！
+	baseCloud.mu.Lock()
+	baseCloud.initCalls = 0
+	baseCloud.mu.Unlock()
+
+	run2, err := sched.RunJobSync(ctx, job.ID, TriggerCron)
+	if err != nil {
+		t.Fatalf("RunJobSync #2: %v", err)
+	}
+	if run2.Status != RunStatusCompleted || run2.NamingBlockedCount != 0 {
+		t.Fatalf("expected run2 completed with 0 new naming_blocked, got %+v", run2)
+	}
+	if baseCloud.initCalls != 0 {
+		t.Fatalf("expected 0 UploadInit retries on run2 for unchanged upstream naming_blocked file, got %d", baseCloud.initCalls)
+	}
+
+	// 短暂等待确认没有额外重复告警发出。
+	time.Sleep(150 * time.Millisecond)
+	alertMu.Lock()
+	gotAlerts := len(alertBodies)
+	alertMu.Unlock()
+	if gotAlerts != 1 {
+		t.Fatalf("expected no duplicate conflict/naming alerts on unchanged re-run, got %d alerts", gotAlerts)
+	}
+
+	// 确认 DB 中两条记录仍为 naming_blocked，未丢失状态。
+	var blockedCnt int
+	_ = database.QueryRowContext(ctx, `SELECT COUNT(1) FROM local_file_index WHERE job_id = ? AND sync_state = 'naming_blocked'`, job.ID).Scan(&blockedCnt)
+	if blockedCnt != 2 {
+		t.Fatalf("expected 2 persistent naming_blocked rows in DB, got %d", blockedCnt)
+	}
+}
+
 func waitForAlerts(t *testing.T, mu *sync.Mutex, countFn func() int, want int) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
