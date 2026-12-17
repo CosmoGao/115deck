@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   api,
   onSessionUnauthorized,
@@ -10,6 +10,7 @@ import {
 import { BRAND } from "./brand";
 import {
   IconDashboard,
+  IconInsights,
   IconLink,
   IconLogout,
   IconMenu,
@@ -26,6 +27,10 @@ import { ConnectionsPage } from "./pages/ConnectionsPage";
 import { DashboardPage } from "./pages/DashboardPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { SyncPage } from "./pages/SyncPage";
+
+const InsightsPage = lazy(() =>
+  import("./pages/InsightsPage").then((mod) => ({ default: mod.InsightsPage }))
+);
 import { routeToPath, useAppRouter, type AppRoute } from "./router";
 import { LiveStreamProvider } from "./sse";
 
@@ -101,23 +106,25 @@ function AppInner() {
     setLoadError(null);
     try {
       const [h, a] = await Promise.all([api.getHealth(), api.getAuthStatus()]);
-      setHealth(h);
-      setAuthStatus(a);
+      let nextCaps: CapabilitiesResponse | null = null;
+      let nextTheme: ThemePreference | null = null;
       if (a.authenticated) {
         const [caps, settingsRes] = await Promise.all([
           api.getCapabilities(),
           api.getSettings().catch(() => null),
         ]);
-        setCapabilities(caps);
-        if (settingsRes?.settings?.theme) {
-          const serverTheme = settingsRes.settings.theme;
-          if (serverTheme === "light" || serverTheme === "dark" || serverTheme === "system") {
-            setThemePref(serverTheme);
-          }
+        nextCaps = caps;
+        const serverTheme = settingsRes?.settings?.theme;
+        if (serverTheme === "light" || serverTheme === "dark" || serverTheme === "system") {
+          nextTheme = serverTheme;
         }
-      } else {
-        setCapabilities(null);
       }
+      setHealth(h);
+      setCapabilities(nextCaps);
+      if (nextTheme) {
+        setThemePref(nextTheme);
+      }
+      setAuthStatus(a);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : "无法连接到 115Deck 服务端");
     } finally {
@@ -187,6 +194,14 @@ function AppInner() {
     );
   }, [capabilities]);
 
+  const insightsEnabled = useMemo(() => {
+    if (!capabilities) return false;
+    return (
+      capabilities.modules.some((m) => m.id === "insights" && m.enabled) ||
+      capabilities.capabilities.includes("insights")
+    );
+  }, [capabilities]);
+
   const notifyEnabled = useMemo(() => {
     if (!capabilities) return false;
     return (
@@ -202,13 +217,18 @@ function AppInner() {
     if (syncEnabled) {
       list.push({ route: "sync", label: "同步备份", icon: <IconSync size={20} /> });
     }
+    if (insightsEnabled) {
+      list.push({ route: "insights", label: "盘库与治理", icon: <IconInsights size={20} /> });
+    }
     list.push({ route: "connections", label: "连接与凭证", icon: <IconLink size={20} /> });
     list.push({ route: "settings", label: "通知与设置", icon: <IconSettings size={20} /> });
     return list;
-  }, [syncEnabled]);
+  }, [syncEnabled, insightsEnabled]);
 
   const activeRoute: AppRoute =
-    location.route === "sync" && !syncEnabled ? "dashboard" : location.route;
+    (location.route === "sync" && !syncEnabled) || (location.route === "insights" && !insightsEnabled)
+      ? "dashboard"
+      : location.route;
 
   const logoSrc = effectiveTheme === "dark" ? BRAND.logoDark : BRAND.logoLight;
   const toggleLabel = effectiveTheme === "dark" ? "切换浅色主题" : "切换深色主题";
@@ -356,12 +376,35 @@ function AppInner() {
 
           <main id="main-content" tabIndex={-1} className="deck-main-scroll">
             {activeRoute === "dashboard" ? (
-              <DashboardPage health={health} syncEnabled={syncEnabled} onNavigate={navigate} />
+              <DashboardPage
+                health={health}
+                syncEnabled={syncEnabled}
+                insightsEnabled={insightsEnabled}
+                onNavigate={navigate}
+              />
             ) : activeRoute === "sync" && syncEnabled ? (
               <SyncPage
                 initialParams={location.params}
                 onNavigateTab={(query) => navigate("sync", query)}
               />
+            ) : activeRoute === "insights" && insightsEnabled ? (
+              <Suspense
+                fallback={
+                  <div className="deck-main-inner">
+                    <div className="deck-card flex items-center gap-2" role="status" aria-live="polite">
+                      <span className="deck-spinner" aria-hidden="true" />
+                      <span className="deck-text-muted">正在加载盘库与治理模块…</span>
+                    </div>
+                  </div>
+                }
+              >
+                <InsightsPage
+                  initialParams={location.params}
+                  syncEnabled={syncEnabled}
+                  onNavigateTab={(query) => navigate("insights", query)}
+                  onNavigate={navigate}
+                />
+              </Suspense>
             ) : activeRoute === "connections" ? (
               <ConnectionsPage onAccountsChanged={() => void refreshCapabilities()} />
             ) : (

@@ -200,6 +200,7 @@ body {
 }
 
 .deck-main-scroll {
+  position: relative;
   min-height: 0;
   min-width: 0;
   overflow-y: auto;
@@ -923,6 +924,7 @@ body {
 
 /* 数据表：容器局部横滚，行高 >= 40px，不裁切 */
 .deck-table-wrap {
+  position: relative;
   width: 100%;
   max-width: 100%;
   overflow-x: auto;
@@ -1325,5 +1327,177 @@ body {
   }
   .deck-main-scroll {
     padding: var(--space-3);
+  }
+}
+
+/* 盘库与治理（Insights）语义扩展样式（严格仅引用 tokens.css 语义变量） */
+.deck-subpanel.deck-card-interactive {
+  border-color: var(--color-control-border);
+}
+
+.deck-insights-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  background-color: var(--color-surface);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-card);
+  min-width: 0;
+}
+
+.deck-insights-bar-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.deck-insights-account-picker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.deck-category-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  width: 100%;
+  padding: var(--space-4);
+  text-align: left;
+  background-color: var(--color-surface);
+  color: var(--color-text);
+  border: var(--border-width) solid var(--color-control-border);
+  border-radius: var(--radius-card);
+  cursor: pointer;
+  min-width: 0;
+  transition:
+    background-color var(--duration-fast) ease,
+    border-color var(--duration-fast) ease,
+    color var(--duration-fast) ease;
+}
+
+.deck-category-card:hover {
+  background-color: var(--color-surface-hover);
+  border-color: var(--color-control-border-hover);
+}
+
+.deck-category-card:active {
+  background-color: var(--color-surface-active);
+  border-color: var(--color-control-border-active);
+}
+
+.deck-category-card[aria-pressed="true"] {
+  background-color: var(--color-selected-bg);
+  color: var(--color-selected-fg);
+  border-color: var(--color-primary);
+}
+
+.deck-category-card[aria-pressed="true"] .deck-text-muted {
+  color: var(--color-selected-fg);
+}
+
+/* 原生语义图表进度条（使用 chart-1..6，禁止只靠色相区分，均配套文字标签与数值） */
+.deck-chart-bar-track {
+  width: 100%;
+  height: 10px;
+  border-radius: var(--radius-badge);
+  background-color: var(--color-surface-active);
+  border: var(--border-width) solid var(--color-border);
+  overflow: hidden;
+}
+
+.deck-chart-bar-fill {
+  height: 100%;
+  min-width: 2px;
+  transition: width var(--duration-normal) ease;
+}
+
+.deck-chart-fill-1 {
+  background-color: var(--color-chart-1);
+}
+
+.deck-chart-fill-2 {
+  background-color: var(--color-chart-2);
+}
+
+.deck-chart-fill-3 {
+  background-color: var(--color-chart-3);
+}
+
+.deck-chart-fill-4 {
+  background-color: var(--color-chart-4);
+}
+
+.deck-chart-fill-5 {
+  background-color: var(--color-chart-5);
+}
+
+.deck-chart-fill-6 {
+  background-color: var(--color-chart-6);
+}
+
+.deck-chart-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  border: var(--border-width) solid var(--color-surface);
+  flex-shrink: 0;
+}
+
+/* 只读 POSIX 脚本代码预览容器 */
+.deck-code-preview {
+  margin: 0;
+  padding: var(--space-4);
+  border-radius: var(--radius-control);
+  border: var(--border-width) solid var(--color-border);
+  background-color: var(--color-bg);
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
+  overflow: auto;
+  max-height: 46vh;
+  white-space: pre;
+  tab-size: 2;
+}
+
+/* 展开详情行（如 SHA-1 重复文件副本列表） */
+.deck-expand-cell {
+  background-color: var(--color-bg);
+  padding: var(--space-3) var(--space-4);
+}
+
+/* 违规名称首尾空格可视化标记（保留精确文本，仅以柔和语义背景提示） */
+.deck-path-code {
+  font-family: var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 767px) {
+  .deck-insights-bar {
+    flex-direction: column;
+    align-items: stretch;
+    padding: var(--space-3);
+  }
+  .deck-insights-bar-main {
+    flex: none;
+    width: 100%;
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .deck-insights-account-picker {
+    width: 100%;
+    flex-direction: column;
+    align-items: stretch;
   }
 }

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 
-export type AppRoute = "dashboard" | "sync" | "connections" | "settings";
+export type AppRoute = "dashboard" | "sync" | "insights" | "connections" | "settings";
 
 export interface RouteLocation {
   route: AppRoute;
@@ -12,6 +12,7 @@ const PATH_TO_ROUTE: Record<string, AppRoute> = {
   "/": "dashboard",
   "/dashboard": "dashboard",
   "/sync": "sync",
+  "/insights": "insights",
   "/connections": "connections",
   "/settings": "settings",
 };

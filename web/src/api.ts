@@ -427,6 +427,421 @@ export interface SettingsResponse {
   };
 }
 
+// --- 盘库与治理模块（v0.2 Insights）契约类型 ---
+
+export type SnapshotMode = "auto" | "export_dir" | "paged_bfs";
+export type SnapshotStrategy = "export_dir" | "paged_bfs" | "export_dir_fallback_bfs" | string;
+
+export interface InsightsSummary {
+  account_id?: string;
+  active_snapshots: number;
+  active_compares: number;
+  active_naming_audits: number;
+  active_patrol_runs: number;
+  patrol_schedules_total: number;
+  patrol_schedules_enabled: number;
+  latest_snapshot_id?: string;
+  latest_snapshot_at?: string | null;
+  latest_snapshot_status?: string;
+  cached_files: number;
+  cached_dirs: number;
+  cached_bytes: number;
+  duplicate_groups: number;
+  duplicate_files: number;
+  reclaimable_bytes: number;
+  latest_compare_run_id?: string;
+  latest_compare_at?: string | null;
+  latest_conflict_count: number;
+  latest_local_only_count: number;
+  latest_naming_run_id?: string;
+  latest_naming_at?: string | null;
+  latest_naming_issue_count: number;
+  latest_patrol_run_id?: string;
+  latest_patrol_at?: string | null;
+  latest_patrol_status?: string;
+}
+
+export interface TreeSnapshot {
+  id: string;
+  account_id: string;
+  root_cid: string;
+  root_path_display: string;
+  mode_requested: SnapshotMode | string;
+  strategy_used: SnapshotStrategy;
+  channel_used?: string;
+  status: string;
+  page_size: number;
+  dirs_scanned: number;
+  files_scanned: number;
+  total_bytes: number;
+  pending_dirs: number;
+  requests_made: number;
+  export_id?: string;
+  cursor_json?: string;
+  error_message?: string;
+  started_at: string;
+  finished_at?: string | null;
+  updated_at: string;
+  running: boolean;
+  resumable: boolean;
+}
+
+export interface StartSnapshotInput {
+  account_id: string;
+  root_cid?: string;
+  root_path_display?: string;
+  mode?: SnapshotMode;
+  page_size?: number;
+}
+
+export type CompareCategory =
+  | "matched"
+  | "local_only"
+  | "remote_only"
+  | "conflict_sha1"
+  | "moved_or_renamed";
+
+export interface CompareRun {
+  id: string;
+  account_id: string;
+  snapshot_id?: string;
+  sync_job_id?: string;
+  local_root: string;
+  source_mount_status: "ro" | "rw" | "unknown" | string;
+  source_writable_warning: boolean;
+  remote_cid: string;
+  remote_path_display: string;
+  verify_sha1: boolean;
+  exclude_rules: string[];
+  status: string;
+  local_files_scanned: number;
+  remote_files_loaded: number;
+  matched_count: number;
+  matched_bytes: number;
+  local_only_count: number;
+  local_only_bytes: number;
+  remote_only_count: number;
+  remote_only_bytes: number;
+  conflict_sha1_count: number;
+  conflict_sha1_bytes: number;
+  moved_or_renamed_count: number;
+  moved_or_renamed_bytes: number;
+  error_message?: string;
+  started_at: string;
+  finished_at?: string | null;
+  updated_at: string;
+  running: boolean;
+}
+
+export interface CompareItem {
+  id: number;
+  run_id: string;
+  category: CompareCategory | string;
+  rel_path: string;
+  remote_path?: string;
+  local_size: number;
+  remote_size: number;
+  local_sha1?: string;
+  remote_sha1?: string;
+  remote_file_id?: string;
+  remote_pick_code?: string;
+  note?: string;
+}
+
+export interface StartCompareInput {
+  account_id?: string;
+  snapshot_id?: string;
+  sync_job_id?: string;
+  local_root?: string;
+  remote_cid?: string;
+  remote_path_display?: string;
+  verify_sha1?: boolean;
+  exclude_rules?: string[];
+}
+
+export type NamingSourceType = "local" | "remote_snapshot";
+export type NamingSeverity = "error" | "warning";
+
+export interface NamingAuditRun {
+  id: string;
+  source_type: NamingSourceType | string;
+  account_id?: string;
+  snapshot_id?: string;
+  sync_job_id?: string;
+  local_root?: string;
+  source_mount_status: "ro" | "rw" | "unknown" | string;
+  source_writable_warning: boolean;
+  remote_cid: string;
+  remote_path_display: string;
+  exclude_rules: string[];
+  status: string;
+  scanned_entries: number;
+  issue_count: number;
+  error_count: number;
+  warning_count: number;
+  fixable_count: number;
+  error_message?: string;
+  started_at: string;
+  finished_at?: string | null;
+  updated_at: string;
+}
+
+export interface NamingAuditItem {
+  id: number;
+  run_id: string;
+  rel_path: string;
+  parent_rel_path: string;
+  name: string;
+  is_dir: boolean;
+  severity: NamingSeverity | string;
+  rule_codes: string[];
+  reasons: string[];
+  suggestion: string;
+  proposed_name?: string;
+  proposed_rel_path?: string;
+  fixable: boolean;
+  remote_file_id?: string;
+}
+
+export interface StartNamingAuditInput {
+  source_type: NamingSourceType;
+  account_id?: string;
+  snapshot_id?: string;
+  sync_job_id?: string;
+  local_root?: string;
+  remote_cid?: string;
+  remote_path_display?: string;
+  exclude_rules?: string[];
+}
+
+export interface NamingFixOperation {
+  rel_path: string;
+  proposed_rel_path: string;
+  is_dir: boolean;
+  depth: number;
+  rule_codes: string[];
+}
+
+export interface NamingFixScript {
+  run_id: string;
+  filename: string;
+  content_type: string;
+  operations_count: number;
+  operations: NamingFixOperation[];
+  script: string;
+  warning: string;
+}
+
+export interface StorageOverview {
+  account_id: string;
+  root_cid: string;
+  snapshot_id?: string;
+  snapshot_finished_at?: string | null;
+  strategy_used?: string;
+  channel_used?: string;
+  total_files: number;
+  total_dirs: number;
+  total_bytes: number;
+  duplicate_groups: number;
+  duplicate_files: number;
+  reclaimable_bytes: number;
+}
+
+export interface StorageDuplicateCopy {
+  file_id: string;
+  name: string;
+  rel_path: string;
+  parent_cid: string;
+  pick_code?: string;
+  remote_updated_at?: string | null;
+}
+
+export interface StorageDuplicateGroup {
+  sha1: string;
+  file_size: number;
+  copy_count: number;
+  reclaimable_bytes: number;
+  copies: StorageDuplicateCopy[];
+}
+
+export interface StorageDuplicatesPage {
+  groups: StorageDuplicateGroup[];
+  total_groups: number;
+  total_reclaimable_bytes: number;
+  page: number;
+  page_size: number;
+}
+
+export interface StorageDirUsage {
+  file_id: string;
+  parent_cid: string;
+  name: string;
+  rel_path: string;
+  depth: number;
+  total_bytes: number;
+  direct_bytes: number;
+  file_count: number;
+  dir_count: number;
+  share_ratio: number;
+}
+
+export interface StorageTopDirsResult {
+  account_id: string;
+  root_cid: string;
+  parent_cid: string;
+  parent_rel_path: string;
+  parent_total_bytes: number;
+  scope_total_bytes: number;
+  max_depth: number;
+  limit: number;
+  dirs: StorageDirUsage[];
+}
+
+export interface StorageCategoryUsage {
+  category: string;
+  file_count: number;
+  total_bytes: number;
+  share_ratio: number;
+}
+
+export interface StorageExtensionUsage {
+  ext: string;
+  category: string;
+  file_count: number;
+  total_bytes: number;
+  share_ratio: number;
+}
+
+export interface StorageTypeBreakdownResult {
+  account_id: string;
+  root_cid: string;
+  total_files: number;
+  total_bytes: number;
+  categories: StorageCategoryUsage[];
+  extensions: StorageExtensionUsage[];
+}
+
+export interface StorageTemperatureBucket {
+  bucket: string;
+  label: string;
+  file_count: number;
+  total_bytes: number;
+  share_ratio: number;
+}
+
+export interface StorageTemperatureResult {
+  account_id: string;
+  root_cid: string;
+  reference_at: string;
+  total_files: number;
+  total_bytes: number;
+  buckets: StorageTemperatureBucket[];
+}
+
+export interface PatrolSummary {
+  snapshot_status?: string;
+  snapshot_strategy?: string;
+  snapshot_channel?: string;
+  compare_executed: boolean;
+  naming_executed: boolean;
+  naming_source_type?: string;
+  storage_executed: boolean;
+  total_files: number;
+  total_bytes: number;
+  duplicate_groups: number;
+  reclaimable_bytes: number;
+  local_only_count: number;
+  conflict_count: number;
+  naming_issue_count: number;
+  has_issues: boolean;
+}
+
+export interface PatrolRun {
+  id: string;
+  schedule_id: string;
+  schedule_name?: string;
+  account_id: string;
+  trigger_type: string;
+  status: string;
+  snapshot_id?: string;
+  compare_run_id?: string;
+  naming_run_id?: string;
+  total_files: number;
+  total_bytes: number;
+  reclaimable_bytes: number;
+  duplicate_groups: number;
+  local_only_count: number;
+  conflict_count: number;
+  naming_issue_count: number;
+  summary?: PatrolSummary | null;
+  error_message?: string;
+  started_at: string;
+  finished_at?: string | null;
+  updated_at: string;
+  running: boolean;
+}
+
+export interface PatrolScheduleView {
+  id: string;
+  account_id: string;
+  name: string;
+  enabled: boolean;
+  schedule_cron: string;
+  root_cid: string;
+  root_path_display: string;
+  snapshot_mode: SnapshotMode | string;
+  sync_job_id?: string;
+  local_root?: string;
+  exclude_rules: string[];
+  run_compare: boolean;
+  run_naming_audit: boolean;
+  run_storage_insights: boolean;
+  notify_on_complete: boolean;
+  notify_only_on_issues: boolean;
+  last_run_at?: string | null;
+  created_at: string;
+  updated_at: string;
+  source_mount?: MountCheckResult | null;
+  source_writable_warning: boolean;
+  running: boolean;
+  last_run?: PatrolRun | null;
+}
+
+export interface CreatePatrolInput {
+  account_id: string;
+  name: string;
+  enabled?: boolean;
+  schedule_cron: string;
+  root_cid?: string;
+  root_path_display?: string;
+  snapshot_mode?: SnapshotMode;
+  sync_job_id?: string;
+  local_root?: string;
+  exclude_rules?: string[];
+  run_compare?: boolean;
+  run_naming_audit?: boolean;
+  run_storage_insights?: boolean;
+  notify_on_complete?: boolean;
+  notify_only_on_issues?: boolean;
+}
+
+export interface UpdatePatrolInput {
+  name?: string;
+  enabled?: boolean;
+  schedule_cron?: string;
+  root_cid?: string;
+  root_path_display?: string;
+  snapshot_mode?: SnapshotMode;
+  sync_job_id?: string;
+  local_root?: string;
+  exclude_rules?: string[];
+  run_compare?: boolean;
+  run_naming_audit?: boolean;
+  run_storage_insights?: boolean;
+  notify_on_complete?: boolean;
+  notify_only_on_issues?: boolean;
+}
+
 export class ApiError extends Error {
   status: number;
   code: string;
@@ -507,6 +922,35 @@ function withQuery(path: string, params: Record<string, string | number | boolea
   }
   const str = qs.toString();
   return str ? `${path}?${str}` : path;
+}
+
+async function requestAttachment(url: string, fallbackFilename: string): Promise<{ blob: Blob; filename: string }> {
+  const res = await fetch(url, {
+    credentials: "same-origin",
+  });
+  if (!res.ok) {
+    let msg = `导出失败（HTTP ${res.status}）`;
+    let code = `http_${res.status}`;
+    try {
+      const err = (await res.json()) as ApiErrorPayload;
+      if (err?.error?.message) msg = err.error.message;
+      if (err?.error?.code) code = err.error.code;
+    } catch {
+      // 忽略非 JSON 响应体
+    }
+    if (res.status === 401) {
+      for (const listener of unauthorizedListeners) {
+        listener();
+      }
+    }
+    throw new ApiError(res.status, code, msg);
+  }
+  const disposition = res.headers.get("Content-Disposition") ?? "";
+  const quotedMatch = /filename="([^"]+)"/.exec(disposition);
+  const plainMatch = /filename=([^;\s]+)/.exec(disposition);
+  const filename = quotedMatch?.[1] ?? plainMatch?.[1] ?? fallbackFilename;
+  const blob = await res.blob();
+  return { blob, filename };
 }
 
 export const api = {
@@ -687,31 +1131,158 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ current_password, new_password }),
     }),
-  exportDiagnostics: async (): Promise<{ blob: Blob; filename: string }> => {
-    const res = await fetch("/api/v1/diagnostics/export", {
-      credentials: "same-origin",
-    });
-    if (!res.ok) {
-      let msg = `导出失败（HTTP ${res.status}）`;
-      let code = `http_${res.status}`;
-      try {
-        const err = (await res.json()) as ApiErrorPayload;
-        if (err?.error?.message) msg = err.error.message;
-        if (err?.error?.code) code = err.error.code;
-      } catch {
-        // 忽略非 JSON 响应体
-      }
-      if (res.status === 401) {
-        for (const listener of unauthorizedListeners) {
-          listener();
-        }
-      }
-      throw new ApiError(res.status, code, msg);
+  exportDiagnostics: () => requestAttachment("/api/v1/diagnostics/export", "115deck-diagnostics.json"),
+
+  // 盘库与治理模块（v0.2 Insights，全程云端只读审计 & 源盘 :ro 零写入）
+  getInsightsSummary: (accountId?: string) =>
+    requestJSON<InsightsSummary>(withQuery("/api/v1/modules/insights/summary", { account_id: accountId })),
+
+  // 云端元数据快照
+  listSnapshots: (params: {
+    account_id?: string;
+    root_cid?: string;
+    status?: string;
+    limit?: number;
+    offset?: number;
+  } = {}) => requestJSON<{ items: TreeSnapshot[] }>(withQuery("/api/v1/modules/insights/snapshots", params)),
+  startSnapshot: (input: StartSnapshotInput) =>
+    requestJSON<{ snapshot: TreeSnapshot }>("/api/v1/modules/insights/snapshots", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  getSnapshot: (id: string) =>
+    requestJSON<{ snapshot: TreeSnapshot }>(`/api/v1/modules/insights/snapshots/${encodeURIComponent(id)}`),
+  resumeSnapshot: (id: string) =>
+    requestJSON<{ snapshot: TreeSnapshot }>(`/api/v1/modules/insights/snapshots/${encodeURIComponent(id)}/resume`, {
+      method: "POST",
+    }),
+  cancelSnapshot: (id: string) =>
+    requestJSON<{ snapshot: TreeSnapshot }>(`/api/v1/modules/insights/snapshots/${encodeURIComponent(id)}/cancel`, {
+      method: "POST",
+    }),
+
+  // 本地 vs 云端零流量离线比对
+  listCompares: (params: { account_id?: string; status?: string; limit?: number; offset?: number } = {}) =>
+    requestJSON<{ items: CompareRun[] }>(withQuery("/api/v1/modules/insights/compares", params)),
+  startCompare: (input: StartCompareInput) =>
+    requestJSON<{ run: CompareRun }>("/api/v1/modules/insights/compares", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  getCompare: (id: string) =>
+    requestJSON<{ run: CompareRun }>(`/api/v1/modules/insights/compares/${encodeURIComponent(id)}`),
+  listCompareItems: (
+    id: string,
+    params: { category?: string; search?: string; min_size?: number; page?: number; page_size?: number }
+  ) =>
+    requestJSON<PaginatedResponse<CompareItem>>(
+      withQuery(`/api/v1/modules/insights/compares/${encodeURIComponent(id)}/items`, params)
+    ),
+  exportCompareReport: (id: string, format: "json" | "csv", category?: string) =>
+    requestAttachment(
+      withQuery(`/api/v1/modules/insights/compares/${encodeURIComponent(id)}/export`, {
+        format,
+        category: category || undefined,
+      }),
+      `115deck-compare-${id}.${format}`
+    ),
+  cancelCompare: (id: string) =>
+    requestJSON<{ run: CompareRun }>(`/api/v1/modules/insights/compares/${encodeURIComponent(id)}/cancel`, {
+      method: "POST",
+    }),
+
+  // 115 命名兼容性深度体检与安全 POSIX 修复脚本（仅本地体检支持脚本预览/下载）
+  listNamingAudits: (params: {
+    account_id?: string;
+    source_type?: string;
+    status?: string;
+    limit?: number;
+    offset?: number;
+  } = {}) => requestJSON<{ items: NamingAuditRun[] }>(withQuery("/api/v1/modules/insights/naming/audits", params)),
+  startNamingAudit: (input: StartNamingAuditInput) =>
+    requestJSON<{ run: NamingAuditRun }>("/api/v1/modules/insights/naming/audits", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  getNamingAudit: (id: string) =>
+    requestJSON<{ run: NamingAuditRun }>(`/api/v1/modules/insights/naming/audits/${encodeURIComponent(id)}`),
+  listNamingAuditItems: (
+    id: string,
+    params: {
+      severity?: string;
+      rule_code?: string;
+      fixable?: boolean;
+      search?: string;
+      page?: number;
+      page_size?: number;
     }
-    const disposition = res.headers.get("Content-Disposition") ?? "";
-    const match = /filename="([^"]+)"/.exec(disposition);
-    const filename = match?.[1] ?? "115deck-diagnostics.json";
-    const blob = await res.blob();
-    return { blob, filename };
-  },
+  ) =>
+    requestJSON<PaginatedResponse<NamingAuditItem>>(
+      withQuery(`/api/v1/modules/insights/naming/audits/${encodeURIComponent(id)}/items`, params)
+    ),
+  previewNamingFixScript: (id: string) =>
+    requestJSON<NamingFixScript>(
+      withQuery(`/api/v1/modules/insights/naming/audits/${encodeURIComponent(id)}/fix-script`, { preview: 1 })
+    ),
+  downloadNamingFixScript: (id: string) =>
+    requestAttachment(
+      `/api/v1/modules/insights/naming/audits/${encodeURIComponent(id)}/fix-script`,
+      `115deck-naming-fix-${id}.sh`
+    ),
+
+  // 云端 SHA-1 查重与目录容量/类别/冷热洞察（纯离线只读）
+  getStorageOverview: (params: { account_id: string; root_cid?: string; min_duplicate_size?: number }) =>
+    requestJSON<StorageOverview>(withQuery("/api/v1/modules/insights/storage/overview", params)),
+  listStorageDuplicates: (params: {
+    account_id: string;
+    root_cid?: string;
+    search?: string;
+    min_size?: number;
+    page?: number;
+    page_size?: number;
+  }) => requestJSON<StorageDuplicatesPage>(withQuery("/api/v1/modules/insights/storage/duplicates", params)),
+  getStorageTopDirs: (params: {
+    account_id: string;
+    root_cid?: string;
+    parent_cid?: string;
+    max_depth?: number;
+    limit?: number;
+  }) => requestJSON<StorageTopDirsResult>(withQuery("/api/v1/modules/insights/storage/top-dirs", params)),
+  getStorageTypes: (params: { account_id: string; root_cid?: string; ext_limit?: number }) =>
+    requestJSON<StorageTypeBreakdownResult>(withQuery("/api/v1/modules/insights/storage/types", params)),
+  getStorageTemperature: (params: { account_id: string; root_cid?: string }) =>
+    requestJSON<StorageTemperatureResult>(withQuery("/api/v1/modules/insights/storage/temperature", params)),
+
+  // 定时盘库巡检计划与执行历史
+  listPatrols: (accountId?: string) =>
+    requestJSON<{ items: PatrolScheduleView[] }>(
+      withQuery("/api/v1/modules/insights/patrols", { account_id: accountId })
+    ),
+  createPatrol: (input: CreatePatrolInput) =>
+    requestJSON<{ patrol: PatrolScheduleView }>("/api/v1/modules/insights/patrols", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  getPatrol: (id: string) =>
+    requestJSON<{ patrol: PatrolScheduleView }>(`/api/v1/modules/insights/patrols/${encodeURIComponent(id)}`),
+  updatePatrol: (id: string, input: UpdatePatrolInput) =>
+    requestJSON<{ patrol: PatrolScheduleView }>(`/api/v1/modules/insights/patrols/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }),
+  deletePatrol: (id: string) =>
+    requestJSON<{ ok: boolean }>(`/api/v1/modules/insights/patrols/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  triggerPatrol: (id: string) =>
+    requestJSON<{ run: PatrolRun }>(`/api/v1/modules/insights/patrols/${encodeURIComponent(id)}/run`, {
+      method: "POST",
+    }),
+  listPatrolRuns: (params: {
+    schedule_id?: string;
+    account_id?: string;
+    status?: string;
+    page?: number;
+    page_size?: number;
+  }) => requestJSON<PaginatedResponse<PatrolRun>>(withQuery("/api/v1/modules/insights/patrols/runs", params)),
 };
