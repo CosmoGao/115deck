@@ -16,6 +16,7 @@ type Capability string
 const (
 	CapUpload      Capability = "upload"
 	CapExportDir   Capability = "export_dir"
+	CapInsights    Capability = "insights"
 	CapDownloadURL Capability = "download_url"
 	CapOfflineTask Capability = "offline_task"
 	CapNotify      Capability = "notify"

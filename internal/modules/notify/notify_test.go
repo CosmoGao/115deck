@@ -226,3 +226,204 @@ func TestGenericWebhookCustomHeadersAndRiskEvent(t *testing.T) {
 		t.Fatalf("unexpected event_type: %+v", gotPayload)
 	}
 }
+
+func TestInsightsPatrolEventsRedactedForFeishuAndWebhook(t *testing.T) {
+	_, _, bus, svc := setupNotifyTest(t)
+	ctx := context.Background()
+
+	// 1. 验证 NormalizeEvents 放行 insights_patrol 且去重、拒绝非法事件。
+	norm, err := NormalizeEvents([]string{" insights_patrol ", EventInsightsPatrol, EventSyncFailed})
+	if err != nil {
+		t.Fatalf("NormalizeEvents failed: %v", err)
+	}
+	if len(norm) != 2 || norm[0] != EventInsightsPatrol || norm[1] != EventSyncFailed {
+		t.Fatalf("unexpected normalized events: %+v", norm)
+	}
+	if _, err := NormalizeEvents([]string{"unknown_event"}); err == nil {
+		t.Fatalf("expected error for unknown event type")
+	}
+
+	var (
+		mu             sync.Mutex
+		feishuBodies   []string
+		webhookBodies  []string
+		webhookStructs []map[string]any
+	)
+
+	feishuSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		feishuBodies = append(feishuBodies, string(b))
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"code":0,"msg":"success"}`))
+	}))
+	defer feishuSrv.Close()
+
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var m map[string]any
+		_ = json.Unmarshal(b, &m)
+		mu.Lock()
+		webhookBodies = append(webhookBodies, string(b))
+		webhookStructs = append(webhookStructs, m)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer whSrv.Close()
+
+	feishuSecret := "feishu-patrol-secret-abc"
+	webhookSecret := "webhook-patrol-secret-xyz"
+
+	if _, err := svc.CreateChannel(ctx, CreateChannelInput{
+		Name:        "Feishu Patrol",
+		ChannelType: ChannelFeishu,
+		WebhookURL:  feishuSrv.URL + "/open-apis/bot/v2/hook/patrol-hook-1",
+		Secret:      feishuSecret,
+		Events:      []string{EventInsightsPatrol},
+	}); err != nil {
+		t.Fatalf("CreateChannel feishu: %v", err)
+	}
+	if _, err := svc.CreateChannel(ctx, CreateChannelInput{
+		Name:        "Webhook Patrol",
+		ChannelType: ChannelWebhook,
+		WebhookURL:  whSrv.URL + "/patrol-hook",
+		Secret:      webhookSecret,
+		Events:      []string{EventInsightsPatrol},
+	}); err != nil {
+		t.Fatalf("CreateChannel webhook: %v", err)
+	}
+
+	subCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	svc.Start(subCtx)
+
+	// 2. 发布盘库巡检完成事件（附带模拟误入的敏感宿主机路径、隐私文件名与凭据，验证白名单过滤与脱敏）。
+	bus.Publish(events.Event{
+		Type: BusEventInsightsPatrolCompleted,
+		Payload: map[string]any{
+			"schedule_id":        "patrol-weekly",
+			"schedule_name":      "每周全盘盘库巡检",
+			"run_id":             "prun-100",
+			"account_id":         "acc-patrol-1",
+			"status":             "completed",
+			"total_files":        int64(12500),
+			"reclaimable_bytes":  int64(2 * 1024 * 1024 * 1024), // 2.00 GiB
+			"duplicate_groups":   int64(18),
+			"local_only_count":   int64(42),
+			"conflict_count":     int64(3),
+			"naming_issue_count": int64(7),
+			"local_root":         "/sources/private-nas/family-vault",
+			"file_name":          "private-family-tax-2026.pdf",
+			"rel_path":           "finance/private-family-tax-2026.pdf",
+			"cookie":             "UID=900_A1_1; CID=cid_patrol_leak; SEID=seid_patrol_leak",
+		},
+	})
+
+	// 3. 发布盘库巡检失败事件（在 error_message 中混入宿主机路径、隐私文件名、Bearer Token 与 AppID）。
+	bus.Publish(events.Event{
+		Type: BusEventInsightsPatrolFailed,
+		Payload: map[string]any{
+			"schedule_id":        "patrol-weekly",
+			"schedule_name":      "每周全盘盘库巡检",
+			"run_id":             "prun-101",
+			"account_id":         "acc-patrol-1",
+			"status":             "failed",
+			"total_files":        int64(400),
+			"reclaimable_bytes":  int64(512 * 1024 * 1024),
+			"duplicate_groups":   int64(2),
+			"local_only_count":   int64(5),
+			"conflict_count":     int64(0),
+			"naming_issue_count": int64(1),
+			"local_root":         "/sources/private-nas/family-vault",
+			"file_name":          "secret-passport-scan.jpg",
+			"error_message":      "scan error at /sources/private-nas/family-vault/secret-passport-scan.jpg with Bearer tok_patrol_secret_999 app_id=555666777 UID=900_A1_1; CID=cid_patrol_leak; SEID=seid_patrol_leak",
+		},
+	})
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		done := len(feishuBodies) >= 2 && len(webhookBodies) >= 2
+		mu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(feishuBodies) != 2 || len(webhookBodies) != 2 {
+		t.Fatalf("expected 2 feishu and 2 webhook notifications, got feishu=%d webhook=%d", len(feishuBodies), len(webhookBodies))
+	}
+
+	// 校验两渠道均收到完整脱敏统计指标。
+	for idx, body := range feishuBodies {
+		for _, want := range []string{"每周全盘盘库巡检", "acc-patrol-1", "duplicate_groups", "reclaimable_bytes", "reclaimable_human", "local_only_count", "conflict_count", "naming_issue_count"} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("feishu payload[%d] missing expected metric %q: %s", idx, want, body)
+			}
+		}
+	}
+	if !strings.Contains(feishuBodies[0], "2.00 GiB") || !strings.Contains(feishuBodies[0], "12500") {
+		t.Fatalf("feishu completed payload missing formatted reclaimable capacity or total_files: %s", feishuBodies[0])
+	}
+
+	for idx, m := range webhookStructs {
+		if m["event_type"] != EventInsightsPatrol || m["account_id"] != "acc-patrol-1" {
+			t.Fatalf("webhook payload[%d] unexpected metadata: %+v", idx, m)
+		}
+		details, _ := m["details"].(map[string]any)
+		if details["schedule_name"] != "每周全盘盘库巡检" || details["reclaimable_human"] == "" {
+			t.Fatalf("webhook payload[%d] missing expected summary details: %+v", idx, details)
+		}
+	}
+	if webhookStructs[0]["severity"] != "warning" {
+		t.Fatalf("expected completed patrol with conflicts/naming issues to have warning severity, got %v", webhookStructs[0]["severity"])
+	}
+	if webhookStructs[1]["severity"] != "error" {
+		t.Fatalf("expected failed patrol to have error severity, got %v", webhookStructs[1]["severity"])
+	}
+
+	// 严格断言：飞书与通用 Webhook 均绝不泄露任何宿主机路径、隐私文件名、Token、Cookie、AppID 或加签 Secret！
+	forbidden := []string{
+		"/sources/private-nas/family-vault",
+		"private-family-tax-2026.pdf",
+		"secret-passport-scan.jpg",
+		"tok_patrol_secret_999",
+		"555666777",
+		"900_A1_1",
+		"cid_patrol_leak",
+		"seid_patrol_leak",
+		feishuSecret,
+		webhookSecret,
+	}
+	allBodies := append(append([]string{}, feishuBodies...), webhookBodies...)
+	for i, body := range allBodies {
+		for _, leaked := range forbidden {
+			if strings.Contains(body, leaked) {
+				t.Fatalf("sensitive literal %q leaked into notification body[%d]: %s", leaked, i, body)
+			}
+		}
+	}
+
+	// 4. 验证强类型 InsightsPatrolEventPayload 且无冲突/命名异常时 severity 为 info。
+	alert, ok := svc.eventToAlert(events.Event{
+		Type: BusEventInsightsPatrolCompleted,
+		Payload: InsightsPatrolEventPayload{
+			ScheduleID:       "patrol-clean",
+			ScheduleName:     "每日盘库巡检",
+			RunID:            "prun-200",
+			AccountID:        "acc-clean",
+			TotalFiles:       320,
+			ReclaimableBytes: 0,
+			DuplicateGroups:  0,
+			LocalOnlyCount:   0,
+			ConflictCount:    0,
+			NamingIssueCount: 0,
+		},
+	})
+	if !ok || alert.EventType != EventInsightsPatrol || alert.Severity != "info" || alert.AccountID != "acc-clean" {
+		t.Fatalf("unexpected typed patrol alert: ok=%v alert=%+v", ok, alert)
+	}
+}

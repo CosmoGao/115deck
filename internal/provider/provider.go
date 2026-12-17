@@ -23,3 +23,13 @@ type CloudProvider interface {
 	// Capabilities 声明当前通道或路由所支持的能力集合。
 	Capabilities() Capabilities
 }
+
+// DirTreeExporter 定义可选的云端目录树异步导出协议扩展接口（仅用于 v0.2 只读盘库能力探测）。
+// 严禁在此接口或底层适配器扩展任何云端删除、移动、覆盖或重命名方法。
+type DirTreeExporter interface {
+	// StartExportDir 提交指定根目录的异步目录树导出请求，返回导出任务 ID。
+	StartExportDir(ctx context.Context, req ExportDirRequest) (*ExportDirTask, error)
+
+	// PollExportDir 轮询指定 exportID 的目录树导出状态与结果元信息。
+	PollExportDir(ctx context.Context, exportID string) (*ExportDirStatus, error)
+}

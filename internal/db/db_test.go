@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"io/fs"
 	"path/filepath"
 	"testing"
 )
@@ -46,11 +47,11 @@ func TestOpenPragmasAndMigrateIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SchemaVersion failed: %v", err)
 	}
-	if ver < 1 {
-		t.Fatalf("expected schema version >= 1, got %d", ver)
+	if ver != 2 {
+		t.Fatalf("expected schema version == 2, got %d", ver)
 	}
 
-	// 校验 001_init.sql 全部 13 张核心表已创建。
+	// 校验 001_init.sql + 002_insights.sql 全部核心表已创建。
 	expectedTables := []string{
 		"accounts",
 		"auth_credentials",
@@ -66,6 +67,14 @@ func TestOpenPragmasAndMigrateIdempotent(t *testing.T) {
 		"api_keys",
 		"app_settings",
 		"schema_migrations",
+		"tree_snapshots",
+		"tree_snapshot_queue",
+		"compare_runs",
+		"compare_items",
+		"naming_audit_runs",
+		"naming_audit_items",
+		"patrol_schedules",
+		"patrol_runs",
 	}
 	for _, tbl := range expectedTables {
 		var name string
@@ -98,5 +107,218 @@ func TestOpenPragmasAndMigrateIdempotent(t *testing.T) {
 	`)
 	if err == nil {
 		t.Fatalf("expected CHECK constraint error when conflict_policy != skip_and_record")
+	}
+}
+
+func TestForwardUpgradeV01ToV02PreservesAllDataAndEnforcesConstraints(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "upgrade_v01_to_v02.db")
+
+	d, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	// 1. 仅按 001_init.sql 初始化模拟的 v0.1 存量数据库，并写入 schema_migrations version=1。
+	sql001, err := fs.ReadFile(migrationFiles, "migrations/001_init.sql")
+	if err != nil {
+		t.Fatalf("read embedded 001_init.sql: %v", err)
+	}
+	if _, err := d.ExecContext(ctx, `
+		CREATE TABLE schema_migrations (
+			version INTEGER PRIMARY KEY,
+			name TEXT NOT NULL,
+			applied_at TEXT NOT NULL
+		);`); err != nil {
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	if _, err := d.ExecContext(ctx, string(sql001)); err != nil {
+		t.Fatalf("apply 001_init.sql: %v", err)
+	}
+	if _, err := d.ExecContext(ctx, `
+		INSERT INTO schema_migrations (version, name, applied_at)
+		VALUES (1, '001_init.sql', '2026-06-01T00:00:00Z')`); err != nil {
+		t.Fatalf("record v0.1 migration: %v", err)
+	}
+
+	verBefore, err := d.SchemaVersion(ctx)
+	if err != nil || verBefore != 1 {
+		t.Fatalf("expected v0.1 schema version == 1, got %d err=%v", verBefore, err)
+	}
+
+	// 2. 插入完整的 v0.1 存量业务数据：账号、凭据、同步任务、本地索引与远端树缓存。
+	ts := "2026-06-01T01:00:00Z"
+	v01Seeds := []string{
+		`INSERT INTO accounts (id, name, user_id_115, app_id, routing_mode, allow_cookie_fallback, status, space_total, space_used, created_at, updated_at)
+		 VALUES ('acc-v01', 'Family NAS', '10086', '999001', 'openapi_preferred', 1, 'active_openapi', 1000000, 250000, '` + ts + `', '` + ts + `')`,
+		`INSERT INTO auth_credentials (id, account_id, auth_type, client_channel, encrypted_payload, token_version, created_at, updated_at)
+		 VALUES ('cred-v01', 'acc-v01', 'openapi', '', 'v1:encrypted-blob', 3, '` + ts + `', '` + ts + `')`,
+		`INSERT INTO sync_jobs (id, account_id, name, local_root, remote_cid, remote_path_display, conflict_policy, created_at, updated_at)
+		 VALUES ('job-v01', 'acc-v01', 'Photos Backup', '/sources/photos', '100', '/Photos', 'skip_and_record', '` + ts + `', '` + ts + `')`,
+		`INSERT INTO local_file_index (id, job_id, rel_path, size, mtime_ns, pre_sha1, full_sha1, sync_state, remote_file_id, updated_at)
+		 VALUES ('idx-v01', 'job-v01', '2026/sample.jpg', 4096, 1700000000000, 'PRE111', 'FULL222', 'synced', 'rf-101', '` + ts + `')`,
+		`INSERT INTO remote_tree_cache (id, account_id, file_id, parent_cid, name, is_dir, size, sha1, pick_code, remote_updated_at, cached_at)
+		 VALUES ('rtc-v01', 'acc-v01', 'rf-101', '100', 'sample.jpg', 0, 4096, 'FULL222', 'pc-101', '` + ts + `', '` + ts + `')`,
+	}
+	for _, stmt := range v01Seeds {
+		if _, err := d.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("seed v0.1 fixture failed: %v\nsql: %s", err, stmt)
+		}
+	}
+
+	// 3. 执行前向迁移升级至 v0.2（并重复执行验证幂等性）。
+	if err := d.Migrate(ctx); err != nil {
+		t.Fatalf("upgrade Migrate (001 -> 002) failed: %v", err)
+	}
+	if err := d.Migrate(ctx); err != nil {
+		t.Fatalf("repeated Migrate after upgrade must be idempotent, got: %v", err)
+	}
+
+	verAfter, err := d.SchemaVersion(ctx)
+	if err != nil || verAfter != 2 {
+		t.Fatalf("expected upgraded schema version == 2, got %d err=%v", verAfter, err)
+	}
+
+	// 4. 断言全部既有 v0.1 数据完整保留无损，且 remote_tree_cache 新列带空字符串默认值。
+	var (
+		accName       string
+		credVer       int
+		jobRoot       string
+		idxSHA1       string
+		rtcName       string
+		rtcSnapshotID string
+		rtcRelPath    string
+	)
+	if err := d.QueryRowContext(ctx, `SELECT name FROM accounts WHERE id = 'acc-v01'`).Scan(&accName); err != nil || accName != "Family NAS" {
+		t.Fatalf("account lost or corrupted after migration: %q err=%v", accName, err)
+	}
+	if err := d.QueryRowContext(ctx, `SELECT token_version FROM auth_credentials WHERE id = 'cred-v01'`).Scan(&credVer); err != nil || credVer != 3 {
+		t.Fatalf("auth_credentials lost or corrupted: %d err=%v", credVer, err)
+	}
+	if err := d.QueryRowContext(ctx, `SELECT local_root FROM sync_jobs WHERE id = 'job-v01'`).Scan(&jobRoot); err != nil || jobRoot != "/sources/photos" {
+		t.Fatalf("sync_jobs lost or corrupted: %q err=%v", jobRoot, err)
+	}
+	if err := d.QueryRowContext(ctx, `SELECT full_sha1 FROM local_file_index WHERE id = 'idx-v01'`).Scan(&idxSHA1); err != nil || idxSHA1 != "FULL222" {
+		t.Fatalf("local_file_index lost or corrupted: %q err=%v", idxSHA1, err)
+	}
+	if err := d.QueryRowContext(ctx, `SELECT name, snapshot_id, rel_path FROM remote_tree_cache WHERE id = 'rtc-v01'`).Scan(&rtcName, &rtcSnapshotID, &rtcRelPath); err != nil {
+		t.Fatalf("remote_tree_cache query failed after migration: %v", err)
+	}
+	if rtcName != "sample.jpg" || rtcSnapshotID != "" || rtcRelPath != "" {
+		t.Fatalf("unexpected remote_tree_cache row after migration: name=%q snapshot_id=%q rel_path=%q", rtcName, rtcSnapshotID, rtcRelPath)
+	}
+
+	// 5. 验证 v0.1 风格插入 remote_tree_cache（省略 snapshot_id/rel_path）依然向后兼容。
+	if _, err := d.ExecContext(ctx, `
+		INSERT INTO remote_tree_cache (id, account_id, file_id, parent_cid, name, is_dir, size, sha1, pick_code, cached_at)
+		VALUES ('rtc-compat', 'acc-v01', 'rf-102', '100', 'compat.bin', 0, 128, 'AAAA', 'pc-102', ?)`, ts); err != nil {
+		t.Fatalf("v0.1 compatible remote_tree_cache insert failed: %v", err)
+	}
+
+	// 6. 验证 002_insights.sql 全部新表的外键、UNIQUE 与 CHECK 约束生效。
+	// 6a. tree_snapshots 约束与合法写入
+	badSnapshots := []string{
+		`INSERT INTO tree_snapshots (id, account_id, mode_requested, started_at, updated_at) VALUES ('s-bad-fk', 'no-such-acc', 'auto', '` + ts + `', '` + ts + `')`,
+		`INSERT INTO tree_snapshots (id, account_id, mode_requested, started_at, updated_at) VALUES ('s-bad-mode', 'acc-v01', 'invalid_mode', '` + ts + `', '` + ts + `')`,
+		`INSERT INTO tree_snapshots (id, account_id, strategy_used, started_at, updated_at) VALUES ('s-bad-strat', 'acc-v01', 'unknown_strat', '` + ts + `', '` + ts + `')`,
+		`INSERT INTO tree_snapshots (id, account_id, status, started_at, updated_at) VALUES ('s-bad-status', 'acc-v01', 'unknown', '` + ts + `', '` + ts + `')`,
+		`INSERT INTO tree_snapshots (id, account_id, page_size, started_at, updated_at) VALUES ('s-bad-ps-low', 'acc-v01', 10, '` + ts + `', '` + ts + `')`,
+		`INSERT INTO tree_snapshots (id, account_id, page_size, started_at, updated_at) VALUES ('s-bad-ps-high', 'acc-v01', 1200, '` + ts + `', '` + ts + `')`,
+	}
+	for _, stmt := range badSnapshots {
+		if _, err := d.ExecContext(ctx, stmt); err == nil {
+			t.Fatalf("expected constraint error for invalid tree_snapshots insert: %s", stmt)
+		}
+	}
+	if _, err := d.ExecContext(ctx, `
+		INSERT INTO tree_snapshots (id, account_id, root_cid, mode_requested, strategy_used, channel_used, status, page_size, started_at, updated_at)
+		VALUES ('snap-1', 'acc-v01', '0', 'auto', 'paged_bfs', 'openapi', 'running', 1000, ?, ?)`, ts, ts); err != nil {
+		t.Fatalf("valid tree_snapshots insert failed: %v", err)
+	}
+
+	// 6b. tree_snapshot_queue UNIQUE + CHECK + CASCADE
+	if _, err := d.ExecContext(ctx, `
+		INSERT INTO tree_snapshot_queue (snapshot_id, dir_cid, dir_rel_path, next_offset, state, updated_at)
+		VALUES ('snap-1', '0', '', 0, 'pending', ?)`, ts); err != nil {
+		t.Fatalf("valid tree_snapshot_queue insert failed: %v", err)
+	}
+	if _, err := d.ExecContext(ctx, `
+		INSERT INTO tree_snapshot_queue (snapshot_id, dir_cid, dir_rel_path, next_offset, state, updated_at)
+		VALUES ('snap-1', '0', '', 0, 'pending', ?)`, ts); err == nil {
+		t.Fatalf("expected UNIQUE(snapshot_id, dir_cid) violation")
+	}
+	if _, err := d.ExecContext(ctx, `
+		INSERT INTO tree_snapshot_queue (snapshot_id, dir_cid, state, updated_at)
+		VALUES ('snap-1', '99', 'bad_state', ?)`, ts); err == nil {
+		t.Fatalf("expected CHECK violation on tree_snapshot_queue.state")
+	}
+
+	// 6c. compare_runs & compare_items 五分类 CHECK
+	if _, err := d.ExecContext(ctx, `
+		INSERT INTO compare_runs (id, account_id, snapshot_id, sync_job_id, local_root, source_mount_status, source_writable_warning, status, started_at, updated_at)
+		VALUES ('cmp-1', 'acc-v01', 'snap-1', 'job-v01', '/sources/photos', 'ro', 0, 'completed', ?, ?)`, ts, ts); err != nil {
+		t.Fatalf("valid compare_runs insert failed: %v", err)
+	}
+	for _, cat := range []string{"matched", "local_only", "remote_only", "conflict_sha1", "moved_or_renamed"} {
+		if _, err := d.ExecContext(ctx, `
+			INSERT INTO compare_items (run_id, category, rel_path) VALUES ('cmp-1', ?, ?)`, cat, "a/"+cat+".bin"); err != nil {
+			t.Fatalf("valid compare_items category %q insert failed: %v", cat, err)
+		}
+	}
+	if _, err := d.ExecContext(ctx, `INSERT INTO compare_items (run_id, category, rel_path) VALUES ('cmp-1', 'invalid_cat', 'a.bin')`); err == nil {
+		t.Fatalf("expected CHECK violation on compare_items.category")
+	}
+
+	// 6d. naming_audit_runs & naming_audit_items CHECK
+	if _, err := d.ExecContext(ctx, `
+		INSERT INTO naming_audit_runs (id, source_type, local_root, source_mount_status, status, started_at, updated_at)
+		VALUES ('nam-bad', 'invalid_source', '/sources/photos', 'ro', 'pending', ?, ?)`, ts, ts); err == nil {
+		t.Fatalf("expected CHECK violation on naming_audit_runs.source_type")
+	}
+	if _, err := d.ExecContext(ctx, `
+		INSERT INTO naming_audit_runs (id, source_type, account_id, local_root, source_mount_status, status, started_at, updated_at)
+		VALUES ('nam-1', 'local', NULL, '/sources/photos', 'ro', 'completed', ?, ?)`, ts, ts); err != nil {
+		t.Fatalf("valid local naming_audit_runs insert failed: %v", err)
+	}
+	if _, err := d.ExecContext(ctx, `
+		INSERT INTO naming_audit_items (run_id, rel_path, name, severity, rule_codes_json, proposed_rel_path, fixable)
+		VALUES ('nam-1', 'bad ', 'bad ', 'error', '["leading_trailing_space"]', 'bad', 1)`); err != nil {
+		t.Fatalf("valid naming_audit_items insert failed: %v", err)
+	}
+	if _, err := d.ExecContext(ctx, `
+		INSERT INTO naming_audit_items (run_id, rel_path, name, severity)
+		VALUES ('nam-1', 'x', 'x', 'critical')`); err == nil {
+		t.Fatalf("expected CHECK violation on naming_audit_items.severity")
+	}
+
+	// 6e. patrol_schedules & patrol_runs CHECK
+	if _, err := d.ExecContext(ctx, `
+		INSERT INTO patrol_schedules (id, account_id, name, schedule_cron, snapshot_mode, created_at, updated_at)
+		VALUES ('pat-bad', 'acc-v01', 'Weekly', '0 3 * * 0', 'bad_mode', ?, ?)`, ts, ts); err == nil {
+		t.Fatalf("expected CHECK violation on patrol_schedules.snapshot_mode")
+	}
+	if _, err := d.ExecContext(ctx, `
+		INSERT INTO patrol_schedules (id, account_id, name, schedule_cron, snapshot_mode, run_compare, run_naming_audit, run_storage_insights, notify_on_complete, notify_only_on_issues, created_at, updated_at)
+		VALUES ('pat-1', 'acc-v01', 'Weekly Patrol', '0 3 * * 0', 'auto', 1, 1, 1, 1, 0, ?, ?)`, ts, ts); err != nil {
+		t.Fatalf("valid patrol_schedules insert failed: %v", err)
+	}
+	if _, err := d.ExecContext(ctx, `
+		INSERT INTO patrol_runs (id, schedule_id, account_id, trigger_type, status, snapshot_id, compare_run_id, naming_run_id, total_files, reclaimable_bytes, duplicate_groups, local_only_count, conflict_count, naming_issue_count, summary_json, started_at, updated_at)
+		VALUES ('prun-1', 'pat-1', 'acc-v01', 'cron', 'completed', 'snap-1', 'cmp-1', 'nam-1', 120, 40960, 3, 5, 1, 2, '{"ok":true}', ?, ?)`, ts, ts); err != nil {
+		t.Fatalf("valid patrol_runs insert failed: %v", err)
+	}
+
+	// 6f. 验证级联删除（删除 tree_snapshots 时自动清空 tree_snapshot_queue，compare_runs.snapshot_id 置 NULL）
+	if _, err := d.ExecContext(ctx, `DELETE FROM tree_snapshots WHERE id = 'snap-1'`); err != nil {
+		t.Fatalf("delete tree_snapshots failed: %v", err)
+	}
+	var queueCount int
+	if err := d.QueryRowContext(ctx, `SELECT COUNT(*) FROM tree_snapshot_queue WHERE snapshot_id = 'snap-1'`).Scan(&queueCount); err != nil || queueCount != 0 {
+		t.Fatalf("expected tree_snapshot_queue cascaded delete, got count=%d err=%v", queueCount, err)
+	}
+	var cmpSnapID *string
+	if err := d.QueryRowContext(ctx, `SELECT snapshot_id FROM compare_runs WHERE id = 'cmp-1'`).Scan(&cmpSnapID); err != nil || cmpSnapID != nil {
+		t.Fatalf("expected compare_runs.snapshot_id SET NULL after snapshot delete, got %v err=%v", cmpSnapID, err)
 	}
 }

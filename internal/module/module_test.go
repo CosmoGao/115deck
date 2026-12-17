@@ -33,10 +33,10 @@ func TestRegistryRegisterCapabilitiesAndRoutes(t *testing.T) {
 		t.Fatalf("Register sync failed: %v", err)
 	}
 	if err := reg.Register(stubModule{meta: ModuleMeta{
-		ID:                   "sync",
-		Name:                 "Duplicate",
-		Version:              "0.1.0",
-		Enabled:              true,
+		ID:      "sync",
+		Name:    "Duplicate",
+		Version: "0.1.0",
+		Enabled: true,
 	}}); err == nil {
 		t.Fatalf("expected duplicate module registration error")
 	}
@@ -70,5 +70,25 @@ func TestRegistryRegisterCapabilitiesAndRoutes(t *testing.T) {
 	r.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusNotFound {
 		t.Fatalf("expected disabled module route to return 404, got %d", rec2.Code)
+	}
+}
+
+func TestCapInsightsRegistrationAndEnabledCapabilities(t *testing.T) {
+	if CapInsights != "insights" {
+		t.Fatalf("expected CapInsights == 'insights', got %q", CapInsights)
+	}
+	reg := NewRegistry()
+	if err := reg.Register(stubModule{meta: ModuleMeta{
+		ID:                   "insights",
+		Name:                 "盘库与治理",
+		Version:              "0.2.0",
+		Enabled:              true,
+		ProvidedCapabilities: []Capability{CapInsights, CapExportDir},
+	}}); err != nil {
+		t.Fatalf("Register insights failed: %v", err)
+	}
+	caps := reg.EnabledCapabilities()
+	if len(caps) != 2 || caps[0] != CapExportDir || caps[1] != CapInsights {
+		t.Fatalf("expected sorted [export_dir insights], got %+v", caps)
 	}
 }
