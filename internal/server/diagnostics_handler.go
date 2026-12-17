@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/CosmoGao/115deck/internal/buildinfo"
@@ -20,26 +22,56 @@ func (s *Server) handleExportDiagnostics(w http.ResponseWriter, r *http.Request)
 	info := buildinfo.Current()
 
 	var sensitiveLiterals []string
+	seenSensitive := make(map[string]struct{})
+	addSensitive := func(raw string, isPath bool) {
+		trimmed := strings.TrimSpace(raw)
+		if len(trimmed) < 2 {
+			return
+		}
+		candidates := []string{trimmed}
+		if isPath {
+			if cleaned := filepath.Clean(trimmed); cleaned != "" && cleaned != "." && cleaned != "/" {
+				candidates = append(candidates, cleaned)
+			}
+			if slash := filepath.ToSlash(trimmed); slash != "" && slash != "." && slash != "/" {
+				candidates = append(candidates, slash)
+			}
+		}
+		for _, c := range candidates {
+			if _, ok := seenSensitive[c]; !ok {
+				seenSensitive[c] = struct{}{}
+				sensitiveLiterals = append(sensitiveLiterals, c)
+			}
+		}
+	}
 
-	// 1. 收集已知敏感字面量（如 app_id、local_root）用于二次全量擦除。
+	// 1. 收集已知敏感字面量（app_id 及全部表的 local_root）用于二次全量擦除。
 	if s.opts.DB != nil {
 		if rows, err := s.opts.DB.QueryContext(ctx, `SELECT app_id FROM accounts WHERE app_id <> ''`); err == nil {
 			for rows.Next() {
 				var appID string
 				if err := rows.Scan(&appID); err == nil && appID != "" {
-					sensitiveLiterals = append(sensitiveLiterals, appID)
+					addSensitive(appID, false)
 				}
 			}
 			_ = rows.Close()
 		}
-		if rows, err := s.opts.DB.QueryContext(ctx, `SELECT local_root FROM sync_jobs WHERE local_root <> ''`); err == nil {
-			for rows.Next() {
-				var root string
-				if err := rows.Scan(&root); err == nil && root != "" {
-					sensitiveLiterals = append(sensitiveLiterals, root)
+		localRootQueries := []string{
+			`SELECT local_root FROM sync_jobs WHERE local_root <> ''`,
+			`SELECT local_root FROM compare_runs WHERE local_root <> ''`,
+			`SELECT local_root FROM naming_audit_runs WHERE local_root <> ''`,
+			`SELECT local_root FROM patrol_schedules WHERE local_root <> ''`,
+		}
+		for _, q := range localRootQueries {
+			if rows, err := s.opts.DB.QueryContext(ctx, q); err == nil {
+				for rows.Next() {
+					var root string
+					if err := rows.Scan(&root); err == nil && root != "" {
+						addSensitive(root, true)
+					}
 				}
+				_ = rows.Close()
 			}
-			_ = rows.Close()
 		}
 	}
 
@@ -233,6 +265,225 @@ func (s *Server) handleExportDiagnostics(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
+	// 9. 盘库治理（v0.2）脱敏摘要：严格剔除 local_root、root_path_display、隐私文件名与凭据。
+	recentSnapshotsOut := make([]map[string]any, 0)
+	patrolSchedulesOut := make([]map[string]any, 0)
+	recentPatrolRunsOut := make([]map[string]any, 0)
+	recentCompareRunsOut := make([]map[string]any, 0)
+	recentNamingAuditsOut := make([]map[string]any, 0)
+	if s.opts.DB != nil {
+		if rows, err := s.opts.DB.QueryContext(ctx, `
+			SELECT id, account_id, root_cid, mode_requested, strategy_used, channel_used,
+			       status, page_size, dirs_scanned, files_scanned, total_bytes,
+			       pending_dirs, requests_made, error_message, started_at, finished_at
+			FROM tree_snapshots ORDER BY started_at DESC LIMIT 20`); err == nil {
+			for rows.Next() {
+				var (
+					id, accID, rootCID, modeReq, stratUsed, chUsed, status, errMsg, startedAt string
+					finishedAt                                                                sql.NullString
+					pageSize                                                                  int
+					dirsScanned, filesScanned, totalBytes, pendingDirs, requestsMade          int64
+				)
+				if err := rows.Scan(&id, &accID, &rootCID, &modeReq, &stratUsed, &chUsed,
+					&status, &pageSize, &dirsScanned, &filesScanned, &totalBytes,
+					&pendingDirs, &requestsMade, &errMsg, &startedAt, &finishedAt); err == nil {
+					recentSnapshotsOut = append(recentSnapshotsOut, map[string]any{
+						"id":             id,
+						"account_id":     accID,
+						"root_cid":       rootCID,
+						"mode_requested": modeReq,
+						"strategy_used":  stratUsed,
+						"channel_used":   chUsed,
+						"status":         status,
+						"page_size":      pageSize,
+						"dirs_scanned":   dirsScanned,
+						"files_scanned":  filesScanned,
+						"total_bytes":    totalBytes,
+						"pending_dirs":   pendingDirs,
+						"requests_made":  requestsMade,
+						"error_message":  scrub(errMsg),
+						"started_at":     startedAt,
+						"finished_at":    finishedAt.String,
+					})
+				}
+			}
+			_ = rows.Close()
+		}
+
+		if rows, err := s.opts.DB.QueryContext(ctx, `
+			SELECT id, account_id, name, enabled, schedule_cron, root_cid, snapshot_mode,
+			       sync_job_id, local_root, run_compare, run_naming_audit, run_storage_insights,
+			       notify_on_complete, notify_only_on_issues, last_run_at
+			FROM patrol_schedules ORDER BY created_at ASC`); err == nil {
+			for rows.Next() {
+				var (
+					id, accID, name, cronExpr, rootCID, snapMode, localRoot string
+					syncJobID, lastRunAt                                    sql.NullString
+					enabled, runCmp, runNaming, runStorage, notifyOn, onlyI int
+				)
+				if err := rows.Scan(&id, &accID, &name, &enabled, &cronExpr, &rootCID, &snapMode,
+					&syncJobID, &localRoot, &runCmp, &runNaming, &runStorage,
+					&notifyOn, &onlyI, &lastRunAt); err == nil {
+					entry := map[string]any{
+						"id":                    id,
+						"account_id":            accID,
+						"name":                  scrub(name),
+						"enabled":               enabled == 1,
+						"schedule_cron":         cronExpr,
+						"root_cid":              rootCID,
+						"snapshot_mode":         snapMode,
+						"sync_job_id":           syncJobID.String,
+						"has_local_source":      strings.TrimSpace(localRoot) != "" || strings.TrimSpace(syncJobID.String) != "",
+						"run_compare":           runCmp == 1,
+						"run_naming_audit":      runNaming == 1,
+						"run_storage_insights":  runStorage == 1,
+						"notify_on_complete":    notifyOn == 1,
+						"notify_only_on_issues": onlyI == 1,
+						"last_run_at":           lastRunAt.String,
+					}
+					if strings.TrimSpace(localRoot) != "" {
+						mount := syncmod.CheckSourceMount(localRoot)
+						entry["source_mount_status"] = mount.Status
+						entry["source_writable_warning"] = mount.SourceWritableWarning
+					}
+					patrolSchedulesOut = append(patrolSchedulesOut, entry)
+				}
+			}
+			_ = rows.Close()
+		}
+
+		if rows, err := s.opts.DB.QueryContext(ctx, `
+			SELECT id, schedule_id, account_id, trigger_type, status,
+			       snapshot_id, compare_run_id, naming_run_id,
+			       total_files, total_bytes, reclaimable_bytes, duplicate_groups,
+			       local_only_count, conflict_count, naming_issue_count,
+			       error_message, started_at, finished_at
+			FROM patrol_runs ORDER BY started_at DESC LIMIT 20`); err == nil {
+			for rows.Next() {
+				var (
+					id, schedID, accID, trig, status, errMsg, startedAt       string
+					snapID, cmpID, namingID, finishedAt                       sql.NullString
+					totalFiles, totalBytes, reclaimable, dupGroups            int64
+					localOnly, conflictCnt, namingIssues                      int64
+				)
+				if err := rows.Scan(&id, &schedID, &accID, &trig, &status,
+					&snapID, &cmpID, &namingID,
+					&totalFiles, &totalBytes, &reclaimable, &dupGroups,
+					&localOnly, &conflictCnt, &namingIssues,
+					&errMsg, &startedAt, &finishedAt); err == nil {
+					recentPatrolRunsOut = append(recentPatrolRunsOut, map[string]any{
+						"id":                 id,
+						"schedule_id":        schedID,
+						"account_id":         accID,
+						"trigger_type":       trig,
+						"status":             status,
+						"snapshot_id":        snapID.String,
+						"compare_run_id":     cmpID.String,
+						"naming_run_id":      namingID.String,
+						"total_files":        totalFiles,
+						"total_bytes":        totalBytes,
+						"reclaimable_bytes":  reclaimable,
+						"duplicate_groups":   dupGroups,
+						"local_only_count":   localOnly,
+						"conflict_count":     conflictCnt,
+						"naming_issue_count": namingIssues,
+						"error_message":      scrub(errMsg),
+						"started_at":         startedAt,
+						"finished_at":        finishedAt.String,
+					})
+				}
+			}
+			_ = rows.Close()
+		}
+
+		if rows, err := s.opts.DB.QueryContext(ctx, `
+			SELECT id, account_id, snapshot_id, sync_job_id, source_mount_status,
+			       source_writable_warning, remote_cid, verify_sha1, status,
+			       local_files_scanned, remote_files_loaded, matched_count, local_only_count,
+			       remote_only_count, conflict_sha1_count, moved_or_renamed_count,
+			       error_message, started_at, finished_at
+			FROM compare_runs ORDER BY started_at DESC LIMIT 20`); err == nil {
+			for rows.Next() {
+				var (
+					id, accID, mountSt, remoteCID, status, errMsg, startedAt string
+					snapID, syncJobID, finishedAt                            sql.NullString
+					writableWarn, verifySHA1                                 int
+					localScanned, remoteLoaded, matched, localOnly           int64
+					remoteOnly, conflictSHA1, moved                          int64
+				)
+				if err := rows.Scan(&id, &accID, &snapID, &syncJobID, &mountSt,
+					&writableWarn, &remoteCID, &verifySHA1, &status,
+					&localScanned, &remoteLoaded, &matched, &localOnly,
+					&remoteOnly, &conflictSHA1, &moved,
+					&errMsg, &startedAt, &finishedAt); err == nil {
+					recentCompareRunsOut = append(recentCompareRunsOut, map[string]any{
+						"id":                      id,
+						"account_id":              accID,
+						"snapshot_id":             snapID.String,
+						"sync_job_id":             syncJobID.String,
+						"source_mount_status":     mountSt,
+						"source_writable_warning": writableWarn == 1,
+						"remote_cid":              remoteCID,
+						"verify_sha1":             verifySHA1 == 1,
+						"status":                  status,
+						"local_files_scanned":     localScanned,
+						"remote_files_loaded":     remoteLoaded,
+						"matched_count":           matched,
+						"local_only_count":        localOnly,
+						"remote_only_count":       remoteOnly,
+						"conflict_sha1_count":     conflictSHA1,
+						"moved_or_renamed_count":  moved,
+						"error_message":           scrub(errMsg),
+						"started_at":              startedAt,
+						"finished_at":             finishedAt.String,
+					})
+				}
+			}
+			_ = rows.Close()
+		}
+
+		if rows, err := s.opts.DB.QueryContext(ctx, `
+			SELECT id, source_type, account_id, snapshot_id, sync_job_id,
+			       source_mount_status, source_writable_warning, remote_cid, status,
+			       scanned_entries, issue_count, error_count, warning_count, fixable_count,
+			       error_message, started_at, finished_at
+			FROM naming_audit_runs ORDER BY started_at DESC LIMIT 20`); err == nil {
+			for rows.Next() {
+				var (
+					id, srcType, mountSt, remoteCID, status, errMsg, startedAt string
+					accID, snapID, syncJobID, finishedAt                       sql.NullString
+					writableWarn                                               int
+					scanned, issues, errs, warns, fixable                      int64
+				)
+				if err := rows.Scan(&id, &srcType, &accID, &snapID, &syncJobID,
+					&mountSt, &writableWarn, &remoteCID, &status,
+					&scanned, &issues, &errs, &warns, &fixable,
+					&errMsg, &startedAt, &finishedAt); err == nil {
+					recentNamingAuditsOut = append(recentNamingAuditsOut, map[string]any{
+						"id":                      id,
+						"source_type":             srcType,
+						"account_id":              accID.String,
+						"snapshot_id":             snapID.String,
+						"sync_job_id":             syncJobID.String,
+						"source_mount_status":     mountSt,
+						"source_writable_warning": writableWarn == 1,
+						"remote_cid":              remoteCID,
+						"status":                  status,
+						"scanned_entries":         scanned,
+						"issue_count":             issues,
+						"error_count":             errs,
+						"warning_count":           warns,
+						"fixable_count":           fixable,
+						"error_message":           scrub(errMsg),
+						"started_at":              startedAt,
+						"finished_at":             finishedAt.String,
+					})
+				}
+			}
+			_ = rows.Close()
+		}
+	}
+
 	bundle := map[string]any{
 		"exported_at":           now.Format(time.RFC3339),
 		"sanitized":             true,
@@ -245,6 +496,13 @@ func (s *Server) handleExportDiagnostics(w http.ResponseWriter, r *http.Request)
 		"recent_runs":           runsOut,
 		"notification_channels": channelsOut,
 		"recent_audit_events":   auditsOut,
+		"insights": map[string]any{
+			"recent_snapshots":     recentSnapshotsOut,
+			"patrol_schedules":     patrolSchedulesOut,
+			"recent_patrol_runs":   recentPatrolRunsOut,
+			"recent_compare_runs":  recentCompareRunsOut,
+			"recent_naming_audits": recentNamingAuditsOut,
+		},
 	}
 
 	filename := fmt.Sprintf("115deck-diagnostics-%s.json", now.Format("20060102-150405"))
