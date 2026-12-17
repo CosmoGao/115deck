@@ -26,8 +26,10 @@ SKIP_EXTS = {
 }
 
 LOCAL_HOME_UNIX = "/" + "home/"
+LOCAL_ROOT_UNIX = "/" + "root/"
 LOCAL_USERS_MAC = "/" + "Users/"
 LOCAL_USERS_WIN = "C:" + "\\\\" + "Users" + "\\\\"
+MENTION_SCHEME = "mention" + "://"
 
 RULES = [
     (
@@ -47,12 +49,30 @@ RULES = [
         re.compile(r"(?<![0-9.])100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![0-9.])"),
     ),
     (
+        "private-ipv6-ula",
+        re.compile(r"(?<![0-9a-fA-F:])f[cd][0-9a-fA-F]{2}:[0-9a-fA-F:]{2,}(?![0-9a-fA-F:])"),
+    ),
+    (
         "internal-domain-suffix",
         re.compile(r"\b[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.(?:lan|local|internal|corp|home\.arpa|intranet|private)\b", re.IGNORECASE),
     ),
     (
         "local-absolute-path",
-        re.compile(r"(?:" + re.escape(LOCAL_HOME_UNIX) + r"|" + re.escape(LOCAL_USERS_MAC) + r")[A-Za-z0-9._-]+|" + LOCAL_USERS_WIN + r"[A-Za-z0-9._-]+"),
+        re.compile(
+            r"(?:"
+            + re.escape(LOCAL_HOME_UNIX)
+            + r"|"
+            + re.escape(LOCAL_ROOT_UNIX)
+            + r"|"
+            + re.escape(LOCAL_USERS_MAC)
+            + r")[A-Za-z0-9._-]+|"
+            + LOCAL_USERS_WIN
+            + r"[A-Za-z0-9._-]+"
+        ),
+    ),
+    (
+        "mention-protocol-link",
+        re.compile(re.escape(MENTION_SCHEME) + r"(?:issue|project|doc|member|agent)/"),
     ),
     (
         "private-key-material",
@@ -63,12 +83,43 @@ RULES = [
         re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
     ),
     (
+        "aliyun-access-key",
+        re.compile(r"\bLTAI[A-Za-z0-9]{12,}\b"),
+    ),
+    (
+        "feishu-webhook-secret",
+        re.compile(
+            r"https://open\.(?:feishu\.cn|larksuite\.com)/open-apis/bot/v2/hook/"
+            r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+        ),
+    ),
+    (
+        "jwt-token",
+        re.compile(r"\beyJ[A-Za-z0-9_-]{12,}\.eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\b"),
+    ),
+    (
         "hardcoded-115-cookie",
         re.compile(r"\bUID=[0-9]+_[A-Za-z0-9]+;\s*CID=[0-9a-fA-F]{16,};\s*SEID=[0-9a-fA-F]{16,}"),
     ),
     (
         "hardcoded-master-key",
         re.compile(r"DECK_MASTER_KEY\s*[:=]\s*[\"']?[0-9a-fA-F]{64}[\"']?"),
+    ),
+]
+
+# 检测非测试源码/文档中疑似真实凭据片段与真实 NAS 底层卷路径
+NON_TEST_RULES = [
+    (
+        "hardcoded-115-cookie-fragment",
+        re.compile(r"\b(?:SEID|CID)=[0-9a-fA-F]{32,}\b"),
+    ),
+    (
+        "hardcoded-oauth-token",
+        re.compile(r"""(?i)\b(?:refresh_token|access_token)\b\s*(?::=|=|:)\s*["'][A-Za-z0-9._~+/-]{32,}["']"""),
+    ),
+    (
+        "real-nas-volume-path",
+        re.compile(r"/(?:share/CACHEDEV\d+_DATA|volume\d+/homes)/"),
     ),
 ]
 
@@ -91,8 +142,12 @@ CIDR_DOC_ALLOW = re.compile(
 )
 
 
+def is_test_file(rel: str) -> bool:
+    return rel.endswith(("_test.go", ".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx"))
+
+
 def is_runtime_source(rel: str) -> bool:
-    if rel.endswith(("_test.go", ".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx")):
+    if is_test_file(rel):
         return False
     return rel.endswith((".go", ".ts", ".tsx", ".js", ".jsx"))
 
@@ -126,6 +181,7 @@ for path in list_candidate_files():
     scanned += 1
     text = raw.decode("utf-8", errors="ignore")
     check_appid = is_runtime_source(rel)
+    check_non_test = not is_test_file(rel) and rel != "scripts/check-hygiene.sh"
     for lineno, line in enumerate(text.splitlines(), start=1):
         for rule_name, pattern in RULES:
             for match in pattern.finditer(line):
@@ -134,6 +190,10 @@ for path in list_candidate_files():
                     if rel in {"AGENTS.md", "docs/design.md"} and CIDR_DOC_ALLOW.search(line):
                         continue
                 violations.append(f"{rel}:{lineno}: [{rule_name}] matched {matched!r}")
+        if check_non_test:
+            for rule_name, pattern in NON_TEST_RULES:
+                for match in pattern.finditer(line):
+                    violations.append(f"{rel}:{lineno}: [{rule_name}] matched {match.group(0)!r}")
         if check_appid:
             for match in HARDCODED_APPID_PATTERN.finditer(line):
                 violations.append(f"{rel}:{lineno}: [hardcoded-appid-literal] matched {match.group(0)!r}")

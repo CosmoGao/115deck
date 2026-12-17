@@ -1,35 +1,47 @@
 services:
   115deck:
-    # 生产部署可使用发布镜像；本地调试可改为 build: .
+    # 生产部署推荐固定发布版本标签（如 ghcr.io/cosmogao/115deck:v0.1.0）；本地从源码构建可取消注释 build: .
     image: ghcr.io/cosmogao/115deck:latest
     # build: .
     container_name: 115deck
     restart: unless-stopped
-    # 默认非 root 用户运行；如需读取 NAS 特定属主只读卷，可按需调整 UID:GID 并同步赋权 /data
+    # 预留略大于 DECK_SHUTDOWN_TIMEOUT 的优雅停机窗口，确保 SQLite WAL 落盘、同步断点保存与 flock 正常释放
+    stop_grace_period: 20s
+    # 默认以非 root 用户 10001:10001 运行；首次启动前请确保宿主机 ./data 目录对该 UID:GID 可写
+    # 如需读取 NAS 特定属主的只读共享目录，可按需调整 UID:GID 并同步赋权 /data 目录
     user: "10001:10001"
     ports:
-      # 默认仅绑定宿主机回环地址，推荐通过 HTTPS 反向代理访问
+      # 默认仅绑定宿主机回环地址，推荐经 HTTPS 反向代理（Nginx / Caddy / Traefik）访问
+      # 若仅在受信任局域网通过明文 HTTP 直接访问，可改为 "8115:8115" 并将 DECK_ALLOW_INSECURE_HTTP 设为 "true"
       - "127.0.0.1:8115:8115"
     environment:
       TZ: "Asia/Shanghai"
       DECK_DATA_DIR: "/data"
       DECK_LISTEN_ADDR: ":8115"
-      # 默认 false：会话 Cookie 强制 Secure=true（需通过 HTTPS 反向代理访问）。
-      # 若仅在受信任局域网通过明文 HTTP 直接访问，请显式改为 "true"。
+      # 默认 false：管理员会话 Cookie 强制 Secure=true（需通过 HTTPS 反向代理访问）。
+      # 若仅在受信任局域网通过明文 HTTP 访问，请显式改为 "true"。
       DECK_ALLOW_INSECURE_HTTP: "false"
-      # 可选：自定义 32 字节（64 位十六进制或 Base64）主密钥；未设置时自动在 /data/.master.key 生成（0600 权限）。
+      DECK_SHUTDOWN_TIMEOUT: "15s"
+      DECK_LOG_LEVEL: "info"
+      # 可选：自定义 32 字节（64 位十六进制或 Base64）主密钥；未设置时自动在 /data/.master.key 原子生成（0600 权限）。
       # DECK_MASTER_KEY: ""
-      # 可选：首次启动自动初始化管理员账号（已初始化后自动忽略）。
+      # 可选：首次启动自动初始化管理员账号（仅在数据库尚无管理员时生效，初始化完成后自动忽略）。
       # DECK_ADMIN_USER: "admin"
-      # DECK_ADMIN_PASSWORD: "change-this-strong-password"
+      # DECK_ADMIN_PASSWORD: "replace-with-a-strong-password"
     volumes:
-      # 读写持久化卷：存放 SQLite WAL、115deck.lock、.master.key 与加密备份
+      # 读写持久卷：存放 115deck.db（WAL）、115deck.lock、.master.key 与 auth_state.*.enc 加密备份
+      # 严禁将同一 /data 目录同时挂载给多个 115Deck 实例（启动时会被 flock 拒绝）
       - ./data:/data
-      # 本地同步源目录：强推一律以只读模式（:ro）挂载，应用层绝不写入或修改源文件
-      - /sources/example:/sources/example:ro
+      # 本地同步源目录：强制推荐以只读模式（:ro）挂载；115Deck 同步引擎绝不写入、修改或删除源文件
+      - ./sources/example:/sources/example:ro
     healthcheck:
       test: ["CMD", "/usr/local/bin/115deck", "healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 10s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

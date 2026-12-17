@@ -41,10 +41,18 @@ func (h *spaHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 命中真实静态文件则直接托管。
+	// 命中真实静态文件则直接托管；Vite 哈希产物（assets/*）开启长效不可变缓存。
 	if cleaned != "" {
 		if info, err := fs.Stat(h.fsys, cleaned); err == nil && !info.IsDir() {
+			if strings.HasPrefix(cleaned, "assets/") {
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			}
 			h.fileServer.ServeHTTP(w, r)
+			return
+		}
+		// 明确缺失的静态资产路径直接返回 404，避免升级后旧版 chunk 请求回落为 text/html 造成 MIME 报错。
+		if strings.HasPrefix(cleaned, "assets/") || strings.HasPrefix(cleaned, "brand/") {
+			http.NotFound(w, r)
 			return
 		}
 	}

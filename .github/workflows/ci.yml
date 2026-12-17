@@ -69,58 +69,84 @@ jobs:
         run: go build -o /tmp/115deck ./cmd/115deck
 
   docker:
-    name: Single-Container Build & Smoke Test
+    name: Single-Container Build, Multi-Arch & Cold-Start E2E
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Build Docker Image
-        run: docker build -t 115deck:ci .
+      - name: Setup QEMU
+        uses: docker/setup-qemu-action@v3
 
-      - name: Non-Root Cold Start & Flock Smoke Test
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Validate Compose Templates
+        run: |
+          docker compose -f compose.yaml config -q
+          docker compose -f deploy/qnap-portainer-compose.yaml config -q
+
+      - name: Verify Multi-Arch Cross-Build (linux/amd64 & linux/arm64)
+        run: |
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            --build-arg VERSION=0.1.0 \
+            --build-arg COMMIT="${GITHUB_SHA::12}" \
+            .
+
+      - name: Build Local Single-Container Image
+        run: |
+          docker buildx build \
+            --load \
+            --build-arg VERSION=0.1.0 \
+            --build-arg COMMIT="${GITHUB_SHA::12}" \
+            -t 115deck:ci \
+            .
+
+      - name: Non-Root Cold Start, :ro Mount, Flock, Full E2E & Restart Recovery
         run: |
           set -euo pipefail
           DATA_DIR="$(mktemp -d)"
-          trap 'docker rm -f 115deck-ci-primary >/dev/null 2>&1 || true; rm -rf "$DATA_DIR"' EXIT
+          SRC_DIR="$(mktemp -d)"
+          trap 'docker rm -f 115deck-ci-primary >/dev/null 2>&1 || true; rm -rf "$DATA_DIR" "$SRC_DIR"' EXIT
           chmod 0777 "$DATA_DIR"
+          printf 'hello 115deck\n' > "$SRC_DIR/sample.txt"
+          chmod 0755 "$SRC_DIR"
+          chmod 0644 "$SRC_DIR/sample.txt"
 
           docker run -d --name 115deck-ci-primary \
             --user 10001:10001 \
             -p 127.0.0.1:18115:8115 \
             -v "$DATA_DIR:/data" \
+            -v "$SRC_DIR:/sources/sample:ro" \
             -e DECK_ALLOW_INSECURE_HTTP=true \
             115deck:ci
 
-          READY=0
-          for _ in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:18115/api/v1/health | grep -q '"status":"ok"'; then
-              READY=1
-              break
+          wait_healthy() {
+            local ready=0
+            for _ in $(seq 1 30); do
+              if curl -fsS http://127.0.0.1:18115/api/v1/health | grep -q '"status":"ok"'; then
+                ready=1
+                break
+              fi
+              sleep 1
+            done
+            if [ "$ready" -ne 1 ]; then
+              docker logs 115deck-ci-primary || true
+              echo "ERROR: container did not become healthy in time" >&2
+              exit 1
             fi
-            sleep 1
-          done
-          if [ "$READY" -ne 1 ]; then
-            docker logs 115deck-ci-primary || true
-            echo "ERROR: container did not become healthy in time" >&2
-            exit 1
-          fi
+          }
 
-          # 验证以非 root 用户 10001:10001 运行且内置 healthcheck 正常
+          wait_healthy
+
+          # 1. 验证以非 root 用户 10001:10001 运行、内置 healthcheck 正常且 .master.key 权限为 0600
           test "$(docker exec 115deck-ci-primary id -u)" = "10001"
           test "$(docker exec 115deck-ci-primary id -g)" = "10001"
           docker exec 115deck-ci-primary /usr/local/bin/115deck healthcheck
-
-          # 验证健康检查、嵌入式前端托管与未鉴权 401
-          curl -fsS http://127.0.0.1:18115/api/v1/health | grep -q '"journal_mode":"wal"'
-          curl -fsS http://127.0.0.1:18115/api/v1/health | grep -q '"held":true'
-          curl -fsS http://127.0.0.1:18115/ | grep -q '115Deck'
-          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18115/api/v1/capabilities)" = "401"
-
-          # 验证 .master.key 自动创建且权限 0600
           test "$(stat -c '%a' "$DATA_DIR/.master.key")" = "600"
 
-          # 同 /data 启动第二个实例必须被 flock 拒绝并以非零状态退出
+          # 2. 同 /data 启动第二个实例必须被 flock 拒绝并以非零状态退出
           set +e
           SECOND_OUT="$(docker run --rm --user 10001:10001 -v "$DATA_DIR:/data" 115deck:ci 2>&1)"
           SECOND_RC=$?
@@ -128,4 +154,29 @@ jobs:
           echo "Second instance rc=$SECOND_RC output=$SECOND_OUT"
           test "$SECOND_RC" -ne 0
           echo "$SECOND_OUT" | grep -qi "already locked"
-          echo "Container non-root cold start & flock test PASSED."
+
+          # 3. 端到端全链路实测（WebUI 静态资源、管理员初始化/登录、capabilities、:ro 只读挂载识别、任务创建、SSE、脱敏诊断导出）
+          bash scripts/smoke-e2e.sh \
+            --base-url http://127.0.0.1:18115 \
+            --source-dir /sources/sample \
+            --expect-mount-status ro \
+            --host-source-dir "$SRC_DIR" \
+            --mode full
+
+          # 4. 容器优雅停机（SIGTERM 退出码 0）与重启自愈验证
+          docker stop -t 15 115deck-ci-primary
+          STOP_RC="$(docker inspect -f '{{.State.ExitCode}}' 115deck-ci-primary)"
+          echo "Graceful stop exit code=$STOP_RC"
+          test "$STOP_RC" = "0"
+
+          docker start 115deck-ci-primary
+          wait_healthy
+          docker exec 115deck-ci-primary /usr/local/bin/115deck healthcheck
+
+          bash scripts/smoke-e2e.sh \
+            --base-url http://127.0.0.1:18115 \
+            --source-dir /sources/sample \
+            --expect-mount-status ro \
+            --mode post-restart
+
+          echo "Single-container cold start, :ro mount, flock, E2E & restart recovery PASSED."
