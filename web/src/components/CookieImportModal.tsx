@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { api, type AccountView, type CookieClientChannel } from "../api";
 import { Modal } from "./Overlay";
-import { AlertBanner, Button, Field, fieldDescribedBy } from "./ui";
+import { AlertBanner, Button, Field, fieldDescribedBy, focusInvalidField } from "./ui";
 
 export function CookieImportModal({
   account,
@@ -44,7 +44,10 @@ export function CookieImportModal({
     if (!account) return;
     const err = validateCookie(rawCookie);
     setCookieError(err);
-    if (err) return;
+    if (err) {
+      focusInvalidField("cookie-import-raw");
+      return;
+    }
 
     setSubmitting(true);
     setSubmitError(null);

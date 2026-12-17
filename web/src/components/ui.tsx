@@ -174,6 +174,23 @@ export function fieldDescribedBy(id: string, hasHelp: boolean, hasError: boolean
   return ids.length > 0 ? ids.join(" ") : undefined;
 }
 
+/**
+ * 表单校验失败时立即聚焦首个无效字段并确保其标签、输入与错误说明滚入可视区（Frontend Standard 第 7 节 MUST）。
+ */
+export function focusInvalidField(id: string): void {
+  const focusAndScroll = (block: ScrollLogicalPosition) => {
+    const el = document.getElementById(id);
+    if (!(el instanceof HTMLElement)) return;
+    const container = el.closest(".deck-field") ?? el;
+    container.scrollIntoView({ block });
+    el.focus({ preventScroll: true });
+  };
+  focusAndScroll("center");
+  window.requestAnimationFrame(() => {
+    focusAndScroll("nearest");
+  });
+}
+
 export function EmptyState({
   icon,
   title,

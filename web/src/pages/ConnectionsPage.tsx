@@ -25,6 +25,7 @@ import {
   EmptyState,
   Field,
   fieldDescribedBy,
+  focusInvalidField,
   ProgressBar,
 } from "../components/ui";
 import { useLiveStream } from "../sse";
@@ -190,6 +191,7 @@ export function ConnectionsPage({ onAccountsChanged }: { onAccountsChanged?: () 
     const trimmed = newName.trim();
     if (!trimmed) {
       setNewNameError("请输入账号名称，例如「家庭主账号」。");
+      focusInvalidField("create-account-name");
       return;
     }
     setNewNameError(null);
@@ -232,6 +234,7 @@ export function ConnectionsPage({ onAccountsChanged }: { onAccountsChanged?: () 
     const trimmed = editName.trim();
     if (!trimmed) {
       setEditNameError("账号名称不能为空。");
+      focusInvalidField("rename-account-input");
       return;
     }
     setEditNameError(null);
@@ -277,6 +280,7 @@ export function ConnectionsPage({ onAccountsChanged }: { onAccountsChanged?: () 
         ...prev,
         [acc.id]: err instanceof Error ? err.message : "保存 AppID 失败",
       }));
+      focusInvalidField(`account-appid-${acc.id}`);
     } finally {
       setSavingAppId(null);
     }
@@ -289,6 +293,7 @@ export function ConnectionsPage({ onAccountsChanged }: { onAccountsChanged?: () 
         ...prev,
         [acc.id]: "请先填写您自行申请的 115 开放平台 AppID（115Deck 严禁内置第三方公共 AppID）。",
       }));
+      focusInvalidField(`account-appid-${acc.id}`);
       return;
     }
     setAppIdErrors((prev) => ({ ...prev, [acc.id]: null }));
@@ -345,6 +350,16 @@ export function ConnectionsPage({ onAccountsChanged }: { onAccountsChanged?: () 
       setResumingId(null);
     }
   };
+
+  const handleCloseQRModal = useCallback(() => {
+    setQrMode(null);
+  }, []);
+
+  const handleQRAuthorized = useCallback(() => {
+    pushToast("扫码授权成功，凭据已安全落盘。", "success");
+    void loadAccounts(true);
+    onAccountsChanged?.();
+  }, [pushToast, loadAccounts, onAccountsChanged]);
 
   return (
     <div className="deck-main-inner">
@@ -929,12 +944,8 @@ export function ConnectionsPage({ onAccountsChanged }: { onAccountsChanged?: () 
       {/* OpenAPI PKCE / 独立端 Cookie 扫码弹窗 */}
       <QRAuthModal
         mode={qrMode}
-        onClose={() => setQrMode(null)}
-        onAuthorized={() => {
-          pushToast("扫码授权成功，凭据已安全落盘。", "success");
-          void loadAccounts(true);
-          onAccountsChanged?.();
-        }}
+        onClose={handleCloseQRModal}
+        onAuthorized={handleQRAuthorized}
       />
 
       {/* 应急 Cookie 导入弹窗 */}

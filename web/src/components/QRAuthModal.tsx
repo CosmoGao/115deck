@@ -25,6 +25,9 @@ export type QRAuthMode =
       clientChannel: CookieClientChannel;
     };
 
+const INITIAL_POLL_DELAY_MS = 1200;
+const NEXT_POLL_DELAY_MS = 2000;
+
 export function QRAuthModal({
   mode,
   onClose,
@@ -42,6 +45,10 @@ export function QRAuthModal({
   const [pollError, setPollError] = useState<string | null>(null);
   const [tokenVersion, setTokenVersion] = useState<number | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // 参照 Overlay.tsx 的 onCloseRef 模式：保持最新回调引用，防止父组件倒计时重渲染重置轮询定时器
+  const onAuthorizedRef = useRef(onAuthorized);
+  onAuthorizedRef.current = onAuthorized;
 
   const activeSessionRef = useRef<{ kind: "openapi" | "cookie"; accountId: string; sessionId: string } | null>(null);
   const finishedRef = useRef(false);
@@ -115,82 +122,98 @@ export function QRAuthModal({
     return () => window.clearInterval(timer);
   }, [session]);
 
+  // 串行递归 setTimeout 轮询（不依赖 onAuthorized / status，避免慢响应并发重叠或父组件重渲染饿死定时器）
   useEffect(() => {
     if (!mode || !session) return;
-    if (status === "authorized" || status === "expired" || status === "cancelled") {
-      return;
-    }
 
     let cancelled = false;
-    const poll = async () => {
+    let inFlight = false;
+    let timer: number | null = null;
+    const sessionId = session.session_id;
+    const accountId = mode.accountId;
+    const kind = mode.kind;
+
+    const scheduleNext = (delayMs: number) => {
+      if (cancelled || finishedRef.current) return;
+      timer = window.setTimeout(() => {
+        void pollOnce();
+      }, delayMs);
+    };
+
+    const pollOnce = async () => {
+      if (cancelled || finishedRef.current || inFlight) return;
+      inFlight = true;
       try {
-        if (mode.kind === "openapi") {
-          const res = await api.pollOpenAPIQR(mode.accountId, session.session_id);
+        if (kind === "openapi") {
+          const res = await api.pollOpenAPIQR(accountId, sessionId);
           if (cancelled) return;
+          const nextStatus = res.result.status;
           setPollError(null);
-          setStatus(res.result.status);
+          setStatus(nextStatus);
           if (res.result.message) {
             setStatusMessage(res.result.message);
-          } else if (res.result.status === "scanned") {
+          } else if (nextStatus === "scanned") {
             setStatusMessage("已扫码，请在手机端点击确认授权…");
-          } else if (res.result.status === "authorized") {
+          } else if (nextStatus === "authorized") {
             setStatusMessage("OpenAPI 授权成功，令牌已加密落盘并建立双写备份。");
-          } else if (res.result.status === "expired") {
+          } else if (nextStatus === "expired") {
             setStatusMessage("二维码已过期，请点击下方重新生成。");
+          } else if (nextStatus === "cancelled") {
+            setStatusMessage("授权已取消，如需继续请重新生成二维码。");
           }
           if (res.result.token_version) {
             setTokenVersion(res.result.token_version);
           }
-          if (
-            res.result.status === "authorized" ||
-            res.result.status === "expired" ||
-            res.result.status === "cancelled"
-          ) {
+          if (nextStatus === "authorized" || nextStatus === "expired" || nextStatus === "cancelled") {
             finishedRef.current = true;
-            if (res.result.status === "authorized") {
-              onAuthorized();
+            if (nextStatus === "authorized") {
+              onAuthorizedRef.current();
             }
+            return;
           }
         } else {
-          const res = await api.pollCookieQR(mode.accountId, session.session_id);
+          const res = await api.pollCookieQR(accountId, sessionId);
           if (cancelled) return;
+          const nextStatus = res.result.status;
           setPollError(null);
-          setStatus(res.result.status);
+          setStatus(nextStatus);
           if (res.result.message) {
             setStatusMessage(res.result.message);
-          } else if (res.result.status === "scanned") {
+          } else if (nextStatus === "scanned") {
             setStatusMessage("已扫码，请在手机端确认独立端登录…");
-          } else if (res.result.status === "authorized") {
+          } else if (nextStatus === "authorized") {
             setStatusMessage("独立端 Cookie 授权成功，凭据已加密保存。");
-          } else if (res.result.status === "expired") {
+          } else if (nextStatus === "expired") {
             setStatusMessage("二维码已过期，请点击下方重新生成。");
+          } else if (nextStatus === "cancelled") {
+            setStatusMessage("扫码登录已取消，如需继续请重新生成二维码。");
           }
-          if (
-            res.result.status === "authorized" ||
-            res.result.status === "expired" ||
-            res.result.status === "cancelled"
-          ) {
+          if (nextStatus === "authorized" || nextStatus === "expired" || nextStatus === "cancelled") {
             finishedRef.current = true;
-            if (res.result.status === "authorized") {
-              onAuthorized();
+            if (nextStatus === "authorized") {
+              onAuthorizedRef.current();
             }
+            return;
           }
         }
       } catch (err) {
         if (cancelled) return;
         setPollError(err instanceof Error ? err.message : "轮询扫码状态失败");
+      } finally {
+        inFlight = false;
       }
+      scheduleNext(NEXT_POLL_DELAY_MS);
     };
 
-    const timer = window.setInterval(() => {
-      void poll();
-    }, 2000);
+    scheduleNext(INITIAL_POLL_DELAY_MS);
 
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      if (timer !== null) {
+        window.clearTimeout(timer);
+      }
     };
-  }, [mode, session, status, onAuthorized]);
+  }, [mode, session]);
 
   const handleClose = () => {
     cancelPendingPKCE();

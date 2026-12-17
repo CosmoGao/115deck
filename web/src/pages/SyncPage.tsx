@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   api,
   type AccountView,
@@ -34,6 +34,7 @@ import {
   EmptyState,
   Field,
   fieldDescribedBy,
+  focusInvalidField,
   Pagination,
   ProgressBar,
 } from "../components/ui";
@@ -262,14 +263,30 @@ export function SyncPage({
     if (activeTab === "issues") void loadIssues();
   }, [activeTab, loadIssues]);
 
-  // 响应 SSE 实时事件刷新当前视图
+  const syncRefreshRef = useRef({
+    activeTab,
+    loadBase,
+    loadRuns,
+    loadFiles,
+    loadIssues,
+  });
+  syncRefreshRef.current = {
+    activeTab,
+    loadBase,
+    loadRuns,
+    loadFiles,
+    loadIssues,
+  };
+
+  // 仅当 SSE syncVersion 实际递增时刷新当前视图，避免切 Tab / 筛选 / 翻页重复发请求
   useEffect(() => {
     if (stream.syncVersion === 0) return;
-    void loadBase(true);
-    if (activeTab === "runs") void loadRuns();
-    if (activeTab === "files") void loadFiles();
-    if (activeTab === "issues") void loadIssues();
-  }, [stream.syncVersion, activeTab, loadBase, loadRuns, loadFiles, loadIssues]);
+    const cur = syncRefreshRef.current;
+    void cur.loadBase(true);
+    if (cur.activeTab === "runs") void cur.loadRuns();
+    if (cur.activeTab === "files") void cur.loadFiles();
+    if (cur.activeTab === "issues") void cur.loadIssues();
+  }, [stream.syncVersion]);
 
   const switchTab = (tab: SyncTab) => {
     setActiveTab(tab);
@@ -389,7 +406,23 @@ export function SyncPage({
     }
 
     setFormErrors(errs);
-    if (Object.values(errs).some(Boolean)) return;
+    // 按表单视觉顺序定位首个无效字段，立即聚焦并滚入抽屉可视区
+    const fieldOrder: Array<[string, string]> = [
+      ["name", "job-name"],
+      ["account", "job-account"],
+      ["localRoot", "job-local-root"],
+      ["concurrency", "job-concurrency"],
+      ["rate", "job-rate-limit"],
+      ["interval", "job-interval"],
+      ["jitter", "job-jitter"],
+      ["minSize", "job-min-size"],
+    ];
+    for (const [key, fieldId] of fieldOrder) {
+      if (errs[key]) {
+        focusInvalidField(fieldId);
+        return;
+      }
+    }
 
     const customExcludeList = formCustomExcludes
       .split(/\r?\n/)
@@ -441,6 +474,7 @@ export function SyncPage({
       setDrawerOpen(false);
     } catch (err) {
       setFormSubmitErr(err instanceof Error ? err.message : "保存同步任务失败");
+      window.requestAnimationFrame(() => focusInvalidField("sync-job-form-error"));
     } finally {
       setSavingJob(false);
     }
@@ -1431,9 +1465,11 @@ export function SyncPage({
       >
         <form id="deck-sync-job-form" onSubmit={(e) => void handleSaveJob(e)} noValidate className="flex flex-col gap-4">
           {formSubmitErr ? (
-            <AlertBanner tone="danger" title="保存失败">
-              {formSubmitErr}
-            </AlertBanner>
+            <div id="sync-job-form-error" tabIndex={-1}>
+              <AlertBanner tone="danger" title="保存失败">
+                {formSubmitErr}
+              </AlertBanner>
+            </div>
           ) : null}
 
           <Field id="job-name" label="任务名称" required error={formErrors.name}>

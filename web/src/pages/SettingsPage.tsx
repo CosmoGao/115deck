@@ -26,6 +26,7 @@ import {
   EmptyState,
   Field,
   fieldDescribedBy,
+  focusInvalidField,
 } from "../components/ui";
 import { ALL_NOTIFY_EVENTS, formatDateTime, notifyEventLabel } from "../utils/format";
 
@@ -184,12 +185,12 @@ export function SettingsPage({
   const handleSaveChannel = async (e: FormEvent) => {
     e.preventDefault();
     setChFormErr(null);
-    let hasErr = false;
+    let firstInvalidId: string | null = null;
 
     const trimmedName = chName.trim();
     if (!trimmedName) {
       setChNameErr("请输入通知渠道名称。");
-      hasErr = true;
+      firstInvalidId = firstInvalidId ?? "ch-name";
     } else {
       setChNameErr(null);
     }
@@ -197,15 +198,18 @@ export function SettingsPage({
     const trimmedUrl = chUrl.trim();
     if (!editingChannel && !trimmedUrl) {
       setChUrlErr("请填写有效的 http 或 https Webhook 地址。");
-      hasErr = true;
+      firstInvalidId = firstInvalidId ?? "ch-url";
     } else if (trimmedUrl && !/^https?:\/\/\S+$/i.test(trimmedUrl)) {
       setChUrlErr("Webhook 地址必须以 http:// 或 https:// 开头。");
-      hasErr = true;
+      firstInvalidId = firstInvalidId ?? "ch-url";
     } else {
       setChUrlErr(null);
     }
 
-    if (hasErr) return;
+    if (firstInvalidId) {
+      focusInvalidField(firstInvalidId);
+      return;
+    }
 
     const customHeaders: Record<string, string> = {};
     for (const pair of chHeaders) {
@@ -247,6 +251,7 @@ export function SettingsPage({
       setDrawerOpen(false);
     } catch (err) {
       setChFormErr(err instanceof Error ? err.message : "保存通知渠道失败");
+      window.requestAnimationFrame(() => focusInvalidField("notify-channel-form-error"));
     } finally {
       setSavingChannel(false);
     }
@@ -312,7 +317,19 @@ export function SettingsPage({
     }
 
     setRiskFieldErrors(errs);
-    if (Object.values(errs).some(Boolean)) return;
+    const riskOrder: Array<[string, string]> = [
+      ["rps", "settings-rps"],
+      ["burst", "settings-burst"],
+      ["interval", "settings-interval"],
+      ["jitter", "settings-jitter"],
+      ["density", "settings-density"],
+    ];
+    for (const [key, fieldId] of riskOrder) {
+      if (errs[key]) {
+        focusInvalidField(fieldId);
+        return;
+      }
+    }
 
     setSavingRisk(true);
     try {
@@ -327,6 +344,7 @@ export function SettingsPage({
       pushToast("全局风控默认阈值已保存并立即热生效于风控守卫。", "success");
     } catch (err) {
       setRiskSaveError(err instanceof Error ? err.message : "保存全局风控阈值失败");
+      window.requestAnimationFrame(() => focusInvalidField("risk-form-error"));
     } finally {
       setSavingRisk(false);
     }
@@ -350,28 +368,31 @@ export function SettingsPage({
   const handleChangePassword = async (e: FormEvent) => {
     e.preventDefault();
     setPwdSubmitErr(null);
-    let invalid = false;
+    let firstInvalidId: string | null = null;
 
     if (!currentPwd) {
       setCurrentPwdErr("请输入当前管理员密码。");
-      invalid = true;
+      firstInvalidId = firstInvalidId ?? "settings-cur-pwd";
     } else {
       setCurrentPwdErr(null);
     }
     if (newPwd.length < 8) {
       setNewPwdErr("新密码至少需要 8 个字符。");
-      invalid = true;
+      firstInvalidId = firstInvalidId ?? "settings-new-pwd";
     } else {
       setNewPwdErr(null);
     }
     if (confirmPwd !== newPwd) {
       setConfirmPwdErr("两次输入的新密码不一致。");
-      invalid = true;
+      firstInvalidId = firstInvalidId ?? "settings-confirm-pwd";
     } else {
       setConfirmPwdErr(null);
     }
 
-    if (invalid) return;
+    if (firstInvalidId) {
+      focusInvalidField(firstInvalidId);
+      return;
+    }
 
     setChangingPwd(true);
     try {
@@ -383,6 +404,7 @@ export function SettingsPage({
     } catch (err) {
       if (err instanceof ApiError && err.code === "invalid_current_password") {
         setCurrentPwdErr("当前密码不正确，请核对后重试。");
+        focusInvalidField("settings-cur-pwd");
       } else {
         setPwdSubmitErr(err instanceof Error ? err.message : "修改管理员密码失败");
       }
@@ -632,7 +654,7 @@ export function SettingsPage({
           ) : null}
 
           {riskSaveError ? (
-            <div className="mb-4">
+            <div id="risk-form-error" tabIndex={-1} className="mb-4">
               <AlertBanner tone="danger" title="保存失败">
                 {riskSaveError}
               </AlertBanner>
@@ -1000,9 +1022,11 @@ export function SettingsPage({
       >
         <form id="deck-notify-channel-form" onSubmit={(e) => void handleSaveChannel(e)} noValidate className="flex flex-col gap-4">
           {chFormErr ? (
-            <AlertBanner tone="danger" title="保存失败">
-              {chFormErr}
-            </AlertBanner>
+            <div id="notify-channel-form-error" tabIndex={-1}>
+              <AlertBanner tone="danger" title="保存失败">
+                {chFormErr}
+              </AlertBanner>
+            </div>
           ) : null}
 
           <Field id="ch-name" label="渠道名称" required error={chNameErr}>
