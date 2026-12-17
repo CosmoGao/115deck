@@ -1352,3 +1352,311 @@ func waitStatus(t *testing.T, timeout time.Duration, check func() bool) {
 	}
 	t.Fatalf("condition not met within %v", timeout)
 }
+
+func TestV01ToV02UpgradeMigrationServerE2E(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	srcDir := filepath.Join(t.TempDir(), "v01_ro_source")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatalf("mkdir srcDir: %v", err)
+	}
+	sampleContent := []byte("hello upgraded 115deck\n")
+	samplePath := filepath.Join(srcDir, "sample.txt")
+	if err := os.WriteFile(samplePath, sampleContent, 0o644); err != nil {
+		t.Fatalf("write sample.txt: %v", err)
+	}
+	sampleInfo, err := os.Stat(samplePath)
+	if err != nil {
+		t.Fatalf("stat sample.txt: %v", err)
+	}
+	sampleSum := sha1.Sum(sampleContent)
+	sampleSHA1 := strings.ToUpper(hex.EncodeToString(sampleSum[:]))
+
+	// 1. 构造真实 v0.1 SQLite 数据库（仅含 001_init.sql + schema_migrations version=1）。
+	key, err := crypto.LoadOrGenerateMasterKey("", filepath.Join(dataDir, ".master.key"))
+	if err != nil {
+		t.Fatalf("generate master key: %v", err)
+	}
+	vault, err := crypto.NewVault(key)
+	if err != nil {
+		t.Fatalf("init vault: %v", err)
+	}
+
+	dbPath := filepath.Join(dataDir, "115deck.db")
+	v01DB, err := db.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("open v0.1 db: %v", err)
+	}
+	sql001, err := os.ReadFile(filepath.Join("..", "db", "migrations", "001_init.sql"))
+	if err != nil {
+		t.Fatalf("read 001_init.sql: %v", err)
+	}
+	if _, err := v01DB.ExecContext(ctx, `
+		CREATE TABLE schema_migrations (
+			version INTEGER PRIMARY KEY,
+			name TEXT NOT NULL,
+			applied_at TEXT NOT NULL
+		);`); err != nil {
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	if _, err := v01DB.ExecContext(ctx, string(sql001)); err != nil {
+		t.Fatalf("apply 001_init.sql: %v", err)
+	}
+	if _, err := v01DB.ExecContext(ctx, `
+		INSERT INTO schema_migrations (version, name, applied_at)
+		VALUES (1, '001_init.sql', '2026-06-01T00:00:00Z')`); err != nil {
+		t.Fatalf("insert v0.1 migration row: %v", err)
+	}
+
+	passHash, err := authweb.HashPassword("UpgradeV01Pass123!")
+	if err != nil {
+		t.Fatalf("hash password: %v", err)
+	}
+	ts := "2026-06-01T01:00:00.000000000Z"
+	if _, err := v01DB.ExecContext(ctx, `
+		INSERT INTO admin_users (id, username, password_hash, created_at, updated_at)
+		VALUES ('adm-v01', 'v01admin', ?, ?, ?)`, passHash, ts, ts); err != nil {
+		t.Fatalf("seed admin_users: %v", err)
+	}
+	if _, err := v01DB.ExecContext(ctx, `
+		INSERT INTO accounts (id, name, user_id_115, app_id, routing_mode, allow_cookie_fallback, status, space_total, space_used, created_at, updated_at)
+		VALUES ('acc-v01', 'V01 NAS', '10086', '987654321', 'openapi_preferred', 1, 'active_openapi', 1000000000, 250000000, ?, ?)`, ts, ts); err != nil {
+		t.Fatalf("seed accounts: %v", err)
+	}
+	oaEnc, err := vault.EncryptJSON(auth.OpenAPITokenPayload{
+		AccessToken:  "at-v01-e2e",
+		RefreshToken: "rt-v01-e2e",
+		ExpiresAt:    time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC),
+		TTLSeconds:   7200,
+		UpdatedAt:    time.Date(2026, 6, 1, 1, 0, 0, 0, time.UTC),
+	})
+	if err != nil {
+		t.Fatalf("encrypt openapi cred: %v", err)
+	}
+	if _, err := v01DB.ExecContext(ctx, `
+		INSERT INTO auth_credentials (id, account_id, auth_type, client_channel, encrypted_payload, token_version, access_expires_at, refresh_status, created_at, updated_at)
+		VALUES ('cred-v01-oa', 'acc-v01', 'openapi', '', ?, 3, '2099-01-01T00:00:00Z', 'idle', ?, ?)`, oaEnc, ts, ts); err != nil {
+		t.Fatalf("seed auth_credentials: %v", err)
+	}
+	if _, err := v01DB.ExecContext(ctx, `
+		INSERT INTO sync_jobs (id, account_id, name, local_root, remote_cid, remote_path_display, conflict_policy, created_at, updated_at)
+		VALUES ('job-v01', 'acc-v01', 'V01 Sync', ?, '0', '/', 'skip_and_record', ?, ?)`, srcDir, ts, ts); err != nil {
+		t.Fatalf("seed sync_jobs: %v", err)
+	}
+	if _, err := v01DB.ExecContext(ctx, `
+		INSERT INTO local_file_index (id, job_id, rel_path, size, mtime_ns, pre_sha1, full_sha1, sync_state, remote_file_id, updated_at)
+		VALUES ('idx-v01', 'job-v01', 'sample.txt', ?, ?, ?, ?, 'synced', 'rf-match', ?)`,
+		sampleInfo.Size(), sampleInfo.ModTime().UTC().UnixNano(), sampleSHA1, sampleSHA1, ts); err != nil {
+		t.Fatalf("seed local_file_index: %v", err)
+	}
+
+	dupSHA1 := strings.Repeat("EF", 20)
+	recentTS := time.Now().UTC().Add(-24 * time.Hour).Format(time.RFC3339)
+	oldTS := time.Now().UTC().AddDate(-4, 0, 0).Format(time.RFC3339)
+	for _, stmt := range []string{
+		`INSERT INTO remote_tree_cache (id, account_id, file_id, parent_cid, name, is_dir, size, sha1, pick_code, remote_updated_at, cached_at)
+		 VALUES ('rtc-d', 'acc-v01', 'd-arch', '0', 'Archive', 1, 0, '', 'pc-d', '` + recentTS + `', '` + ts + `')`,
+		`INSERT INTO remote_tree_cache (id, account_id, file_id, parent_cid, name, is_dir, size, sha1, pick_code, remote_updated_at, cached_at)
+		 VALUES ('rtc-m', 'acc-v01', 'rf-match', '0', 'sample.txt', 0, 23, '` + sampleSHA1 + `', 'pc-m', '` + recentTS + `', '` + ts + `')`,
+		`INSERT INTO remote_tree_cache (id, account_id, file_id, parent_cid, name, is_dir, size, sha1, pick_code, remote_updated_at, cached_at)
+		 VALUES ('rtc-1', 'acc-v01', 'rf-dup1', 'd-arch', 'movie_a.mp4', 0, 2097152, '` + dupSHA1 + `', 'pc-1', '` + recentTS + `', '` + ts + `')`,
+		`INSERT INTO remote_tree_cache (id, account_id, file_id, parent_cid, name, is_dir, size, sha1, pick_code, remote_updated_at, cached_at)
+		 VALUES ('rtc-2', 'acc-v01', 'rf-dup2', '0', 'movie_b.mp4', 0, 2097152, '` + dupSHA1 + `', 'pc-2', '` + recentTS + `', '` + ts + `')`,
+		`INSERT INTO remote_tree_cache (id, account_id, file_id, parent_cid, name, is_dir, size, sha1, pick_code, remote_updated_at, cached_at)
+		 VALUES ('rtc-bad', 'acc-v01', 'rf-bad', 'd-arch', 'legacy bad .txt ', 0, 64, '` + strings.Repeat("12", 20) + `', 'pc-b', '` + oldTS + `', '` + ts + `')`,
+	} {
+		if _, err := v01DB.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("seed remote_tree_cache failed: %v", err)
+		}
+	}
+	if err := v01DB.Close(); err != nil {
+		t.Fatalf("close v0.1 db: %v", err)
+	}
+
+	// 启动 v0.2 全栈 HTTP 服务的辅助函数（用于首次升级启动与重启恢复两轮实测）。
+	startV02 := func() (*httptest.Server, func()) {
+		appCtx, cancelApp := context.WithCancel(context.Background())
+		fl, err := lock.Acquire(filepath.Join(dataDir, "115deck.lock"))
+		if err != nil {
+			cancelApp()
+			t.Fatalf("acquire flock: %v", err)
+		}
+		mk, err := crypto.LoadOrGenerateMasterKey("", filepath.Join(dataDir, ".master.key"))
+		if err != nil {
+			cancelApp()
+			t.Fatalf("reload master key: %v", err)
+		}
+		v, err := crypto.NewVault(mk)
+		if err != nil {
+			cancelApp()
+			t.Fatalf("reload vault: %v", err)
+		}
+		database, err := db.Open(appCtx, dbPath)
+		if err != nil {
+			cancelApp()
+			t.Fatalf("open upgraded db: %v", err)
+		}
+		if err := database.Migrate(appCtx); err != nil {
+			cancelApp()
+			t.Fatalf("v0.2 migrate: %v", err)
+		}
+
+		bus := events.NewMemoryBus()
+		authSvc := authweb.NewService(database, true)
+		authStore := auth.NewStore(database, v, dataDir)
+		oaClient := openapi.NewClient(openapi.Config{})
+		tm := auth.NewTokenManager(auth.TokenManagerConfig{Store: authStore, Refresher: oaClient, FileLock: fl, EventBus: bus})
+		pkceMgr := auth.NewPKCEManager(oaClient, tm, auth.DefaultPKCESessionTTL, nil)
+		ckMgr := auth.NewCookieManager(auth.CookieManagerConfig{Store: authStore, AuthClient: cookie.NewClient(cookie.Config{}), EventBus: bus})
+		guard := risk.NewGuard(risk.Config{RequestsPerSecond: 100, Burst: 10, EventBus: bus})
+		accMgr := accounts.NewManager(accounts.ManagerConfig{
+			DB: database, Vault: v, AuthStore: authStore, TokenManager: tm,
+			PKCEManager: pkceMgr, CookieManager: ckMgr, RiskGuard: guard, EventBus: bus,
+		})
+		if err := accMgr.Start(appCtx); err != nil {
+			cancelApp()
+			t.Fatalf("accMgr.Start after v0.1->v0.2 upgrade failed: %v", err)
+		}
+
+		reg := module.NewRegistry()
+		notifySvc := notify.NewService(notify.ServiceConfig{DB: database, Vault: v, EventBus: bus})
+		notifySvc.Start(appCtx)
+		_ = reg.Register(notify.NewModule(notifySvc))
+
+		cpStore := transfer.NewSQLiteCheckpointStore(database)
+		exec := syncmod.NewExecutor(syncmod.ExecutorConfig{DB: database, Accounts: accMgr, CheckpointStore: cpStore, EventBus: bus})
+		sched := syncmod.NewScheduler(syncmod.SchedulerConfig{DB: database, Executor: exec, CheckpointStore: cpStore, EventBus: bus})
+		if _, err := sched.Start(appCtx); err != nil {
+			cancelApp()
+			t.Fatalf("sync sched.Start: %v", err)
+		}
+		_ = reg.Register(syncmod.NewModule(sched))
+
+		insMod := insightsmod.NewModule(insightsmod.Config{
+			DB:        database,
+			Accounts:  accMgr,
+			Snapshots: snapshot.NewService(snapshot.ServiceConfig{DB: database, Accounts: accMgr, EventBus: bus}),
+			Compares:  compare.NewService(compare.ServiceConfig{DB: database, EventBus: bus}),
+			Naming:    naming.NewService(naming.ServiceConfig{DB: database, EventBus: bus}),
+			Storage:   storage.NewService(storage.ServiceConfig{DB: database}),
+			EventBus:  bus,
+		})
+		if _, err := insMod.Start(appCtx); err != nil {
+			cancelApp()
+			t.Fatalf("insMod.Start: %v", err)
+		}
+		_ = reg.Register(insMod)
+
+		srv := server.New(server.Options{
+			Config:      config.Config{DataDir: dataDir, ListenAddr: ":8115", AllowInsecureHTTP: true},
+			DB:          database,
+			Lock:        fl,
+			Auth:        authSvc,
+			Accounts:    accMgr,
+			RiskGuard:   guard,
+			Registry:    reg,
+			Events:      bus,
+			StaticFS:    fstest.MapFS{"index.html": {Data: []byte("<html><title>115Deck</title></html>")}},
+			ShutdownCtx: appCtx,
+		})
+		tsSrv := httptest.NewServer(srv.Handler())
+		stop := func() {
+			cancelApp()
+			tsSrv.Close()
+			insMod.Stop(context.Background())
+			sched.Stop(context.Background())
+			_ = database.Close()
+			_ = fl.Release()
+		}
+		return tsSrv, stop
+	}
+
+	// 2. 首次以 v0.2 启动并验证升级无损与新功能可用。
+	ts1, stop1 := startV02()
+	resp, raw := doAPIReq(t, http.MethodGet, ts1.URL+"/api/v1/health", nil, nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"schema_version":2`) {
+		t.Fatalf("expected upgraded health schema_version=2, got %d %s", resp.StatusCode, string(raw))
+	}
+
+	resp, raw = doAPIReq(t, http.MethodPost, ts1.URL+"/api/v1/auth/login", nil, map[string]string{
+		"username": "v01admin",
+		"password": "UpgradeV01Pass123!",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("v0.1 admin login after upgrade failed: %d %s", resp.StatusCode, string(raw))
+	}
+	sess := resp.Cookies()[0]
+
+	// 校验 v0.1 账号与凭据无损保留。
+	resp, raw = doAPIReq(t, http.MethodGet, ts1.URL+"/api/v1/accounts", sess, nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"V01 NAS"`) || !strings.Contains(string(raw), `"token_version":3`) {
+		t.Fatalf("v0.1 account/creds missing after upgrade: %d %s", resp.StatusCode, string(raw))
+	}
+	resp, raw = doAPIReq(t, http.MethodGet, ts1.URL+"/api/v1/modules/sync/jobs/job-v01/files", sess, nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"sample.txt"`) {
+		t.Fatalf("v0.1 local_file_index missing after upgrade: %d %s", resp.StatusCode, string(raw))
+	}
+
+	// 校验 v0.2 insights 直接读取迁移后的 remote_tree_cache 输出空间洞察与命名体检。
+	resp, raw = doAPIReq(t, http.MethodGet, ts1.URL+"/api/v1/modules/insights/storage/overview?account_id=acc-v01", sess, nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"duplicate_groups":1`) || !strings.Contains(string(raw), `"reclaimable_bytes":2097152`) {
+		t.Fatalf("unexpected storage overview over migrated cache: %d %s", resp.StatusCode, string(raw))
+	}
+	resp, raw = doAPIReq(t, http.MethodGet, ts1.URL+"/api/v1/modules/insights/storage/temperature?account_id=acc-v01", sess, nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"archive_3y_plus"`) {
+		t.Fatalf("unexpected storage temperature over migrated cache: %d %s", resp.StatusCode, string(raw))
+	}
+
+	resp, raw = doAPIReq(t, http.MethodPost, ts1.URL+"/api/v1/modules/insights/naming/audits", sess, map[string]any{
+		"source_type": "remote_snapshot",
+		"account_id":  "acc-v01",
+		"remote_cid":  "0",
+	})
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("start remote naming audit on migrated cache failed: %d %s", resp.StatusCode, string(raw))
+	}
+	var auditCreated struct {
+		Run naming.AuditRun `json:"run"`
+	}
+	_ = json.Unmarshal(raw, &auditCreated)
+	waitStatus(t, 4*time.Second, func() bool {
+		r, b := doAPIReq(t, http.MethodGet, ts1.URL+"/api/v1/modules/insights/naming/audits/"+auditCreated.Run.ID, sess, nil)
+		return r.StatusCode == http.StatusOK && strings.Contains(string(b), `"status":"completed"`) && strings.Contains(string(b), `"issue_count":1`)
+	})
+
+	resp, raw = doAPIReq(t, http.MethodPost, ts1.URL+"/api/v1/modules/insights/compares", sess, map[string]any{
+		"account_id":  "acc-v01",
+		"sync_job_id": "job-v01",
+		"remote_cid":  "0",
+		"verify_sha1": true,
+	})
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("start compare on migrated cache failed: %d %s", resp.StatusCode, string(raw))
+	}
+	var cmpCreated struct {
+		Run compare.Run `json:"run"`
+	}
+	_ = json.Unmarshal(raw, &cmpCreated)
+	waitStatus(t, 4*time.Second, func() bool {
+		r, b := doAPIReq(t, http.MethodGet, ts1.URL+"/api/v1/modules/insights/compares/"+cmpCreated.Run.ID, sess, nil)
+		return r.StatusCode == http.StatusOK && strings.Contains(string(b), `"status":"completed"`) && strings.Contains(string(b), `"matched_count":1`)
+	})
+
+	// 停止并模拟容器重启，确认二次启动状态完整恢复。
+	stop1()
+	ts2, stop2 := startV02()
+	defer stop2()
+
+	resp, raw = doAPIReq(t, http.MethodPost, ts2.URL+"/api/v1/auth/login", nil, map[string]string{
+		"username": "v01admin",
+		"password": "UpgradeV01Pass123!",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("login after upgraded restart failed: %d %s", resp.StatusCode, string(raw))
+	}
+	sess2 := resp.Cookies()[0]
+	resp, raw = doAPIReq(t, http.MethodGet, ts2.URL+"/api/v1/modules/insights/storage/overview?account_id=acc-v01", sess2, nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"duplicate_groups":1`) {
+		t.Fatalf("storage overview failed after upgraded restart: %d %s", resp.StatusCode, string(raw))
+	}
+}

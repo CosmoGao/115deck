@@ -4,21 +4,21 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
-**115Deck** is an open-source (`Apache-2.0`), self-hosted **115 Cloud Drive unified workbench** built for personal servers and home NAS devices (such as QNAP via Portainer). It ships as a single lightweight container (**Go 1.24 + pure-Go SQLite WAL + embedded React 19 / TypeScript WebUI**) with dual-mode 115 authentication, low-risk native SHA-1 rapid-upload sync, Aliyun OSS v2 resumable multipart transfer, and a strongly typed `DeckModule` architecture for future library governance capabilities.
+**115Deck** is an open-source (`Apache-2.0`), self-hosted **115 Cloud Drive unified workbench** built for personal servers and home NAS devices (such as QNAP via Portainer). It ships as a single lightweight container (**Go 1.24 + pure-Go SQLite WAL + embedded React 19 / TypeScript WebUI**) combining dual-mode 115 authentication, low-risk native SHA-1 rapid-upload sync, Aliyun OSS v2 resumable multipart transfer, and zero-download **Library Governance (`Insights`)** capabilities (cloud tree metadata snapshots, local vs. cloud offline diff, naming compatibility audits with safe POSIX fix scripts, cloud SHA-1 deduplication & storage insights, and scheduled patrols).
 
 ---
 
 ## Core Safety Guarantees
 
-1. **Strictly Read-Only Source Mounts (`:ro`)**: All local sync source directories are designed to be mounted read-only (`:ro`). 115Deck never creates, modifies, renames, or deletes files in your source directories. Mount status is detected solely by reading `/proc/self/mountinfo` (zero probe writes), and the WebUI displays a prominent warning if a source path is mounted writable (`rw`).
-2. **Cloud Append-Only, Zero Overwrite**: The sync engine strictly enforces `conflict_policy = skip_and_record` at both the API and SQLite `CHECK` constraint levels. It never deletes, overwrites, or silently renames existing files on 115 Cloud Drive. Same-name files with differing SHA-1 hashes are recorded in a non-destructive conflict queue for human review.
+1. **Strictly Read-Only Source Mounts (`:ro`) & Zero Source Writes**: All local source directories (used by one-way sync, offline tree diff, and local naming audits) are designed to be mounted read-only (`:ro`). 115Deck never creates, modifies, renames, or deletes files in your source directories. Mount status is detected solely by reading `/proc/self/mountinfo` (zero probe writes), and the WebUI displays a prominent warning if a source path is mounted writable (`rw`). Naming remediation scripts are generated strictly for `local` audits, never executed by the container, do not hardcode host paths, and default to `--dry-run` (`DRY_RUN=1`) for manual host review.
+2. **Cloud Append-Only & Strictly Read-Only Audit**: The sync engine enforces `conflict_policy = skip_and_record` at both the API and SQLite `CHECK` constraint levels, and the `Insights` governance module operates strictly as a read-only auditor over `remote_tree_cache`. 115Deck never exposes any backend endpoint, protocol method, or UI button to delete, move, overwrite, or silently rename existing files on 115 Cloud Drive. Same-name files with differing SHA-1 hashes are recorded non-destructively for human review.
 3. **Zero Hardcoded Third-Party Public `AppID`**: 115Deck never embeds any third-party public `AppID`. OpenAPI authentication requires your own self-registered 115 Open Platform `AppID`, configured at runtime via the WebUI.
 4. **Single-Instance `flock` & 4-Layer Rolling `refresh_token` Protection**: 115 OpenAPI `refresh_token` values are single-use rolling tokens. 115Deck protects them via process-level exclusive `flock` (`/data/115deck.lock`, rejecting concurrent instances sharing `/data`), per-account mutexes, monotonic `token_version` double-checks, and atomic SQLite `BEGIN IMMEDIATE` transactions paired with encrypted dual-write backups (`/data/auth_state.<account_id>.enc`).
 5. **Encrypted Credential Vault & Permissive License Baseline**: All 115 tokens, cookies, and notification secrets are encrypted with **AES-256-GCM** using a 32-byte master key (`DECK_MASTER_KEY` or auto-generated `/data/.master.key` with `0600` permissions). All Go and frontend runtime dependencies are audited against a permissive license whitelist with zero `GPL`/`AGPL`/`LGPL`/`SSPL` code (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
 ---
 
-## v0.1.0 (MVP) Features & Roadmap
+## Features & Roadmap
 
 ### Available in v0.1.0 (MVP)
 - **Single-Container Workbench**: Go 1.24 static binary (`CGO_ENABLED=0`), zero-CGO SQLite (`modernc.org/sqlite`, WAL mode), embedded React 19 / TS WebUI (light & dark themes following `Frontend Standard v1.0.0`), non-root container (`10001:10001`), built-in `HEALTHCHECK`.
@@ -37,8 +37,26 @@
   - Feishu custom bot (v2 HMAC-SHA256 signing) and generic Webhook (`X-115Deck-Signature` / `X-115Deck-Timestamp`) alerts for auth expiry, risk circuit trips, sync failures, and conflicts.
   - Live SSE telemetry (`/api/v1/events`) and strictly sanitized diagnostic snapshot export (`/api/v1/diagnostics/export`, stripping tokens, cookies, `AppID`, webhook secrets, and host paths).
 
+### Implemented on `main` for v0.2 — Library Governance (`Insights`, Unreleased)
+- **Zero-Download Cloud Metadata Snapshots (`remote_tree_cache`)**:
+  - Dual-strategy snapshot engine (`mode: auto | export_dir | paged_bfs`) guarded by `internal/risk`: defaults to low-risk persisted-queue paged BFS (`page_size=1000`, capped at `<= 1150`) with **zero cloud writes/deletes** and complete `sha1`/`size`/`updated_at` metadata; supports optional `DirTreeExporter` capability probing on Cookie channels with transparent fallback (`strategy_used = export_dir_fallback_bfs`).
+  - O(1) persistent resume queue (`tree_snapshot_queue`) supporting cancel, risk-circuit pause, restart recovery, and zero-duplicate checkpoint resume, with throttled SSE progress (`insights.snapshot_progress` / `insights.snapshot_updated`).
+- **Local `:ro` vs. Cloud Offline 5-Way Tree Diff**:
+  - Zero-network offline comparison reusing `local_file_index` SHA-1 caches and on-demand streaming hashing, classifying files into `matched`, `local_only`, `remote_only`, `conflict_sha1`, and `moved_or_renamed`.
+  - Paginated filtering and redacted JSON / CSV report download (with CSV formula-injection neutralization and zero host `local_root` path leakage).
+- **115 Naming Compatibility Deep Audit & Safe POSIX Fix Script**:
+  - Dual-source (`local` `:ro` directory & `remote_snapshot` cached tree) audit covering 5 rule categories (leading/trailing spaces & sibling collisions, `> 255` UTF-8 bytes / 8.3 short-name / `> 4096`-byte paths, illegal control characters, cross-platform illegal characters / trailing dot / Windows reserved names, and case-insensitive sibling collisions).
+  - Preview and download a deterministic, deepest-first POSIX `/bin/sh` rename script (`local` audits only — `remote_snapshot` strictly rejected with `400 fix_script_local_only`), featuring POSIX single-quote escaping, no hardcoded host paths (`--root` required), default `DRY_RUN=1` simulation, and per-item no-overwrite conflict guards (`mv -n --`).
+- **Offline Cloud SHA-1 Deduplication & Storage Insights (Read-Only)**:
+  - Zero-network analytics directly over `remote_tree_cache`: SHA-1 duplicate grouping with reclaimable redundant byte totals, recursive Top-N directory capacity rollups with `parent_cid` drill-down, 7 file categories + Top-N extension breakdown, and 6-tier hot/warm/cool/cold/archive/unknown age distribution.
+  - **Cloud Read-Only Audit Guarantee**: zero delete, move, overwrite, or rename endpoints or UI buttons.
+- **Scheduled Library Patrols & Redacted `insights_patrol` Alerts**:
+  - Cron patrol schedules (`robfig/cron/v3`) orchestrating snapshot refresh, optional offline compare, naming audit, and storage insights with restart recovery and hot reload.
+  - Extends Feishu and Webhook notification channels with `insights_patrol` subscriptions delivering strictly redacted aggregate counts (zero filenames, relative paths, host `local_root` paths, or credentials).
+- **WebUI `Insights` (`/insights`)**:
+  - Dynamically discovered via `/api/v1/capabilities`, adding a top-level **Insights** section (Snapshots / Offline Compare / Naming Audit / Deduplication & Storage / Scheduled Patrols), a Dashboard governance summary card, and Settings patrol alert toggles — built with zero new Go or npm dependencies and 100% compliant with `Frontend Standard v1.0.0`.
+
 ### Roadmap
-- **v0.2 (Library Governance)**: Zero-download offline metadata tree diff & SHA-1 audit, naming compatibility remediation reports, cloud SHA-1 deduplication & storage insights.
 - **v0.3 (Bidirectional & Open Interfaces)**: SHA-1 verified resumable batch downloads (isolated `/downloads` volume), offline download orchestration, and unified single-binary CLI / scoped API Key / MCP server.
 
 ---
@@ -174,7 +192,7 @@ After logging in to the WebUI, open **Connections (连接与凭证)** and click 
 
 ## Database Migrations, Upgrades & Cold-Backup Rollback
 
-115Deck enforces a **forward-only numbered SQLite migration contract** (`schema_migrations`, starting at `001_init.sql`) with `journal_mode = WAL`, `foreign_keys = ON`, `busy_timeout = 5000`, and `synchronous = FULL`. Down-migrations are intentionally unsupported; deterministic rollback relies on an offline cold backup of `/data`.
+115Deck enforces a **forward-only numbered SQLite migration contract** (`schema_migrations`, starting at `001_init.sql` in `v0.1` and advancing losslessly to `002_insights.sql` in `v0.2`) with `journal_mode = WAL`, `foreign_keys = ON`, `busy_timeout = 5000`, and `synchronous = FULL`. Upgrading from `v0.1` to `v0.2` preserves 100% of existing admin accounts, 115 accounts, encrypted credentials, sync jobs, `local_file_index`, `remote_tree_cache`, notification channels, and settings; `Insights` can immediately read migrated `remote_tree_cache` entries on first boot. Down-migrations are intentionally unsupported; deterministic rollback relies on an offline cold backup of `/data`.
 
 ### Critical Files Inside `/data`
 - `115deck.db`, `115deck.db-wal`, `115deck.db-shm` — SQLite database and active WAL/SHM files.
@@ -262,10 +280,12 @@ bash scripts/smoke-e2e.sh \
 ## Documentation Index
 
 - [Architecture Design (ZH)](docs/design.md) — Confirmed D1–D5 architecture baseline, six-layer design, and SQLite schema.
-- [REST API & SSE Contract (ZH)](docs/api.md) — Complete `/api/v1` endpoints, error semantics, and SSE event schemas.
-- [Protocol Spike Report (ZH)](docs/protocol-spike.md) — 115 OpenAPI vs. independent Cookie protocol verification and dependency rationale.
-- [Changelog](CHANGELOG.md) — Release history starting at `v0.1.0`.
-- [Third-Party Notices](THIRD_PARTY_NOTICES.md) — Full direct and transitive dependency license inventory.
+- [v0.2 Library Governance Architecture (ZH)](docs/design-v0.2.md) — `002_insights.sql` schema, dual-strategy snapshots, 5-way offline diff, naming audit & POSIX fix scripts, storage analytics, and scheduled patrols.
+- [REST API & SSE Contract (ZH)](docs/api.md) — Complete `/api/v1` endpoints (including `/api/v1/modules/insights/*`), error semantics, and SSE event schemas.
+- [Protocol Spike Report — v0.1 (ZH)](docs/protocol-spike.md) — 115 OpenAPI vs. independent Cookie protocol verification and dependency rationale.
+- [Protocol Spike Report — v0.2 Tree Snapshot (ZH)](docs/protocol-spike-v0.2.md) — `ListDir` pagination limits (`<= 1150`), native `export_dir` constraints, and dual-strategy fallback design.
+- [Changelog](CHANGELOG.md) — Release history (`v0.1.0` and `Unreleased` v0.2 changes).
+- [Third-Party Notices](THIRD_PARTY_NOTICES.md) — Full direct and transitive dependency license inventory (zero added dependencies in v0.2).
 - [Agent & Contributor Guidelines (ZH)](AGENTS.md) — Repository index, engineering guardrails, and Frontend Standard rules.
 
 ---

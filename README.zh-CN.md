@@ -4,23 +4,23 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
-**115Deck** 是一款公开开源（`Apache-2.0`）、面向个人服务器与家庭 NAS（如 QNAP Portainer）自托管的 **115 网盘统一增值工作台**。项目以单容器轻量形态交付（**Go 1.24 + 纯 Go SQLite WAL + 内嵌 React 19 / TypeScript WebUI**），内置 115 OpenAPI 与独立端扫码 Cookie 双模认证守护、低风控原生 SHA-1 秒传与阿里云 OSS v2 分片续传同步引擎，并通过强类型 `DeckModule` 架构平滑演进离线对账、命名体检、查重与下载编排能力。
+**115Deck** 是一款公开开源（`Apache-2.0`）、面向个人服务器与家庭 NAS（如 QNAP Portainer）自托管的 **115 网盘统一增值工作台**。项目以单容器轻量形态交付（**Go 1.24 + 纯 Go SQLite WAL + 内嵌 React 19 / TypeScript WebUI**），整合 115 OpenAPI 与独立端扫码 Cookie 双模认证守护、低风控原生 SHA-1 秒传与阿里云 OSS v2 分片续传同步引擎，以及零下载流量的 **盘库与治理（Insights）** 能力（云端目录树元数据快照、本地 vs 云端离线树比对、命名兼容性深度体检与安全 POSIX 修复脚本、云端 SHA-1 查重与空间冷热洞察、定时巡检与脱敏摘要通知）。
 
 ---
 
 ## 核心安全红线
 
-1. **源目录强制只读挂载（`:ro`）**：所有本地待同步源目录均按只读（`:ro`）前提设计，115Deck 绝不在源目录执行创建、修改、重命名或删除操作。挂载状态仅通过读取 `/proc/self/mountinfo` 判定（零写文件探测）；若检测到源目录以可写（`rw`）挂载，WebUI 将醒目告警。
-2. **云端只增不删、绝不覆盖**：同步引擎在 API 层与 SQLite `CHECK` 约束层双保险锁定 `conflict_policy = skip_and_record`，绝不删除、覆盖或静默重命名 115 云端已有文件。远端存在同名但 SHA-1 不同的文件时，仅写入冲突队列供人工确认，不提供覆盖远端操作。
+1. **源目录强制只读挂载（`:ro`）与零写入红线**：所有本地源目录（覆盖单向同步、离线树比对与本地命名深度体检）均按只读（`:ro`）前提设计，115Deck 绝不在源目录执行创建、修改、重命名或删除操作。挂载状态仅通过读取 `/proc/self/mountinfo` 判定（零写文件探测）；若检测到源目录以可写（`rw`）挂载，WebUI 将醒目告警。命名体检生成的安全 POSIX 修复脚本仅限本地体检导出，绝不由容器自动执行，不硬编码宿主机路径，且默认处于 `--dry-run`（`DRY_RUN=1`）预演模式供宿主机人工核对。
+2. **云端只增不删与云端只读审计红线**：同步引擎在 API 层与 SQLite `CHECK` 约束层双保险锁定 `conflict_policy = skip_and_record`；盘库治理（`Insights`）模块全程坚持纯只读审计，严禁暴露任何删除、移动、覆盖或静默重命名 115 云端文件的后端接口、协议方法或前端按钮。远端存在同名但 SHA-1 不同的文件时，仅非破坏性记入冲突队列供人工确认。
 3. **零硬编码第三方公共 `AppID`**：仓库与镜像绝不内置任何第三方公共 `AppID`。使用 115 OpenAPI 通道时，由用户在运行时自行填写个人在 115 开放平台申请的 `AppID`。
 4. **单实例 `flock` 与滚动 `refresh_token` 四重防作废**：115 OpenAPI 的 `refresh_token` 刷新后旧令牌立即作废。115Deck 通过进程级独占锁 `flock`（`/data/115deck.lock`，拒绝多实例共享同一 `/data`）、账号级内存互斥锁、单调递增 `token_version` Double-Check、SQLite `BEGIN IMMEDIATE` 事务原子回写与 `/data/auth_state.<account_id>.enc` 加密双写自愈四重防护确保零掉线。
 5. **AES-256-GCM 凭据加密与宽松开源许可基线**：全部 115 令牌、Cookie 与通知密钥均使用 32 字节主密钥（`DECK_MASTER_KEY` 或首次启动原子生成的 `0600` 权限 `/data/.master.key`）加密存储。Go 与前端运行时依赖 100% 遵循宽松开源白名单，零 `GPL`/`AGPL`/`LGPL`/`SSPL` 残留（完整清单见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。
 
 ---
 
-## v0.1.0（MVP）核心特性与演进路线
+## 核心特性与演进路线
 
-### v0.1.0（MVP）已落地能力
+### v0.1.0（MVP）已发布能力
 - **单容器轻量化底座**：Go 1.24 静态二进制（`CGO_ENABLED=0`）、无 CGO SQLite（`modernc.org/sqlite`，强制 `WAL` 模式）、Go `embed` 内嵌 React 19 / TS WebUI（遵循 `Frontend Standard v1.0.0` 浅/深双主题）、非 root 运行（`10001:10001`）与内置 `HEALTHCHECK`。
 - **115 双模认证守护**：
   - **115 OpenAPI**：用户自配 `AppID` + RFC 7636 PKCE 扫码授权 + 滚动 `refresh_token` 四重防作废与主动保活。
@@ -37,8 +37,26 @@
   - 支持飞书自定义机器人（v2 HMAC-SHA256 加签）与通用 Webhook（`X-115Deck-Signature` / `X-115Deck-Timestamp`），覆盖凭据过期、风控熔断、同步失败与冲突摘要告警。
   - 提供 `/api/v1/events` SSE 实时进度推送，以及严格脱敏的 `/api/v1/diagnostics/export` 诊断快照导出（彻底剔除令牌、Cookie、`AppID`、Webhook 密钥与宿主机路径）。
 
-### 版本演进路线
-- **v0.2（盘库与治理）**：零下载离线元数据树全量比对与 SHA-1 精检、命名兼容体检报告、云端 SHA-1 查重与目录空间洞察。
+### v0.2（盘库与治理 / `main` 已落地，待正式发版）
+- **零下载流量云端元数据快照（`remote_tree_cache`）**：
+  - 双策略采集引擎（`mode: auto | export_dir | paged_bfs`），全部请求严格经 `internal/risk` 守卫：默认走低风控持久化队列分页 BFS（`page_size=1000`，客户端上限 `<= 1150`），实现**云端零写入、零删除**并一次获取完整 `sha1`/`size`/`updated_at` 元数据；支持 Cookie 通道 `DirTreeExporter` 能力探测与透明回退（`strategy_used = export_dir_fallback_bfs`）。
+  - 基于独立 `tree_snapshot_queue` 表实现 O(1) 持久化断点续扫，支持取消、风控熔断暂停、容器重启自愈与零重复续扫，并通过 SSE 节流推送实时进度（`insights.snapshot_progress` / `insights.snapshot_updated`）。
+- **本地 `:ro` vs 云端零流量离线五分类比对**：
+  - 复用既有 `local_file_index` 哈希缓存与按需单遍流式 SHA-1 精检，零网络请求完成五分类输出：「完全一致（`matched`）」「本地独有（`local_only`）」「云端独有（`remote_only`）」「同名异 SHA-1（`conflict_sha1`）」「异路径同 SHA-1（`moved_or_renamed`）」。
+  - 支持多条件分页筛选与严格脱敏 JSON / CSV 报告导出（彻底剔除宿主机 `local_root` 路径，CSV 内置电子表格公式注入防护）。
+- **115 命名兼容性深度体检与安全 POSIX 修复脚本**：
+  - 支持本地 `:ro` 源目录与云端快照双源只读深度体检，覆盖 5 大类规则（前导/尾随空格及同级撞名、超 `255` UTF-8 字节 / 8.3 短名 / 超 `4096` 字节路径、非法控制字符、跨平台非法字符 / 末尾句点 / Windows 保留名、同目录大小写碰撞）。
+  - 仅限 `local` 体检支持预览与下载安全 POSIX `/bin/sh` 修复脚本（云端快照体检强制拒绝返回 `400 fix_script_local_only`）：采用 POSIX 单引号转义、路径深度倒序、不硬编码宿主机路径（通过 `--root` 传入）、默认 `DRY_RUN=1` 预演模式及每条防覆盖冲突跳过（`mv -n --`）。
+- **云端 SHA-1 查重与目录容量 / 类别 / 冷热空间洞察（纯离线只读）**：
+  - 直接基于本地 SQLite `remote_tree_cache` 零网络输出：按 SHA-1 聚合重复文件分组与可回收冗余空间、目录容量 Top-N 递归汇总与逐层下钻、7 大文件类别与 Top-N 扩展名容量占比、按修改时间划分的 6 档冷热分布。
+  - **云端只读审计红线**：绝不提供任何删除、移动、覆盖或重命名云端文件的接口或按钮。
+- **定时盘库巡检编排与飞书 / Webhook 脱敏摘要**：
+  - 支持 Cron 定时盘库巡检计划（串联云端快照 → 可选离线比对 → 可选命名体检 → 可选空间洞察 → 脱敏通知）与热重载、重启自愈。
+  - 通知渠道新增 `insights_patrol` 订阅，仅推送脱敏后的聚合计数与可回收容量，绝不泄露真实文件名、相对路径、`local_root` 路径或凭据。
+- **WebUI「盘库与治理（Insights）」全功能页面**：
+  - 通过 `/api/v1/capabilities` 动态发现，新增一级导航 `/insights`（快照 / 离线比对 / 命名体检 / 查重空间 / 定时巡检 5 大子视图）、总览盘库摘要卡与设置页巡检通知开关；v0.2 全程**零新增 Go/npm 依赖**，严格通过 `Frontend Standard v1.0.0` 静态与多视口浅深主题验收。
+
+### 后续演进路线
 - **v0.3（双向与开放接口）**：带 SHA-1 校验的断点补全下载（独立 `/downloads` 卷，与 `/sources` 隔离）、离线下载编排、同二进制 CLI / 分级 API Key / MCP Server。
 
 ---
@@ -174,7 +192,7 @@ chown -R 10001:10001 /share/Container/115deck/data
 
 ## 数据库前向迁移契约与升级/回退冷备份指南
 
-115Deck 采用 **编号前向迁移契约**（`schema_migrations`，从 `001_init.sql` 起步），强制开启 `WAL`、`foreign_keys = ON`、`busy_timeout = 5000` 与 `synchronous = FULL`。为保证数据一致性，数据库不执行破坏性降级脚本；版本回退遵循标准的 **停服冷备份 `/data`** 流程。
+115Deck 采用 **编号前向迁移契约**（`schema_migrations`，从 `v0.1` 的 `001_init.sql` 平滑演进至 `v0.2` 的 `002_insights.sql`），强制开启 `WAL`、`foreign_keys = ON`、`busy_timeout = 5000` 与 `synchronous = FULL`。从 `v0.1` 升级至 `v0.2` 时，容器启动自动完成无损迁移，既有管理员账号、115 账号与加密凭据、同步任务、`local_file_index`、`remote_tree_cache`、通知渠道与全局配置 100% 完整保留，新版「盘库与治理」可直接读取迁移后的 `remote_tree_cache` 输出空间洞察与命名体检。为保证数据一致性，数据库不执行破坏性降级脚本；版本回退遵循标准的 **停服冷备份 `/data`** 流程。
 
 ### `/data` 目录关键文件清单
 - `115deck.db`、`115deck.db-wal`、`115deck.db-shm`：SQLite 主库与 WAL 日志/共享内存文件。
@@ -262,10 +280,12 @@ bash scripts/smoke-e2e.sh \
 ## 项目文档索引
 
 - [技术架构设计方案](docs/design.md) — 已确认的 D1–D5 架构基线、六层架构与 SQLite 数据模型。
-- [REST API 与 SSE 契约](docs/api.md) — 完整 `/api/v1` 接口、错误码边界与 SSE 事件流定义。
-- [现网协议 Spike 核验报告](docs/protocol-spike.md) — 115 OpenAPI 与独立端 Cookie 协议细节与选型结论。
-- [变更日志](CHANGELOG.md) — `v0.1.0` 起完整版本记录。
-- [第三方开源许可清单](THIRD_PARTY_NOTICES.md) — 基于 `go.mod` 与 `web/package-lock.json` 的全量依赖 SPDX 清单。
+- [v0.2 盘库治理技术架构设计](docs/design-v0.2.md) — `002_insights.sql` 数据模型、双策略快照、五分类离线比对、命名深度体检与安全脚本、查重空间洞察与定时巡检设计。
+- [REST API 与 SSE 契约](docs/api.md) — 完整 `/api/v1` 接口（含 `/api/v1/modules/insights/*`）、错误码边界与 SSE 事件流定义。
+- [现网协议 Spike 核验报告（v0.1）](docs/protocol-spike.md) — 115 OpenAPI 与独立端 Cookie 协议细节与选型结论。
+- [目录树快照协议 Spike 核验报告（v0.2）](docs/protocol-spike-v0.2.md) — `ListDir` 单页上限（`<= 1150`）、原生 `export_dir` 限制与双策略回退决策。
+- [变更日志](CHANGELOG.md) — `v0.1.0` 正式记录与 `Unreleased`（v0.2）变更汇总。
+- [第三方开源许可清单](THIRD_PARTY_NOTICES.md) — 基于 `go.mod` 与 `web/package-lock.json` 的全量依赖 SPDX 清单（v0.2 零新增依赖）。
 - [Agent 与贡献者维护约定](AGENTS.md) — 仓库索引、安全红线与 Frontend Standard 约束。
 
 ---

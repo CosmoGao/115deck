@@ -81,6 +81,11 @@ jobs:
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      - name: Setup Go 1.24 (for v0.1 Upgrade Fixture Seeder)
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
       - name: Validate Compose Templates
         run: |
           docker compose -f compose.yaml config -q
@@ -90,7 +95,7 @@ jobs:
         run: |
           docker buildx build \
             --platform linux/amd64,linux/arm64 \
-            --build-arg VERSION=0.1.0 \
+            --build-arg VERSION=0.2.0-dev \
             --build-arg COMMIT="${GITHUB_SHA::12}" \
             .
 
@@ -98,21 +103,22 @@ jobs:
         run: |
           docker buildx build \
             --load \
-            --build-arg VERSION=0.1.0 \
+            --build-arg VERSION=0.2.0-dev \
             --build-arg COMMIT="${GITHUB_SHA::12}" \
             -t 115deck:ci \
             .
 
-      - name: Non-Root Cold Start, :ro Mount, Flock, Full E2E & Restart Recovery
+      - name: Non-Root Cold Start, :ro Mount, Flock, Full v0.2 E2E & Restart Recovery
         run: |
           set -euo pipefail
           DATA_DIR="$(mktemp -d)"
           SRC_DIR="$(mktemp -d)"
-          trap 'docker rm -f 115deck-ci-primary >/dev/null 2>&1 || true; rm -rf "$DATA_DIR" "$SRC_DIR"' EXIT
+          trap 'docker rm -f 115deck-ci-primary >/dev/null 2>&1 || true; sudo rm -rf "$DATA_DIR" "$SRC_DIR"' EXIT
           chmod 0777 "$DATA_DIR"
           printf 'hello 115deck\n' > "$SRC_DIR/sample.txt"
+          printf 'naming compatibility sample\n' > "$SRC_DIR/naming_warn_sample.txt "
           chmod 0755 "$SRC_DIR"
-          chmod 0644 "$SRC_DIR/sample.txt"
+          chmod 0644 "$SRC_DIR/sample.txt" "$SRC_DIR/naming_warn_sample.txt "
 
           docker run -d --name 115deck-ci-primary \
             --user 10001:10001 \
@@ -155,12 +161,13 @@ jobs:
           test "$SECOND_RC" -ne 0
           echo "$SECOND_OUT" | grep -qi "already locked"
 
-          # 3. 端到端全链路实测（WebUI 静态资源、管理员初始化/登录、capabilities、:ro 只读挂载识别、任务创建、SSE、脱敏诊断导出）
+          # 3. 端到端全链路实测（WebUI /insights、管理员初始化/登录、capabilities、:ro 只读挂载识别、同步任务、v0.2 命名体检+脚本、离线比对+导出、查重空间、巡检计划 CRUD、SSE、脱敏诊断导出、源盘零写入）
           bash scripts/smoke-e2e.sh \
             --base-url http://127.0.0.1:18115 \
             --source-dir /sources/sample \
             --expect-mount-status ro \
             --host-source-dir "$SRC_DIR" \
+            --expect-naming-issues 1 \
             --mode full
 
           # 4. 容器优雅停机（SIGTERM 退出码 0）与重启自愈验证
@@ -177,6 +184,85 @@ jobs:
             --base-url http://127.0.0.1:18115 \
             --source-dir /sources/sample \
             --expect-mount-status ro \
+            --host-source-dir "$SRC_DIR" \
             --mode post-restart
 
-          echo "Single-container cold start, :ro mount, flock, E2E & restart recovery PASSED."
+          echo "Single-container cold start, :ro mount, flock, full v0.2 E2E & restart recovery PASSED."
+
+      - name: v0.1 -> v0.2 Database Forward Upgrade Compatibility Smoke (Non-Root Single Container)
+        run: |
+          set -euo pipefail
+          UPGRADE_DATA_DIR="$(mktemp -d)"
+          UPGRADE_SRC_DIR="$(mktemp -d)"
+          trap 'docker rm -f 115deck-ci-upgrade >/dev/null 2>&1 || true; sudo rm -rf "$UPGRADE_DATA_DIR" "$UPGRADE_SRC_DIR"' EXIT
+
+          printf 'hello 115deck\n' > "$UPGRADE_SRC_DIR/sample.txt"
+          printf 'naming compatibility sample\n' > "$UPGRADE_SRC_DIR/naming_warn_sample.txt "
+          chmod 0755 "$UPGRADE_SRC_DIR"
+          chmod 0644 "$UPGRADE_SRC_DIR/sample.txt" "$UPGRADE_SRC_DIR/naming_warn_sample.txt "
+
+          # 1. 使用真实 001_init.sql 构造模拟 v0.1 /data 目录（schema_version=1 + 管理员/账号/加密凭据/同步任务/索引/远端树缓存）
+          go run scripts/seed_v01_fixture.go \
+            --data-dir "$UPGRADE_DATA_DIR" \
+            --source-dir /sources/sample \
+            --host-source-dir "$UPGRADE_SRC_DIR"
+
+          test "$(stat -c '%a' "$UPGRADE_DATA_DIR/.master.key")" = "600"
+          sudo chown -R 10001:10001 "$UPGRADE_DATA_DIR"
+
+          # 2. 启动 v0.2 非 root（10001:10001）单容器挂载存量 v0.1 /data，验证平滑迁移至 schema_version=2
+          docker run -d --name 115deck-ci-upgrade \
+            --user 10001:10001 \
+            -p 127.0.0.1:18116:8115 \
+            -v "$UPGRADE_DATA_DIR:/data" \
+            -v "$UPGRADE_SRC_DIR:/sources/sample:ro" \
+            -e DECK_ALLOW_INSECURE_HTTP=true \
+            115deck:ci
+
+          wait_upgrade_healthy() {
+            local ready=0
+            for _ in $(seq 1 30); do
+              if curl -fsS http://127.0.0.1:18116/api/v1/health | grep -q '"status":"ok"'; then
+                ready=1
+                break
+              fi
+              sleep 1
+            done
+            if [ "$ready" -ne 1 ]; then
+              docker logs 115deck-ci-upgrade || true
+              echo "ERROR: upgraded container did not become healthy in time" >&2
+              exit 1
+            fi
+          }
+
+          wait_upgrade_healthy
+          test "$(docker exec 115deck-ci-upgrade id -u)" = "10001"
+          test "$(docker exec 115deck-ci-upgrade id -g)" = "10001"
+          docker exec 115deck-ci-upgrade /usr/local/bin/115deck healthcheck
+
+          # 3. 校验存量 v0.1 数据 100% 无损保留 + 新版 insights 直接读取迁移后的 remote_tree_cache + 零写入
+          bash scripts/smoke-e2e.sh \
+            --base-url http://127.0.0.1:18116 \
+            --source-dir /sources/sample \
+            --expect-mount-status ro \
+            --host-source-dir "$UPGRADE_SRC_DIR" \
+            --mode upgrade-v01
+
+          # 4. 升级后容器优雅停机与二次重启恢复验证
+          docker stop -t 15 115deck-ci-upgrade
+          STOP_RC="$(docker inspect -f '{{.State.ExitCode}}' 115deck-ci-upgrade)"
+          echo "Upgraded container graceful stop exit code=$STOP_RC"
+          test "$STOP_RC" = "0"
+
+          docker start 115deck-ci-upgrade
+          wait_upgrade_healthy
+          docker exec 115deck-ci-upgrade /usr/local/bin/115deck healthcheck
+
+          bash scripts/smoke-e2e.sh \
+            --base-url http://127.0.0.1:18116 \
+            --source-dir /sources/sample \
+            --expect-mount-status ro \
+            --host-source-dir "$UPGRADE_SRC_DIR" \
+            --mode upgrade-v01-post-restart
+
+          echo "Single-container v0.1 -> v0.2 forward upgrade compatibility smoke PASSED."

@@ -322,3 +322,138 @@ func TestForwardUpgradeV01ToV02PreservesAllDataAndEnforcesConstraints(t *testing
 		t.Fatalf("expected compare_runs.snapshot_id SET NULL after snapshot delete, got %v err=%v", cmpSnapID, err)
 	}
 }
+
+func TestForwardUpgradeV01ToV02FullFixtureAndReopen(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "upgrade_full_v01.db")
+
+	// 1. 以真实 001_init.sql 构造全表预置数据的 v0.1 数据库（schema_migrations version=1）。
+	d1, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open v0.1 db failed: %v", err)
+	}
+	sql001, err := fs.ReadFile(migrationFiles, "migrations/001_init.sql")
+	if err != nil {
+		t.Fatalf("read 001_init.sql: %v", err)
+	}
+	if _, err := d1.ExecContext(ctx, `
+		CREATE TABLE schema_migrations (
+			version INTEGER PRIMARY KEY,
+			name TEXT NOT NULL,
+			applied_at TEXT NOT NULL
+		);`); err != nil {
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	if _, err := d1.ExecContext(ctx, string(sql001)); err != nil {
+		t.Fatalf("apply 001_init.sql: %v", err)
+	}
+	if _, err := d1.ExecContext(ctx, `
+		INSERT INTO schema_migrations (version, name, applied_at)
+		VALUES (1, '001_init.sql', '2026-06-01T00:00:00Z')`); err != nil {
+		t.Fatalf("record v0.1 migration: %v", err)
+	}
+
+	ts := "2026-06-01T01:00:00Z"
+	fullV01Seeds := []string{
+		`INSERT INTO admin_users (id, username, password_hash, created_at, updated_at)
+		 VALUES ('adm-1', 'v01admin', '$argon2id$v=19$m=65536,t=3,p=2$c2FsdA$aGFzaA', '` + ts + `', '` + ts + `')`,
+		`INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at, last_seen_at)
+		 VALUES ('sess-1', 'adm-1', 'tokhash-v01', '2099-01-01T00:00:00Z', '` + ts + `', '` + ts + `')`,
+		`INSERT INTO accounts (id, name, user_id_115, app_id, routing_mode, allow_cookie_fallback, status, space_total, space_used, created_at, updated_at)
+		 VALUES ('acc-full', 'Home NAS', '10086', '987654321', 'openapi_preferred', 1, 'active_openapi', 2000000, 500000, '` + ts + `', '` + ts + `')`,
+		`INSERT INTO auth_credentials (id, account_id, auth_type, client_channel, encrypted_payload, token_version, created_at, updated_at)
+		 VALUES ('cred-oa', 'acc-full', 'openapi', '', 'v1:oa-blob', 5, '` + ts + `', '` + ts + `')`,
+		`INSERT INTO auth_credentials (id, account_id, auth_type, client_channel, encrypted_payload, token_version, created_at, updated_at)
+		 VALUES ('cred-ck', 'acc-full', 'cookie', 'alipaymini', 'v1:ck-blob', 1, '` + ts + `', '` + ts + `')`,
+		`INSERT INTO sync_jobs (id, account_id, name, local_root, remote_cid, remote_path_display, conflict_policy, created_at, updated_at)
+		 VALUES ('job-full', 'acc-full', 'Archive Backup', '/sources/archive', '0', '/', 'skip_and_record', '` + ts + `', '` + ts + `')`,
+		`INSERT INTO sync_runs (id, job_id, trigger_type, auth_channel_used, status, scanned_files, uploaded_rapid, bytes_uploaded, started_at, finished_at)
+		 VALUES ('run-full', 'job-full', 'manual', 'openapi', 'completed', 2, 2, 8192, '` + ts + `', '` + ts + `')`,
+		`INSERT INTO local_file_index (id, job_id, rel_path, size, mtime_ns, pre_sha1, full_sha1, sync_state, remote_file_id, updated_at)
+		 VALUES ('idx-full-1', 'job-full', 'Archive/clip.mp4', 4096, 1700000000000, 'PRE1', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 'synced', 'rf-1', '` + ts + `')`,
+		`INSERT INTO upload_checkpoints (id, file_index_id, oss_upload_id, bucket, object_key, endpoint, part_size, file_size, full_sha1, uploaded_parts_json, expires_at, created_at, updated_at)
+		 VALUES ('cp-1', 'idx-full-1', 'up-1', 'bkt', 'obj', 'ep', 10485760, 4096, 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', '[]', '2099-01-01T00:00:00Z', '` + ts + `', '` + ts + `')`,
+		`INSERT INTO remote_tree_cache (id, account_id, file_id, parent_cid, name, is_dir, size, sha1, pick_code, remote_updated_at, cached_at)
+		 VALUES ('rtc-dir', 'acc-full', 'd-1', '0', 'Archive', 1, 0, '', 'pc-d1', '` + ts + `', '` + ts + `')`,
+		`INSERT INTO remote_tree_cache (id, account_id, file_id, parent_cid, name, is_dir, size, sha1, pick_code, remote_updated_at, cached_at)
+		 VALUES ('rtc-f1', 'acc-full', 'rf-1', 'd-1', 'clip.mp4', 0, 4096, 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 'pc-1', '` + ts + `', '` + ts + `')`,
+		`INSERT INTO remote_tree_cache (id, account_id, file_id, parent_cid, name, is_dir, size, sha1, pick_code, remote_updated_at, cached_at)
+		 VALUES ('rtc-f2', 'acc-full', 'rf-2', '0', 'clip_copy.mp4', 0, 4096, 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 'pc-2', '` + ts + `', '` + ts + `')`,
+		`INSERT INTO remote_tree_cache (id, account_id, file_id, parent_cid, name, is_dir, size, sha1, pick_code, remote_updated_at, cached_at)
+		 VALUES ('rtc-orphan', 'acc-full', 'rf-3', '999999', 'trailing_space .txt ', 0, 128, 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB', 'pc-3', '2020-01-01T00:00:00Z', '` + ts + `')`,
+		`INSERT INTO notification_channels (id, name, channel_type, enabled, encrypted_config, events_json, created_at, updated_at)
+		 VALUES ('ch-1', 'Feishu Ops', 'feishu', 1, 'v1:ch-blob', '["auth_expired"]', '` + ts + `', '` + ts + `')`,
+		`INSERT INTO audit_events (id, account_id, job_id, run_id, category, severity, event_type, summary, details_json, created_at)
+		 VALUES ('aud-1', 'acc-full', 'job-full', 'run-full', 'sync', 'info', 'sync.completed', 'ok', '{}', '` + ts + `')`,
+		`INSERT INTO app_settings (key, value_json, updated_at)
+		 VALUES ('global_settings', '{"theme":"dark"}', '` + ts + `')`,
+	}
+	for _, stmt := range fullV01Seeds {
+		if _, err := d1.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("seed v0.1 full fixture failed: %v\nsql: %s", err, stmt)
+		}
+	}
+	if err := d1.Close(); err != nil {
+		t.Fatalf("close v0.1 db: %v", err)
+	}
+
+	// 2. 模拟 v0.2 容器冷启动打开既有 v0.1 库并自动迁移至 schema_version = 2。
+	d2, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("reopen db for v0.2 upgrade: %v", err)
+	}
+	if err := d2.Migrate(ctx); err != nil {
+		t.Fatalf("v0.2 Migrate failed: %v", err)
+	}
+	if ver, err := d2.SchemaVersion(ctx); err != nil || ver != 2 {
+		t.Fatalf("expected schema_version == 2 after upgrade, got %d err=%v", ver, err)
+	}
+	if err := d2.Close(); err != nil {
+		t.Fatalf("close upgraded db: %v", err)
+	}
+
+	// 3. 模拟容器二次重启：重新打开并再次执行 Migrate，验证幂等且全表记录 100% 无损。
+	d3, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("reopen db after restart: %v", err)
+	}
+	defer func() { _ = d3.Close() }()
+	if err := d3.Migrate(ctx); err != nil {
+		t.Fatalf("post-restart Migrate failed: %v", err)
+	}
+
+	expectedCounts := map[string]int{
+		"admin_users":           1,
+		"sessions":              1,
+		"accounts":              1,
+		"auth_credentials":      2,
+		"sync_jobs":             1,
+		"sync_runs":             1,
+		"local_file_index":      1,
+		"upload_checkpoints":    1,
+		"remote_tree_cache":     4,
+		"notification_channels": 1,
+		"audit_events":          1,
+		"app_settings":          1,
+		"schema_migrations":     2,
+	}
+	for table, want := range expectedCounts {
+		var got int
+		if err := d3.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table).Scan(&got); err != nil {
+			t.Fatalf("count %s: %v", table, err)
+		}
+		if got != want {
+			t.Fatalf("table %s row count after v0.1->v0.2 upgrade+restart = %d, want %d", table, got, want)
+		}
+	}
+
+	// 校验 remote_tree_cache 所有历史行均拥有空默认值的新列 snapshot_id / rel_path。
+	var nonEmptyDefaults int
+	if err := d3.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM remote_tree_cache WHERE snapshot_id <> '' OR rel_path <> ''`).Scan(&nonEmptyDefaults); err != nil {
+		t.Fatalf("check remote_tree_cache defaults: %v", err)
+	}
+	if nonEmptyDefaults != 0 {
+		t.Fatalf("expected all migrated v0.1 remote_tree_cache rows to default to empty snapshot_id/rel_path, got %d", nonEmptyDefaults)
+	}
+}
