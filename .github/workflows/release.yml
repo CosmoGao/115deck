@@ -1,0 +1,491 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run_tag:
+        description: "Optional SemVer tag (e.g. v0.1.0) to dry-run CHANGELOG extraction & packaging (never pushes or publishes)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Validate Release Tag & Core Gates
+    runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.meta.outputs.publish }}
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      minor_tag: ${{ steps.meta.outputs.minor_tag }}
+      check_changelog: ${{ steps.meta.outputs.check_changelog }}
+      build_date: ${{ steps.meta.outputs.build_date }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate SemVer Tag, Release Metadata & Changelog
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN_TAG: ${{ inputs.dry_run_tag }}
+        run: |
+          set -euo pipefail
+
+          SEMVER_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          BUILD_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            if [[ "$GITHUB_REF" != refs/tags/* ]]; then
+              echo "ERROR: push trigger must be a git tag ref, got: $GITHUB_REF" >&2
+              exit 1
+            fi
+            TAG="$GITHUB_REF_NAME"
+            if [[ ! "$TAG" =~ $SEMVER_RE ]]; then
+              echo "ERROR: release tag '$TAG' does not match strict SemVer pattern $SEMVER_RE" >&2
+              exit 1
+            fi
+            VERSION="${TAG#v}"
+            MINOR_TAG="v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+            PUBLISH="true"
+            CHECK_CHANGELOG="true"
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            PUBLISH="false"
+            TARGET_TAG="$DRY_RUN_TAG"
+            if [[ -z "$TARGET_TAG" && "$GITHUB_REF" == refs/tags/* ]]; then
+              TARGET_TAG="$GITHUB_REF_NAME"
+            fi
+            if [[ -n "$TARGET_TAG" ]]; then
+              if [[ ! "$TARGET_TAG" =~ $SEMVER_RE ]]; then
+                echo "ERROR: dry_run_tag '$TARGET_TAG' does not match strict SemVer pattern $SEMVER_RE" >&2
+                exit 1
+              fi
+              TAG="$TARGET_TAG"
+              VERSION="${TAG#v}"
+              MINOR_TAG="v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+              CHECK_CHANGELOG="true"
+            else
+              TAG="v0.0.0-dryrun"
+              VERSION="0.0.0-dryrun"
+              MINOR_TAG="v0.0"
+              CHECK_CHANGELOG="false"
+            fi
+          else
+            echo "ERROR: unsupported event: $EVENT_NAME" >&2
+            exit 1
+          fi
+
+          if [[ "$CHECK_CHANGELOG" == "true" ]]; then
+            VERSION="$VERSION" python3 - <<'PYEOF'
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          path = Path("CHANGELOG.md")
+          if not path.is_file():
+              print("ERROR: CHANGELOG.md not found", file=sys.stderr)
+              sys.exit(1)
+
+          lines = path.read_text(encoding="utf-8").splitlines()
+          heading_re = re.compile(rf"^##\s+\[v?{re.escape(version)}\](?:\s|$)")
+          ref_link_re = re.compile(r"^\[[^\]]+\]:\s+https?://")
+
+          start = None
+          for idx, line in enumerate(lines):
+              if heading_re.match(line):
+                  start = idx + 1
+                  break
+
+          if start is None:
+              print(f"ERROR: CHANGELOG.md is missing section '## [{version}]'", file=sys.stderr)
+              sys.exit(1)
+
+          body = []
+          for line in lines[start:]:
+              if line.startswith("## ") or ref_link_re.match(line):
+                  break
+              body.append(line)
+
+          if not "\n".join(body).strip():
+              print(f"ERROR: CHANGELOG.md section '## [{version}]' is empty", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Verified CHANGELOG.md section for version {version}.")
+          PYEOF
+          fi
+
+          {
+            echo "publish=$PUBLISH"
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "minor_tag=$MINOR_TAG"
+            echo "check_changelog=$CHECK_CHANGELOG"
+            echo "build_date=$BUILD_DATE"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Release metadata: publish=$PUBLISH tag=$TAG version=$VERSION minor_tag=$MINOR_TAG build_date=$BUILD_DATE"
+
+      - name: Setup Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Setup Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Validate Frontend Standard v1.0.0
+        run: |
+          (cd docs/frontend-standard && sha256sum -c MANIFEST.sha256)
+          python3 docs/frontend-standard/validate.py
+
+      - name: Public Repository Hygiene Scan
+        run: bash scripts/check-hygiene.sh
+
+      - name: Frontend Install, Typecheck & Build
+        working-directory: web
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+
+      - name: License Whitelist Gate (Go + npm)
+        run: |
+          go mod download
+          bash scripts/check-licenses.sh
+
+      - name: Go Vet & Race Tests
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Validate Compose Templates
+        run: |
+          docker compose -f compose.yaml config -q
+          docker compose -f deploy/qnap-portainer-compose.yaml config -q
+
+  release:
+    name: Build Multi-Arch Image, Binaries & Publish Release
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare GHCR Image Tags
+        id: image
+        shell: bash
+        env:
+          PUBLISH: ${{ needs.verify.outputs.publish }}
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          MINOR_TAG: ${{ needs.verify.outputs.minor_tag }}
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          {
+            echo "name=$IMAGE"
+            echo "tags<<EOF"
+            if [[ "$PUBLISH" == "true" ]]; then
+              echo "${IMAGE}:${RELEASE_TAG}"
+              echo "${IMAGE}:${MINOR_TAG}"
+              echo "${IMAGE}:latest"
+            else
+              echo "${IMAGE}:dry-run"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Setup QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        if: needs.verify.outputs.publish == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and Push Multi-Arch Container Image
+        id: docker_build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ needs.verify.outputs.publish == 'true' }}
+          tags: ${{ steps.image.outputs.tags }}
+          build-args: |
+            VERSION=${{ needs.verify.outputs.version }}
+            COMMIT=${{ github.sha }}
+            BUILD_DATE=${{ needs.verify.outputs.build_date }}
+          labels: |
+            org.opencontainers.image.title=115Deck
+            org.opencontainers.image.description=Self-hosted single-container 115 Cloud Drive workbench
+            org.opencontainers.image.url=https://github.com/${{ github.repository }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.verify.outputs.tag }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.created=${{ needs.verify.outputs.build_date }}
+            org.opencontainers.image.licenses=Apache-2.0
+
+      - name: Verify Published Multi-Arch Image Digest
+        if: needs.verify.outputs.publish == 'true'
+        shell: bash
+        env:
+          IMAGE_NAME: ${{ steps.image.outputs.name }}
+          IMAGE_DIGEST: ${{ steps.docker_build.outputs.digest }}
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "ERROR: expected valid multi-arch image index digest, got: ${IMAGE_DIGEST:-<empty>}" >&2
+            exit 1
+          fi
+          echo "Published multi-arch index: ${IMAGE_NAME}:${RELEASE_TAG}@${IMAGE_DIGEST}"
+          INSPECT_OUT="$(docker buildx imagetools inspect "${IMAGE_NAME}:${RELEASE_TAG}")"
+          echo "$INSPECT_OUT"
+          echo "$INSPECT_OUT" | grep -q "$IMAGE_DIGEST"
+          echo "$INSPECT_OUT" | grep -q "linux/amd64"
+          echo "$INSPECT_OUT" | grep -q "linux/arm64"
+
+      - name: Setup Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build Embedded WebUI
+        working-directory: web
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+          test -f dist/index.html
+
+      - name: Build Multi-Arch Static Binaries & SHA256SUMS
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          BUILD_DATE: ${{ needs.verify.outputs.build_date }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+
+          LDFLAGS="-s -w -X github.com/CosmoGao/115deck/internal/buildinfo.Version=${VERSION} -X github.com/CosmoGao/115deck/internal/buildinfo.Commit=${GITHUB_SHA} -X github.com/CosmoGao/115deck/internal/buildinfo.BuildDate=${BUILD_DATE}"
+
+          for target in linux/amd64 linux/arm64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            stage_dir="$(mktemp -d)"
+            archive="115deck_${RELEASE_TAG}_${os}_${arch}.tar.gz"
+
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build \
+              -trimpath \
+              -ldflags="$LDFLAGS" \
+              -o "${stage_dir}/115deck" \
+              ./cmd/115deck
+
+            chmod 0755 "${stage_dir}/115deck"
+            cp LICENSE THIRD_PARTY_NOTICES.md "${stage_dir}/"
+
+            python3 - "${stage_dir}/115deck" "$arch" <<'PYEOF'
+          import struct
+          import sys
+          from pathlib import Path
+
+          bin_path, arch = Path(sys.argv[1]), sys.argv[2]
+          data = bin_path.read_bytes()
+          if data[:6] != b"\x7fELF\x02\x01":
+              raise SystemExit(f"ERROR: {bin_path} is not a 64-bit little-endian ELF binary")
+          expected_machine = {"amd64": 62, "arm64": 183}[arch]
+          e_machine = struct.unpack_from("<H", data, 18)[0]
+          if e_machine != expected_machine:
+              raise SystemExit(f"ERROR: {bin_path} has ELF e_machine={e_machine}, want {expected_machine} ({arch})")
+          e_phoff = struct.unpack_from("<Q", data, 32)[0]
+          e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+          for i in range(e_phnum):
+              p_type = struct.unpack_from("<I", data, e_phoff + i * e_phentsize)[0]
+              if p_type in (2, 3):  # PT_DYNAMIC or PT_INTERP
+                  raise SystemExit(f"ERROR: {bin_path} is not statically linked (found segment p_type={p_type})")
+          print(f"Verified static ELF64 binary for linux/{arch}: {bin_path.stat().st_size} bytes")
+          PYEOF
+
+            if [[ "$os" == "linux" && "$arch" == "amd64" ]]; then
+              VER_OUT="$("${stage_dir}/115deck" version)"
+              echo "Verified binary version output: $VER_OUT"
+              echo "$VER_OUT" | grep -q "115deck v${VERSION} "
+              echo "$VER_OUT" | grep -q "commit=${GITHUB_SHA}"
+            fi
+
+            tar --owner=0 --group=0 --numeric-owner \
+              -C "$stage_dir" \
+              -czf "dist/${archive}" \
+              115deck LICENSE THIRD_PARTY_NOTICES.md
+            rm -rf "$stage_dir"
+          done
+
+          (cd dist && LC_ALL=C sha256sum 115deck_*.tar.gz > SHA256SUMS)
+          (cd dist && sha256sum -c SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Compose Release Notes
+        shell: bash
+        env:
+          PUBLISH: ${{ needs.verify.outputs.publish }}
+          CHECK_CHANGELOG: ${{ needs.verify.outputs.check_changelog }}
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          MINOR_TAG: ${{ needs.verify.outputs.minor_tag }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          BUILD_DATE: ${{ needs.verify.outputs.build_date }}
+          IMAGE_NAME: ${{ steps.image.outputs.name }}
+          IMAGE_DIGEST: ${{ steps.docker_build.outputs.digest }}
+          NOTES_PATH: ${{ runner.temp }}/release-notes.md
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          publish = os.environ["PUBLISH"] == "true"
+          check_changelog = os.environ["CHECK_CHANGELOG"] == "true"
+          release_tag = os.environ["RELEASE_TAG"]
+          minor_tag = os.environ["MINOR_TAG"]
+          version = os.environ["VERSION"]
+          build_date = os.environ["BUILD_DATE"]
+          commit = os.environ["GITHUB_SHA"]
+          image_name = os.environ["IMAGE_NAME"]
+          image_digest = os.environ.get("IMAGE_DIGEST", "").strip()
+          notes_path = Path(os.environ["NOTES_PATH"])
+
+          if check_changelog:
+              lines = Path("CHANGELOG.md").read_text(encoding="utf-8").splitlines()
+              heading_re = re.compile(rf"^##\s+\[v?{re.escape(version)}\](?:\s|$)")
+              ref_link_re = re.compile(r"^\[[^\]]+\]:\s+https?://")
+
+              start = None
+              for idx, line in enumerate(lines):
+                  if heading_re.match(line):
+                      start = idx + 1
+                      break
+              if start is None:
+                  print(f"ERROR: CHANGELOG.md is missing section '## [{version}]'", file=sys.stderr)
+                  sys.exit(1)
+
+              section_lines = []
+              for line in lines[start:]:
+                  if line.startswith("## ") or ref_link_re.match(line):
+                      break
+                  section_lines.append(line)
+
+              changelog_body = "\n".join(section_lines).strip()
+              if not changelog_body:
+                  print(f"ERROR: CHANGELOG.md section '## [{version}]' is empty", file=sys.stderr)
+                  sys.exit(1)
+          else:
+              changelog_body = f"Dry-run release verification for `{release_tag}` (`{commit}`)."
+
+          if publish:
+              if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_digest):
+                  print(f"ERROR: missing valid image digest for release notes: {image_digest!r}", file=sys.stderr)
+                  sys.exit(1)
+              pinned_ref = f"{image_name}:{release_tag}@{image_digest}"
+              digest_display = f"`{image_digest}`"
+          else:
+              pinned_ref = f"{image_name}:dry-run"
+              digest_display = "`dry-run (not pushed)`"
+
+          notes_lines = [
+              changelog_body,
+              "",
+              "---",
+              "",
+              "## Container Images (GHCR)",
+              "",
+              "Multi-architecture OCI images (`linux/amd64`, `linux/arm64`) are published to GitHub Container Registry:",
+              "",
+              f"- **Pinned multi-arch image**: `{pinned_ref}`",
+              f"- **Multi-arch index digest**: {digest_display}",
+              "- **Tags**:",
+              f"  - `{image_name}:{release_tag}`",
+              f"  - `{image_name}:{minor_tag}`",
+              f"  - `{image_name}:latest`",
+              f"- **Source commit**: `{commit}`",
+              f"- **Build date (UTC)**: `{build_date}`",
+              "",
+              "```bash",
+              f"docker pull {pinned_ref}",
+              "```",
+              "",
+              "## Static Binaries & Verification",
+              "",
+              "Pre-built static Linux binaries (`CGO_ENABLED=0`, with embedded WebUI) and `SHA256SUMS` are attached to this release:",
+              "",
+              f"- `115deck_{release_tag}_linux_amd64.tar.gz`",
+              f"- `115deck_{release_tag}_linux_arm64.tar.gz`",
+              "- `SHA256SUMS`",
+              "",
+              "```bash",
+              "sha256sum -c SHA256SUMS",
+              "```",
+              "",
+              "> Release automation only builds and publishes OCI container images and GitHub Release artifacts; it never touches or deploys to any host.",
+          ]
+
+          notes_path.write_text("\n".join(notes_lines) + "\n", encoding="utf-8")
+          print(notes_path.read_text(encoding="utf-8"))
+          PYEOF
+
+      - name: Publish GitHub Release
+        if: needs.verify.outputs.publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          NOTES_PATH: ${{ runner.temp }}/release-notes.md
+        run: |
+          set -euo pipefail
+          gh release create "$RELEASE_TAG" \
+            dist/*.tar.gz \
+            dist/SHA256SUMS \
+            --title "115Deck ${RELEASE_TAG}" \
+            --notes-file "$NOTES_PATH" \
+            --verify-tag
