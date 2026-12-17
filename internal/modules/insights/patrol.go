@@ -142,11 +142,18 @@ func (s *PatrolService) Start(ctx context.Context) (*RecoverySummary, error) {
 		)
 	}
 
-	bgCtx, bgCancel := context.WithCancel(ctx)
+	// bgCtx 与 Start 入参解耦，统一由 Stop 在收敛快照/比对/命名子引擎后取消，
+	// 避免 main.go 先 cancelApp() 断开 SSE 时抢先取消正在落库的巡检流水线。
 	s.mu.Lock()
-	s.bgCtx = bgCtx
-	s.bgCancel = bgCancel
-	s.started = true
+	if !s.started || s.bgCtx == nil {
+		if s.bgCancel != nil {
+			s.bgCancel()
+		}
+		bgCtx, bgCancel := context.WithCancel(context.Background())
+		s.bgCtx = bgCtx
+		s.bgCancel = bgCancel
+		s.started = true
+	}
 	s.mu.Unlock()
 
 	if s.db != nil {
@@ -171,18 +178,26 @@ func (s *PatrolService) Stop(ctx context.Context) {
 		ctx = context.Background()
 	}
 
+	// 先标记停止调度并等待正在执行的 Cron 回调返回（避免新巡检在停机收尾期间漏网启动）。
+	s.mu.Lock()
+	s.started = false
+	cancelBg := s.bgCancel
+	s.mu.Unlock()
+
 	cronDoneCtx := s.cronRunner.Stop()
+	select {
+	case <-cronDoneCtx.Done():
+	case <-ctx.Done():
+	}
 
 	// 先标记全部活跃巡检进入停机态，但不立即 cancel runCtx，
-	// 以便下方 s.snapshots.Stop 将进行中的快照准确落库为 interrupted 并完整保留断点队列。
+	// 以便下方 s.snapshots.Stop / s.compares.Stop 将进行中的快照/比对准确落库为 interrupted 并完整保留断点队列。
 	s.mu.Lock()
 	handles := make([]*activePatrolHandle, 0, len(s.activeByRunID))
 	for _, h := range s.activeByRunID {
 		h.stopKind.CompareAndSwap(stopKindNone, stopKindShutdown)
 		handles = append(handles, h)
 	}
-	cancelBg := s.bgCancel
-	s.started = false
 	s.mu.Unlock()
 
 	if s.snapshots != nil {
@@ -208,10 +223,6 @@ func (s *PatrolService) Stop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		}
-	}
-	select {
-	case <-cronDoneCtx.Done():
-	case <-ctx.Done():
 	}
 }
 
@@ -709,21 +720,26 @@ func (s *PatrolService) executePatrol(
 
 	stopStatus := func() (string, string) {
 		switch handle.stopKind.Load() {
-		case stopKindShutdown:
-			return PatrolStatusInterrupted, "interrupted by service shutdown"
 		case stopKindCancel:
 			return PatrolStatusCancelled, "cancelled"
 		default:
-			return PatrolStatusCancelled, "cancelled"
+			return PatrolStatusInterrupted, "interrupted by service shutdown"
 		}
 	}
 
+	if runCtx.Err() != nil || handle.stopKind.Load() != stopKindNone {
+		st, msg := stopStatus()
+		finalize(st, msg, false)
+		return
+	}
+
 	// 步骤 1：云端元数据快照刷新（严格经由 snapshot.Service 与 internal/risk 守卫）。
+	// 先 Start 并立即落库 snapshot_id，确保运行中与停机中断态均完整保留巡检与快照的关联。
 	if s.snapshots == nil {
 		finalize(PatrolStatusFailed, "snapshot service is not configured", true)
 		return
 	}
-	snap, err := s.snapshots.RunSync(runCtx, snapshot.StartInput{
+	startedSnap, err := s.snapshots.Start(runCtx, snapshot.StartInput{
 		AccountID:       sched.AccountID,
 		RootCID:         sched.RootCID,
 		RootPathDisplay: sched.RootPathDisplay,
@@ -737,6 +753,26 @@ func (s *PatrolService) executePatrol(
 		}
 		finalize(PatrolStatusFailed, err.Error(), true)
 		return
+	}
+	run.SnapshotID = startedSnap.ID
+	s.persistPatrolProgress(&run)
+	s.emitPatrolUpdated(sched, run, sensitiveRoots)
+
+	snap, waitErr := s.snapshots.Wait(runCtx, startedSnap.ID)
+	if waitErr != nil {
+		if handle.stopKind.Load() == stopKindCancel {
+			_, _ = s.snapshots.Cancel(context.Background(), startedSnap.ID)
+		}
+		if latest, gErr := s.snapshots.Get(context.Background(), startedSnap.ID); gErr == nil && latest != nil {
+			snap = latest
+		} else if runCtx.Err() != nil || handle.stopKind.Load() != stopKindNone {
+			st, msg := stopStatus()
+			finalize(st, msg, false)
+			return
+		} else {
+			finalize(PatrolStatusFailed, waitErr.Error(), true)
+			return
+		}
 	}
 	if snap != nil {
 		run.SnapshotID = snap.ID
@@ -761,6 +797,11 @@ func (s *PatrolService) executePatrol(
 			finalize(PatrolStatusCancelled, nonEmpty(snap.ErrorMessage, "cancelled"), false)
 			return
 		default:
+			if handle.stopKind.Load() != stopKindNone {
+				st, msg := stopStatus()
+				finalize(st, msg, false)
+				return
+			}
 			finalize(PatrolStatusFailed, nonEmpty(snap.ErrorMessage, "snapshot failed"), true)
 			return
 		}
@@ -781,8 +822,9 @@ func (s *PatrolService) executePatrol(
 	}
 
 	// 步骤 2：可选本地 vs 云端零流量离线比对（仅在启用且存在有效本地源时执行）。
+	// 同样采用 Start + 立即落库 compare_run_id + Wait，确保停机中断时保留比对批次关联且绝不误调用 Cancel。
 	if sched.RunCompare && hasLocalSource && s.compares != nil {
-		cmpRun, cmpErr := s.compares.RunSync(runCtx, compare.StartInput{
+		startedCmp, cmpErr := s.compares.Start(runCtx, compare.StartInput{
 			AccountID:         sched.AccountID,
 			SnapshotID:        run.SnapshotID,
 			SyncJobID:         sched.SyncJobID,
@@ -799,6 +841,26 @@ func (s *PatrolService) executePatrol(
 			}
 			finalize(PatrolStatusFailed, cmpErr.Error(), true)
 			return
+		}
+		run.CompareRunID = startedCmp.ID
+		s.persistPatrolProgress(&run)
+		s.emitPatrolUpdated(sched, run, sensitiveRoots)
+
+		cmpRun, waitErr := s.compares.Wait(runCtx, startedCmp.ID)
+		if waitErr != nil {
+			if handle.stopKind.Load() == stopKindCancel {
+				_, _ = s.compares.Cancel(context.Background(), startedCmp.ID)
+			}
+			if latest, gErr := s.compares.GetRun(context.Background(), startedCmp.ID); gErr == nil && latest != nil {
+				cmpRun = latest
+			} else if runCtx.Err() != nil || handle.stopKind.Load() != stopKindNone {
+				st, msg := stopStatus()
+				finalize(st, msg, false)
+				return
+			} else {
+				finalize(PatrolStatusFailed, waitErr.Error(), true)
+				return
+			}
 		}
 		if cmpRun != nil {
 			run.CompareRunID = cmpRun.ID
@@ -817,6 +879,11 @@ func (s *PatrolService) executePatrol(
 				finalize(PatrolStatusCancelled, nonEmpty(cmpRun.ErrorMessage, "cancelled"), false)
 				return
 			default:
+				if handle.stopKind.Load() != stopKindNone {
+					st, msg := stopStatus()
+					finalize(st, msg, false)
+					return
+				}
 				finalize(PatrolStatusFailed, nonEmpty(cmpRun.ErrorMessage, "compare run failed"), true)
 				return
 			}
@@ -1250,7 +1317,13 @@ func (s *PatrolService) registerCron(scheduleID, cronExpr string) error {
 	}
 	idCopy := scheduleID
 	entryID, err := s.cronRunner.AddFunc(cronExpr, func() {
+		s.mu.Lock()
 		ctx := s.bgCtx
+		started := s.started
+		s.mu.Unlock()
+		if !started {
+			return
+		}
 		if ctx == nil {
 			ctx = context.Background()
 		}

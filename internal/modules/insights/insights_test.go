@@ -797,7 +797,10 @@ func TestStartupRecoveryAndGracefulShutdown(t *testing.T) {
 		EventBus:  bus,
 	})
 
-	recSummary, err := mod.Start(ctx)
+	appCtx, cancelApp := context.WithCancel(ctx)
+	defer cancelApp()
+
+	recSummary, err := mod.Start(appCtx)
 	if err != nil {
 		t.Fatalf("mod.Start: %v", err)
 	}
@@ -820,12 +823,16 @@ func TestStartupRecoveryAndGracefulShutdown(t *testing.T) {
 		t.Fatal("expected enabled patrol schedule loaded into cron on Start")
 	}
 
-	// 验证优雅停机：运行中的巡检与快照被安全标记为 interrupted 且保留快照断点队列。
+	// 验证与 cmd/115deck/main.go 严格一致的生产停机顺序：先 cancelApp() 再调用 mod.Stop(stopCtx)，
+	// 确保活跃巡检与子快照均准确落库为 interrupted（绝不误标为 cancelled）且保留 snapshot_id 与可续扫断点队列。
 	run, err := mod.Patrol().TriggerPatrol(ctx, "pat-sched-1", TriggerManual)
 	if err != nil {
 		t.Fatalf("TriggerPatrol: %v", err)
 	}
 	<-enteredCh
+
+	cancelApp()
+	time.Sleep(25 * time.Millisecond)
 
 	stopCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
@@ -836,18 +843,71 @@ func TestStartupRecoveryAndGracefulShutdown(t *testing.T) {
 		t.Fatalf("GetPatrolRun: %v", err)
 	}
 	if finalPatrol.Status != PatrolStatusInterrupted {
-		t.Fatalf("expected interrupted patrol status on Stop, got %+v", finalPatrol)
+		t.Fatalf("expected interrupted patrol status on main shutdown order, got %+v", finalPatrol)
 	}
-	if finalPatrol.SnapshotID != "" {
-		snap, err := snapSvc.Get(ctx, finalPatrol.SnapshotID)
+	if finalPatrol.SnapshotID == "" {
+		t.Fatalf("expected non-empty snapshot_id preserved on interrupted patrol, got %+v", finalPatrol)
+	}
+	snap, err := snapSvc.Get(ctx, finalPatrol.SnapshotID)
+	if err != nil {
+		t.Fatalf("get interrupted snapshot: %v", err)
+	}
+	if snap.Status != snapshot.StatusInterrupted || !snap.Resumable || snap.PendingDirs <= 0 || strings.Contains(snap.ErrorMessage, "cancelled") {
+		t.Fatalf("expected interrupted & resumable snapshot after main shutdown order, got status=%s resumable=%v pending=%d err=%q",
+			snap.Status, snap.Resumable, snap.PendingDirs, snap.ErrorMessage)
+	}
+}
+
+func TestCronCallbackRaceSafety(t *testing.T) {
+	env := setupInsightsTestEnv(t)
+	ctx := context.Background()
+
+	// robfig/cron/v3 最小周期为 1s，使用 @every 1s 实测 Cron 回调真实触发并与并发 Start/Stop 交互。
+	sched, err := env.mod.Patrol().CreatePatrol(ctx, CreatePatrolInput{
+		AccountID:    env.accID,
+		Name:         "高频竞态回归巡检",
+		ScheduleCron: "@every 1s",
+	})
+	if err != nil {
+		t.Fatalf("CreatePatrol: %v", err)
+	}
+
+	// 在 Cron 触发窗口附近并发重新 Start，验证在 -race 下对 bgCtx/started 的读写完全受锁保护。
+	deadline := time.Now().Add(3 * time.Second)
+	triggered := false
+	for time.Now().Before(deadline) {
+		runsPage, err := env.mod.Patrol().ListPatrolRuns(ctx, ListPatrolRunsFilter{
+			ScheduleID: sched.ID,
+			Page:       1,
+			PageSize:   10,
+		})
 		if err != nil {
-			t.Fatalf("get interrupted snapshot: %v", err)
+			t.Fatalf("ListPatrolRuns: %v", err)
 		}
-		if snap.Status != snapshot.StatusInterrupted || !snap.Resumable {
-			t.Fatalf("expected interrupted & resumable snapshot after Stop, got status=%s resumable=%v pending=%d",
-				snap.Status, snap.Resumable, snap.PendingDirs)
+		if runsPage.Total > 0 {
+			if runsPage.Items[0].TriggerType != TriggerCron {
+				t.Fatalf("expected cron trigger_type, got %+v", runsPage.Items[0])
+			}
+			triggered = true
+			break
 		}
+		time.Sleep(50 * time.Millisecond)
 	}
+	if !triggered {
+		t.Fatal("expected cron callback to trigger at least one patrol run")
+	}
+
+	// 并发执行 Start/Stop 确认无数据竞争。
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = env.mod.Start(ctx)
+	}()
+	<-done
+
+	stopCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	env.mod.Stop(stopCtx)
 }
 
 func TestHTTPValidationErrorMappingAndSummary(t *testing.T) {
