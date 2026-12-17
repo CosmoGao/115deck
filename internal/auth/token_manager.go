@@ -22,6 +22,8 @@ const (
 	DefaultKeepaliveInterval = 1 * time.Minute
 	// DefaultMaxRefreshFailures 连续刷新失败达到阈值后转入 auth_expired 并告警。
 	DefaultMaxRefreshFailures = 3
+	// DefaultRefreshTimeout 单次上游换票请求脱离调用方取消后的独立超时上限。
+	DefaultRefreshTimeout = 30 * time.Second
 	// defaultTokenTTLSeconds 上游未返回 expires_in 时的安全兜底值（2 小时）。
 	defaultTokenTTLSeconds = 7200
 )
@@ -40,6 +42,7 @@ type TokenManagerConfig struct {
 	KeepaliveRatio     float64
 	MinRefreshCooldown time.Duration
 	KeepaliveInterval  time.Duration
+	RefreshTimeout     time.Duration
 	MaxRefreshFailures int
 	Clock              func() time.Time
 }
@@ -53,6 +56,7 @@ type TokenManager struct {
 	keepaliveRatio     float64
 	minRefreshCooldown time.Duration
 	keepaliveInterval  time.Duration
+	refreshTimeout     time.Duration
 	maxRefreshFailures int
 	now                func() time.Time
 
@@ -78,6 +82,10 @@ func NewTokenManager(cfg TokenManagerConfig) *TokenManager {
 	if interval <= 0 {
 		interval = DefaultKeepaliveInterval
 	}
+	refreshTimeout := cfg.RefreshTimeout
+	if refreshTimeout <= 0 {
+		refreshTimeout = DefaultRefreshTimeout
+	}
 	maxFails := cfg.MaxRefreshFailures
 	if maxFails <= 0 {
 		maxFails = DefaultMaxRefreshFailures
@@ -94,6 +102,7 @@ func NewTokenManager(cfg TokenManagerConfig) *TokenManager {
 		keepaliveRatio:     ratio,
 		minRefreshCooldown: cooldown,
 		keepaliveInterval:  interval,
+		refreshTimeout:     refreshTimeout,
 		maxRefreshFailures: maxFails,
 		now:                clock,
 		accountLocks:       make(map[string]*sync.Mutex),
@@ -262,6 +271,11 @@ func (m *TokenManager) refreshInternal(ctx context.Context, accountID string, ex
 		return TokenSnapshot{}, err
 	}
 
+	// 若凭据已标记为 expired（例如先到并发协程已触发失效），严禁重放旧 refresh_token 或重复告警。
+	if cur.RefreshStatus == RefreshStatusExpired {
+		return TokenSnapshot{}, provider.ErrAuthExpired
+	}
+
 	// Double-Check：其他并发协程已先一步刷新成功，直接复用最新令牌，严禁重放旧 refresh_token。
 	if cur.TokenVersion > expectedVersion {
 		return snapshotFromRecord(cur), nil
@@ -275,14 +289,23 @@ func (m *TokenManager) refreshInternal(ctx context.Context, accountID string, ex
 		return snapshotFromRecord(cur), nil
 	}
 
+	// 发起上游一次性换票请求前检查调用方上下文是否已取消。
+	if err := ctx.Err(); err != nil {
+		return TokenSnapshot{}, err
+	}
+
+	// 一旦进入上游刷新流程，使用脱离调用方取消的独立超时上下文，防止上游已轮换旧票但调用方中途取消导致丢票。
+	upstreamCtx, cancelUpstream := context.WithTimeout(context.WithoutCancel(ctx), m.refreshTimeout)
+	defer cancelUpstream()
+
 	// 第三重防线：刷新前标记 refresh_status='refreshing'。
-	if err := m.store.MarkRefreshStatus(ctx, accountID, AuthTypeOpenAPI, RefreshStatusRefreshing, "", now); err != nil {
+	if err := m.store.MarkRefreshStatus(upstreamCtx, accountID, AuthTypeOpenAPI, RefreshStatusRefreshing, "", now); err != nil {
 		return TokenSnapshot{}, fmt.Errorf("mark refreshing status: %w", err)
 	}
 
-	refreshed, refErr := m.refresher.RefreshToken(ctx, cur.Payload.RefreshToken)
+	refreshed, refErr := m.refresher.RefreshToken(upstreamCtx, cur.Payload.RefreshToken)
 	if refErr != nil {
-		return m.handleRefreshFailureLocked(ctx, accountID, cur.TokenVersion, refErr)
+		return m.handleRefreshFailureLocked(upstreamCtx, accountID, cur.TokenVersion, refErr)
 	}
 
 	afterNow := m.now()

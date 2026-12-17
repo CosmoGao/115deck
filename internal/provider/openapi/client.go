@@ -152,6 +152,14 @@ func (c *Client) QRCodeStatus(ctx context.Context, uid string, ts int64, sign st
 
 	var out QRCodeStatusResult
 	if err := c.doPassportRequest(ctx, "qrcodeStatus", http.MethodGet, c.qrcodeBaseURL+"/get/status/", query, nil, &out); err != nil {
+		// 115 qrcodeapi 在二维码过期时返回 state=0, code/errno=40199002，统一映射为 Status=-1 供上层擦除 PKCE 会话。
+		var apiErr *provider.APIError
+		if errors.As(err, &apiErr) && apiErr.Code == 40199002 {
+			return &QRCodeStatusResult{
+				Status:  -1,
+				Message: apiErr.Message,
+			}, nil
+		}
 		return nil, err
 	}
 	return &out, nil
@@ -257,11 +265,11 @@ func (c *Client) ListDir(ctx context.Context, cid string, offset, limit int64) (
 	query.Set("cur", "1")
 
 	var raw struct {
-		State   bool   `json:"state"`
-		Code    int64  `json:"code"`
-		Message string `json:"message"`
-		Count   int64  `json:"count"`
-		Offset  int64  `json:"offset"`
+		State   flexBool  `json:"state"`
+		Code    int64     `json:"code"`
+		Message string    `json:"message"`
+		Count   int64     `json:"count"`
+		Offset  int64     `json:"offset"`
 		Limit   flexInt64 `json:"limit"`
 		Data    []struct {
 			FID  flexString `json:"fid"`
@@ -538,7 +546,7 @@ func (c *Client) doPassportRequest(ctx context.Context, op, method, endpoint str
 	}
 
 	var env struct {
-		State   flexInt64       `json:"state"`
+		State   flexBool        `json:"state"`
 		Code    int64           `json:"code"`
 		Errno   int64           `json:"errno"`
 		Message string          `json:"message"`
@@ -564,7 +572,7 @@ func (c *Client) doPassportRequest(ctx context.Context, op, method, endpoint str
 	if errMsg == "" {
 		errMsg = strings.TrimSpace(env.Error)
 	}
-	if errCode != 0 || (env.State == 0 && errMsg != "") {
+	if errCode != 0 || (env.State.set && !env.State.val) {
 		return mapBusinessError(op, httpStatus, errCode, errMsg)
 	}
 	if dst != nil && len(bytes.TrimSpace(env.Data)) > 0 && string(bytes.TrimSpace(env.Data)) != "null" {
@@ -622,7 +630,7 @@ func (c *Client) doAuthenticated(ctx context.Context, op, method, endpoint strin
 		}
 
 		var env struct {
-			State   bool            `json:"state"`
+			State   flexBool        `json:"state"`
 			Code    int64           `json:"code"`
 			Message string          `json:"message"`
 			Data    json.RawMessage `json:"data"`
@@ -638,7 +646,7 @@ func (c *Client) doAuthenticated(ctx context.Context, op, method, endpoint strin
 			}
 		}
 
-		if !env.State {
+		if !env.State.val {
 			if isTokenExpiredCode(env.Code) && attempt == 0 {
 				nextToken, nextVer, refErr := c.tokenSource.RefreshAccessToken(ctx, version)
 				if refErr != nil {
@@ -700,8 +708,9 @@ func (c *Client) execHTTP(ctx context.Context, op, method, endpoint string, quer
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, 0, 0, err
+		// 仅当调用方自身 ctx 取消/到期时原样返回；http.Client.Timeout 超时（ctx.Err() == nil）应映射为 ErrOpenAPIUnavailable。
+		if ctx.Err() != nil {
+			return nil, 0, 0, ctx.Err()
 		}
 		return nil, 0, 0, &provider.APIError{
 			Sentinel:  provider.ErrOpenAPIUnavailable,
@@ -715,6 +724,9 @@ func (c *Client) execHTTP(ctx context.Context, op, method, endpoint string, quer
 
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
 	if readErr != nil {
+		if ctx.Err() != nil {
+			return nil, resp.StatusCode, 0, ctx.Err()
+		}
 		return nil, resp.StatusCode, 0, &provider.APIError{
 			Sentinel:   provider.ErrOpenAPIUnavailable,
 			Channel:    provider.ChannelOpenAPI,
@@ -777,11 +789,12 @@ func mapBusinessError(op string, httpStatus int, code int64, msg string) error {
 		sentinel = provider.ErrAuthExpired
 	case code == 405 || code == 429 || code == 700001 || strings.Contains(lower, "rate limit") || strings.Contains(lower, "too many") || strings.Contains(msg, "频繁"):
 		sentinel = provider.ErrRateLimited
-	case code == 911 || strings.Contains(lower, "captcha") || strings.Contains(msg, "验证码") || strings.Contains(msg, "安全验证"):
+	case code == 911 || strings.Contains(lower, "captcha") || strings.Contains(msg, "验证码") || strings.Contains(msg, "安全验证") || strings.Contains(msg, "人机验证"):
 		sentinel = provider.ErrCaptchaRequired
 	case code == 20004 || strings.Contains(lower, "already exist") || strings.Contains(msg, "已存在"):
 		sentinel = provider.ErrNameConflict
-	case code == 20003 || code == 20022 || strings.Contains(lower, "invalid name") || strings.Contains(msg, "非法") || strings.Contains(msg, "名称"):
+	case code == 20003 || code == 20022 || strings.Contains(lower, "invalid name") || strings.Contains(lower, "file name") ||
+		strings.Contains(msg, "文件名") || strings.Contains(msg, "目录名") || strings.Contains(msg, "名称非法") || strings.Contains(msg, "非法字符"):
 		sentinel = provider.ErrInvalidName
 	case code == 430004:
 		sentinel = provider.ErrNotFound
@@ -800,6 +813,10 @@ func mapBusinessError(op string, httpStatus int, code int64, msg string) error {
 }
 
 func isTokenExpiredCode(code int64) bool {
+	// 40199002 是二维码过期码，不属于访问令牌失效。
+	if code == 40199002 {
+		return false
+	}
 	if code == 99 || code == 401 {
 		return true
 	}
@@ -903,6 +920,29 @@ func (f *flexInt64) UnmarshalJSON(data []byte) error {
 	}
 	*f = flexInt64(int64(fv))
 	return nil
+}
+
+type flexBool struct {
+	set bool
+	val bool
+}
+
+func (f *flexBool) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return nil
+	}
+	f.set = true
+	switch string(trimmed) {
+	case "true", "1", `"1"`, `"true"`:
+		f.val = true
+		return nil
+	case "false", "0", `"0"`, `"false"`:
+		f.val = false
+		return nil
+	default:
+		return fmt.Errorf("invalid bool value %s", string(trimmed))
+	}
 }
 
 type callbackOrEmptyList struct {

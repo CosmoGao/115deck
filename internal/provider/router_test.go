@@ -258,3 +258,157 @@ func TestRouter_RiskCircuitBreakerDoesNotFallbackAndCanResume(t *testing.T) {
 		t.Fatalf("expected successful call after manual resume, got %+v err=%v", info, err)
 	}
 }
+
+func TestRouter_RecoveryProbeRiskTriggerAndCancelStopCookie(t *testing.T) {
+	oa := &mockCloudProvider{channel: ChannelOpenAPI}
+	ck := &mockCloudProvider{channel: ChannelCookie}
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	guard := risk.NewGuard(risk.Config{
+		RequestsPerSecond: 1000,
+		Burst:             100,
+		Clock:             func() time.Time { return now },
+	})
+
+	router := NewRouter(RouterConfig{
+		AccountID:            "acc-probe-risk",
+		RoutingMode:          RoutingOpenAPIPreferred,
+		AllowCookieFallback:  true,
+		OpenAPI:              oa,
+		Cookie:               ck,
+		RiskGuard:            guard,
+		UnavailableThreshold: 1,
+		RecoveryProbeEvery:   5 * time.Minute,
+		Clock:                func() time.Time { return now },
+	})
+
+	// 1. OpenAPI 不可用 -> 降级至 Cookie。
+	oa.setErr(ErrOpenAPIUnavailable)
+	if res, err := router.ListDir(context.Background(), "0", 0, 10); err != nil || res.ChannelUsed != ChannelCookie {
+		t.Fatalf("expected degraded cookie, got res=%+v err=%v", res, err)
+	}
+
+	// 2. 推进到达探测周期，探测遇到 ErrRateLimited：必须立即中止、严禁再打 Cookie 且保持 risk_paused。
+	now = now.Add(6 * time.Minute)
+	oa.setErr(ErrRateLimited)
+	ckBefore := ck.calls.Load()
+	if _, err := router.ListDir(context.Background(), "0", 0, 10); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("expected ErrRateLimited from recovery probe, got %v", err)
+	}
+	if ck.calls.Load() != ckBefore {
+		t.Fatalf("cookie provider must NOT be called after recovery probe hit rate limit, extra calls=%d", ck.calls.Load()-ckBefore)
+	}
+	if router.AccountStatus() != StatusRiskPaused {
+		t.Fatalf("expected status risk_paused, got %s", router.AccountStatus())
+	}
+
+	// 3. 解除熔断后再测试探测期间调用方 ctx 取消：同样不得继续调用 Cookie。
+	router.ResumeFromRisk()
+	now = now.Add(6 * time.Minute)
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	oa.setErr(context.Canceled)
+	cancel()
+	ckBefore = ck.calls.Load()
+	if _, err := router.ListDir(cancelCtx, "0", 0, 10); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if ck.calls.Load() != ckBefore {
+		t.Fatalf("cookie provider must NOT be called when ctx cancelled")
+	}
+}
+
+type slowProbeProvider struct {
+	mockCloudProvider
+	probeDelay time.Duration
+	probeCalls atomic.Int32
+}
+
+func (s *slowProbeProvider) UserInfo(ctx context.Context) (*UserInfo, error) {
+	s.probeCalls.Add(1)
+	if s.probeDelay > 0 {
+		time.Sleep(s.probeDelay)
+	}
+	return s.mockCloudProvider.UserInfo(ctx)
+}
+
+func TestRouter_RecoveryProbeNoConcurrentStormAndGuardsPolicyAndRisk(t *testing.T) {
+	oa := &slowProbeProvider{
+		mockCloudProvider: mockCloudProvider{channel: ChannelOpenAPI},
+		probeDelay:        25 * time.Millisecond,
+	}
+	ck := &mockCloudProvider{channel: ChannelCookie}
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	guard := risk.NewGuard(risk.Config{
+		RequestsPerSecond: 1000,
+		Burst:             100,
+		Clock:             clock,
+	})
+
+	router := NewRouter(RouterConfig{
+		AccountID:            "acc-storm",
+		RoutingMode:          RoutingOpenAPIPreferred,
+		AllowCookieFallback:  true,
+		OpenAPI:              oa,
+		Cookie:               ck,
+		RiskGuard:            guard,
+		UnavailableThreshold: 1,
+		RecoveryProbeEvery:   5 * time.Minute,
+		Clock:                clock,
+	})
+
+	// 进入 degraded_cookie。
+	oa.setErr(ErrOpenAPIUnavailable)
+	if _, err := router.ListDir(context.Background(), "0", 0, 10); err != nil {
+		t.Fatalf("initial fallback failed: %v", err)
+	}
+
+	// 20 个并发请求同时到达探测窗口，仅应触发 1 次恢复探测。
+	advance(6 * time.Minute)
+	const workers = 20
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, _ = router.ListDir(context.Background(), "0", 0, 10)
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if got := oa.probeCalls.Load(); got != 1 {
+		t.Fatalf("expected strictly 1 recovery probe under concurrent traffic, got %d", got)
+	}
+
+	// 验证策略切换为 cookie_only 后，显式调用 ProbeOpenAPIRecovery 成功也不会覆盖 active_cookie。
+	oa.setErr(nil)
+	router.UpdatePolicy(RoutingCookieOnly, false)
+	if recovered, err := router.ProbeOpenAPIRecovery(context.Background()); err != nil || recovered {
+		t.Fatalf("expected recovered=false in cookie_only mode, got recovered=%v err=%v", recovered, err)
+	}
+	if router.AccountStatus() != StatusActiveCookie {
+		t.Fatalf("expected status to stay active_cookie, got %s", router.AccountStatus())
+	}
+
+	// 验证处于 riskGuard 熔断期内时，并发晚到 recordSuccess 不得覆盖 risk_paused。
+	router.UpdatePolicy(RoutingOpenAPIPreferred, true)
+	guard.TriggerCircuit("acc-storm", risk.TriggerRateLimit, "429")
+	router.recordSuccess(ChannelOpenAPI, StatusActiveOpenAPI)
+	if router.AccountStatus() != StatusRiskPaused {
+		t.Fatalf("expected recordSuccess during active circuit window to preserve risk_paused, got %s", router.AccountStatus())
+	}
+}

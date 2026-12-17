@@ -3,6 +3,8 @@ package auth
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -682,5 +684,218 @@ func TestCookieManager_QRFlowImportValidationAndProbeExpiry(t *testing.T) {
 		}
 	default:
 		t.Fatalf("expected EventCookieExpired alert on bus")
+	}
+}
+
+func TestTokenManager_ConcurrentAuthExpiredCallsUpstreamOnceAndAlertsOnce(t *testing.T) {
+	database, _, _, store := setupTestEnv(t)
+	insertTestAccount(t, database, "acc-exp-race", "ExpiredRace", string(provider.StatusActiveOpenAPI))
+
+	bus := events.NewMemoryBus()
+	subCtx, cancelSub := context.WithCancel(context.Background())
+	defer cancelSub()
+	evCh, unsub := bus.Subscribe(subCtx, 64)
+	defer unsub()
+
+	ref := &mockRefresher{
+		delay: 20 * time.Millisecond,
+		err:   provider.ErrAuthExpired,
+	}
+	tm := NewTokenManager(TokenManagerConfig{
+		Store:     store,
+		Refresher: ref,
+		EventBus:  bus,
+	})
+	if _, err := tm.SaveInitialTokens(context.Background(), "acc-exp-race", "900010", &openapi.TokenResult{
+		AccessToken:  "at-v1",
+		RefreshToken: "rt-v1-revoked",
+		ExpiresIn:    3600,
+	}); err != nil {
+		t.Fatalf("SaveInitialTokens: %v", err)
+	}
+
+	const workers = 20
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make([]error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			_, errs[idx] = tm.Refresh(context.Background(), "acc-exp-race", 1)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if got := ref.calls.Load(); got != 1 {
+		t.Fatalf("expected strictly 1 upstream call on concurrent ErrAuthExpired, got %d", got)
+	}
+	for i, err := range errs {
+		if !errors.Is(err, provider.ErrAuthExpired) {
+			t.Fatalf("worker %d expected ErrAuthExpired, got %v", i, err)
+		}
+	}
+
+	var expiredEvents int
+	for {
+		select {
+		case ev := <-evCh:
+			if ev.Type == EventAuthExpired {
+				expiredEvents++
+			}
+		default:
+			goto doneCount
+		}
+	}
+doneCount:
+	if expiredEvents != 1 {
+		t.Fatalf("expected strictly 1 EventAuthExpired alert, got %d", expiredEvents)
+	}
+	var auditCount int
+	if err := database.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM audit_events WHERE account_id = ? AND event_type = ?`, "acc-exp-race", EventAuthExpired).Scan(&auditCount); err != nil {
+		t.Fatalf("query audit_events count: %v", err)
+	}
+	if auditCount != 1 {
+		t.Fatalf("expected strictly 1 audit_events row, got %d", auditCount)
+	}
+}
+
+type blockingRefresher struct {
+	started    chan struct{}
+	release    chan struct{}
+	calls      atomic.Int32
+	ctxErrSeen atomic.Value
+}
+
+func (b *blockingRefresher) RefreshToken(ctx context.Context, _ string) (*openapi.TokenResult, error) {
+	b.calls.Add(1)
+	close(b.started)
+	<-b.release
+	if err := ctx.Err(); err != nil {
+		b.ctxErrSeen.Store(err)
+		return nil, err
+	}
+	return &openapi.TokenResult{
+		AccessToken:  "at-v2-survived-cancel",
+		RefreshToken: "rt-v2-survived-cancel",
+		ExpiresIn:    7200,
+	}, nil
+}
+
+func TestTokenManager_CallerCancelMidRefreshStillPersistsNewToken(t *testing.T) {
+	database, _, _, store := setupTestEnv(t)
+	insertTestAccount(t, database, "acc-cancel", "CancelSafe", string(provider.StatusActiveOpenAPI))
+
+	ref := &blockingRefresher{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	tm := NewTokenManager(TokenManagerConfig{
+		Store:          store,
+		Refresher:      ref,
+		RefreshTimeout: 10 * time.Second,
+	})
+	if _, err := tm.SaveInitialTokens(context.Background(), "acc-cancel", "900011", &openapi.TokenResult{
+		AccessToken:  "at-v1",
+		RefreshToken: "rt-v1",
+		ExpiresIn:    3600,
+	}); err != nil {
+		t.Fatalf("SaveInitialTokens: %v", err)
+	}
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	var snap1, snap2 TokenSnapshot
+	var err1, err2 error
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		snap1, err1 = tm.Refresh(ctx1, "acc-cancel", 1)
+	}()
+
+	// 等待第一个请求已发出上游 RefreshToken，然后取消调用方 ctx1，并同时让第二个协程排队等待。
+	<-ref.started
+	cancel1()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		snap2, err2 = tm.Refresh(context.Background(), "acc-cancel", 1)
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	close(ref.release)
+	wg.Wait()
+
+	if ref.calls.Load() != 1 {
+		t.Fatalf("expected strictly 1 upstream call, got %d", ref.calls.Load())
+	}
+	if v := ref.ctxErrSeen.Load(); v != nil {
+		t.Fatalf("upstream context should be detached from caller cancel, got %v", v)
+	}
+	if err1 != nil || snap1.TokenVersion != 2 || snap1.AccessToken != "at-v2-survived-cancel" {
+		t.Fatalf("caller 1 unexpected result: snap=%+v err=%v", snap1, err1)
+	}
+	if err2 != nil || snap2.TokenVersion != 2 || snap2.AccessToken != "at-v2-survived-cancel" {
+		t.Fatalf("caller 2 unexpected result: snap=%+v err=%v", snap2, err2)
+	}
+
+	// 验证新一次性 refresh_token 已完整落盘至 SQLite 与 .enc 备份。
+	rec, err := store.GetOpenAPICredential(context.Background(), "acc-cancel")
+	if err != nil || rec.TokenVersion != 2 || rec.Payload.RefreshToken != "rt-v2-survived-cancel" {
+		t.Fatalf("sqlite did not persist surviving refresh_token: %+v err=%v", rec, err)
+	}
+	bak, err := store.ReadOpenAPIBackup("acc-cancel")
+	if err != nil || bak == nil || bak.TokenVersion != 2 || bak.Payload.RefreshToken != "rt-v2-survived-cancel" {
+		t.Fatalf("backup did not persist surviving refresh_token: %+v err=%v", bak, err)
+	}
+}
+
+func TestPKCEManager_HTTP40199002MarksExpiredAndWipesVerifier(t *testing.T) {
+	database, _, _, store := setupTestEnv(t)
+	insertTestAccount(t, database, "acc-qr-exp", "QRExpired", string(provider.StatusUnconfigured))
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/open/authDeviceCode", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"state":1,"code":0,"data":{"uid":"qr-exp-1","time":1700000000,"qrcode":"https://115.com/qr/exp","sign":"sig-exp"}}`))
+	})
+	mux.HandleFunc("/get/status/", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"state":0,"code":40199002,"message":"qrcode expired"}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	oaClient := openapi.NewClient(openapi.Config{
+		PassportBaseURL: srv.URL,
+		QRCodeBaseURL:   srv.URL,
+	})
+	tm := NewTokenManager(TokenManagerConfig{Store: store})
+	pm := NewPKCEManager(oaClient, tm, 5*time.Minute, nil)
+
+	started, err := pm.Start(context.Background(), "acc-qr-exp", "10019999")
+	if err != nil {
+		t.Fatalf("PKCE Start failed: %v", err)
+	}
+	pm.mu.Lock()
+	verifierBacking := pm.sessions[started.SessionID].verifier
+	pm.mu.Unlock()
+
+	poll, err := pm.Poll(context.Background(), started.SessionID)
+	if err != nil {
+		t.Fatalf("Poll should map 40199002 to QRStatusExpired without error, got %v", err)
+	}
+	if poll.Status != QRStatusExpired {
+		t.Fatalf("expected QRStatusExpired, got %+v", poll)
+	}
+	if pm.ActiveSessionCount() != 0 {
+		t.Fatalf("expected active PKCE session deleted on 40199002")
+	}
+	for i, b := range verifierBacking {
+		if b != 0 {
+			t.Fatalf("expected verifier byte %d zeroed on 40199002, got %d", i, b)
+		}
 	}
 }

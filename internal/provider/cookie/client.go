@@ -7,7 +7,6 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -598,19 +597,16 @@ func (c *Client) UploadInit(ctx context.Context, req provider.UploadInitRequest)
 	}
 
 	var parsed struct {
-		StatusCode int64      `json:"statuscode"`
-		StatusMsg  string     `json:"statusmsg"`
-		Status     int        `json:"status"`
-		PickCode   string     `json:"pickcode"`
-		FileID     flexString `json:"fileid"`
-		SignKey    string     `json:"sign_key"`
-		SignCheck  string     `json:"sign_check"`
-		Bucket     string     `json:"bucket"`
-		Object     string     `json:"object"`
-		Callback   struct {
-			Callback    string `json:"callback"`
-			CallbackVar string `json:"callback_var"`
-		} `json:"callback"`
+		StatusCode int64               `json:"statuscode"`
+		StatusMsg  string              `json:"statusmsg"`
+		Status     flexInt64           `json:"status"`
+		PickCode   string              `json:"pickcode"`
+		FileID     flexString          `json:"fileid"`
+		SignKey    string              `json:"sign_key"`
+		SignCheck  string              `json:"sign_check"`
+		Bucket     string              `json:"bucket"`
+		Object     string              `json:"object"`
+		Callback   callbackOrEmptyList `json:"callback"`
 	}
 	if err := json.Unmarshal(jsonBytes, &parsed); err != nil {
 		return nil, fmt.Errorf("cookie uploadInit decode json: %w", err)
@@ -620,7 +616,7 @@ func (c *Client) UploadInit(ctx context.Context, req provider.UploadInitRequest)
 		return nil, mapCookieBusinessError("uploadInit", status, parsed.StatusCode, parsed.StatusMsg)
 	}
 
-	switch parsed.Status {
+	switch int64(parsed.Status) {
 	case 2:
 		return &provider.UploadInitResult{
 			Status:      provider.StatusRapidHit,
@@ -666,12 +662,11 @@ func (c *Client) UploadInit(ctx context.Context, req provider.UploadInitRequest)
 		}, nil
 	default:
 		return nil, &provider.APIError{
-			Sentinel:   provider.ErrAuthExpired,
 			Channel:    provider.ChannelCookie,
 			Operation:  "uploadInit",
 			HTTPStatus: status,
 			Code:       int64(parsed.Status),
-			Message:    fmt.Sprintf("unexpected cookie initupload status %d: %s", parsed.Status, parsed.StatusMsg),
+			Message:    fmt.Sprintf("unexpected cookie initupload status %d: %s", int64(parsed.Status), parsed.StatusMsg),
 		}
 	}
 }
@@ -925,8 +920,8 @@ func (c *Client) execHTTPBytes(ctx context.Context, op, method, endpoint string,
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, 0, 0, err
+		if ctx.Err() != nil {
+			return nil, 0, 0, ctx.Err()
 		}
 		return nil, 0, 0, fmt.Errorf("cookie %s http error: %w", op, err)
 	}
@@ -934,6 +929,9 @@ func (c *Client) execHTTPBytes(ctx context.Context, op, method, endpoint string,
 
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
 	if readErr != nil {
+		if ctx.Err() != nil {
+			return nil, resp.StatusCode, 0, ctx.Err()
+		}
 		return nil, resp.StatusCode, 0, fmt.Errorf("cookie %s read response: %w", op, readErr)
 	}
 	return raw, resp.StatusCode, parseRetryAfter(resp.Header.Get("Retry-After")), nil
@@ -978,13 +976,14 @@ func mapCookieBusinessError(op string, httpStatus int, code int64, msg string) e
 	case code == 99 || code == 990001 || code == 40101017 || code == 40101030 || code == 40101032 ||
 		strings.Contains(lower, "not login") || strings.Contains(msg, "重新登录") || strings.Contains(msg, "未登录"):
 		sentinel = provider.ErrAuthExpired
-	case code == 911 || strings.Contains(lower, "captcha") || strings.Contains(msg, "验证码") || strings.Contains(msg, "验证"):
+	case code == 911 || strings.Contains(lower, "captcha") || strings.Contains(msg, "验证码") || strings.Contains(msg, "安全验证") || strings.Contains(msg, "人机验证"):
 		sentinel = provider.ErrCaptchaRequired
 	case code == 405 || code == 429 || code == 700001 || strings.Contains(lower, "too many") || strings.Contains(msg, "频繁"):
 		sentinel = provider.ErrRateLimited
 	case code == 20004 || strings.Contains(lower, "already exist") || strings.Contains(msg, "已存在"):
 		sentinel = provider.ErrNameConflict
-	case code == 20003 || code == 20022 || strings.Contains(lower, "invalid name") || strings.Contains(msg, "非法"):
+	case code == 20003 || code == 20022 || strings.Contains(lower, "invalid name") || strings.Contains(lower, "file name") ||
+		strings.Contains(msg, "文件名") || strings.Contains(msg, "目录名") || strings.Contains(msg, "名称非法") || strings.Contains(msg, "非法字符"):
 		sentinel = provider.ErrInvalidName
 	}
 
@@ -1050,8 +1049,12 @@ func replaceCallbackSHA1(rawCallback, fileSHA1 string) string {
 	}
 	if body, ok := obj["callbackBody"].(string); ok {
 		obj["callbackBody"] = strings.ReplaceAll(body, "${sha1}", fileSHA1)
-		if encoded, err := json.Marshal(obj); err == nil {
-			return string(encoded)
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		// 严禁 HTML 转义，防止将表单 callbackBody 中的 '&' 破坏为 '\u0026'。
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(obj); err == nil {
+			return strings.TrimRight(buf.String(), "\n")
 		}
 	}
 	return rawCallback
@@ -1215,4 +1218,24 @@ func (f *flexBool) UnmarshalJSON(data []byte) error {
 	default:
 		return fmt.Errorf("invalid bool value %s", string(trimmed))
 	}
+}
+
+type callbackOrEmptyList struct {
+	Callback    string `json:"callback"`
+	CallbackVar string `json:"callback_var"`
+}
+
+func (c *callbackOrEmptyList) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || string(trimmed) == "null" || trimmed[0] == '[' {
+		*c = callbackOrEmptyList{}
+		return nil
+	}
+	type alias callbackOrEmptyList
+	var out alias
+	if err := json.Unmarshal(trimmed, &out); err != nil {
+		return err
+	}
+	*c = callbackOrEmptyList(out)
+	return nil
 }

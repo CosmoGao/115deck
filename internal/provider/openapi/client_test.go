@@ -245,3 +245,91 @@ func TestClient_AuthDeviceCodeRequiresAppID(t *testing.T) {
 		t.Fatalf("expected error when client_id is empty")
 	}
 }
+
+func TestClient_HTTPTimeoutQRCode40199002IntStateAndStrictErrorMapping(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/open/user/info", func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("mode") {
+		default:
+			time.Sleep(120 * time.Millisecond)
+			_, _ = w.Write([]byte(`{"state":1,"code":0,"data":{"user_id":1}}`))
+		}
+	})
+	mux.HandleFunc("/open/ufile/files", func(w http.ResponseWriter, r *http.Request) {
+		// 模拟 115 返回整型 state=1。
+		_, _ = w.Write([]byte(`{"state":1,"code":0,"count":0,"offset":0,"limit":100,"data":[]}`))
+	})
+	mux.HandleFunc("/get/status/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("uid") == "state0-empty" {
+			_, _ = w.Write([]byte(`{"state":0,"code":0,"message":""}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"state":0,"code":40199002,"message":"qrcode expired"}`))
+	})
+	mux.HandleFunc("/open/folder/add", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		switch r.Form.Get("file_name") {
+		case "bad-req":
+			_, _ = w.Write([]byte(`{"state":0,"code":50010,"message":"非法参数请求"}`))
+		case "app-name":
+			_, _ = w.Write([]byte(`{"state":0,"code":50011,"message":"应用名称不可用"}`))
+		default:
+			_, _ = w.Write([]byte(`{"state":1,"code":0,"data":{"file_id":"1","file_name":"ok"}}`))
+		}
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// 1. http.Client.Timeout 到期（调用方 ctx 未取消）应映射为 ErrOpenAPIUnavailable 以触发双模降级。
+	timeoutClient := NewClient(Config{
+		APIBaseURL:      srv.URL,
+		PassportBaseURL: srv.URL,
+		QRCodeBaseURL:   srv.URL,
+		HTTPClient:      &http.Client{Timeout: 30 * time.Millisecond},
+		TokenSource:     newStubTokenSource("tok-1", 1),
+	})
+	if _, err := timeoutClient.UserInfo(context.Background()); !errors.Is(err, provider.ErrOpenAPIUnavailable) {
+		t.Fatalf("expected http.Client.Timeout to map to ErrOpenAPIUnavailable, got %v", err)
+	}
+
+	// 2. 调用方自身取消 ctx 应返回 context.Canceled（不误判为 OpenAPI 宕机）。
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := timeoutClient.UserInfo(cancelCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected caller cancel to return context.Canceled, got %v", err)
+	}
+
+	// 3. 整型 state=1 可正常解码。
+	normalClient := NewClient(Config{
+		APIBaseURL:      srv.URL,
+		PassportBaseURL: srv.URL,
+		QRCodeBaseURL:   srv.URL,
+		TokenSource:     newStubTokenSource("tok-1", 1),
+	})
+	if listing, err := normalClient.ListDir(context.Background(), "0", 0, 50); err != nil || listing == nil {
+		t.Fatalf("expected integer state=1 to decode cleanly, got listing=%+v err=%v", listing, err)
+	}
+
+	// 4. 40199002 转为二维码过期 Status=-1，而非 ErrAuthExpired。
+	qrRes, err := normalClient.QRCodeStatus(context.Background(), "uid-exp", 1700000000, "sig")
+	if err != nil || qrRes.Status != -1 {
+		t.Fatalf("expected 40199002 to return Status=-1, got res=%+v err=%v", qrRes, err)
+	}
+
+	// 5. passport 返回 state=0, code=0, message="" 不得漏判为成功。
+	if _, err := normalClient.QRCodeStatus(context.Background(), "state0-empty", 1700000000, "sig"); err == nil {
+		t.Fatalf("expected state=0 with empty message to return error")
+	}
+
+	// 6. 通用“非法参数请求”与“应用名称不可用”不得误判为 ErrInvalidName。
+	for _, name := range []string{"bad-req", "app-name"} {
+		_, err := normalClient.Mkdir(context.Background(), "0", name)
+		if err == nil {
+			t.Fatalf("expected error for %q", name)
+		}
+		if errors.Is(err, provider.ErrInvalidName) {
+			t.Fatalf("case %q must NOT be misclassified as ErrInvalidName: %v", name, err)
+		}
+	}
+}

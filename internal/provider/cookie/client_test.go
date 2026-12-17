@@ -247,3 +247,100 @@ func TestClient_UserInfoListDirMkdirQRAndErrors(t *testing.T) {
 		t.Fatalf("expected ErrAuthExpired, got %v", err)
 	}
 }
+
+func TestClient_UploadInitCallbackArrayUnknownStatusAndNoHTMLEscape(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/app/uploadinfo", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"errno":0,"user_id":1001,"userkey":"mock-user-key"}`))
+	})
+	mux.HandleFunc("/4.0/initupload.php", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		switch r.Form.Get("filename") {
+		case "rapid-empty-cb.bin":
+			// 模拟 115 PHP 服务端在秒传时返回 "callback": []。
+			_, _ = w.Write([]byte(`{"statuscode":0,"status":2,"pickcode":"pc-arr","fileid":1122,"callback":[]}`))
+		case "check-empty-cb.bin":
+			_, _ = w.Write([]byte(`{"statuscode":701,"status":7,"pickcode":"pc-chk","sign_key":"sk","sign_check":"0-1023","callback":[]}`))
+		case "oss-ampersand.bin":
+			_, _ = w.Write([]byte(`{"statuscode":0,"status":1,"pickcode":"pc-amp","bucket":"bkt","object":"obj/k","callback":{"callback":"{\"callbackUrl\":\"https://example.com/cb\",\"callbackBody\":\"uid=1&sha1=${sha1}&pick=${x:pc}&target=U_1_0\"}","callback_var":"{\"x:pc\":\"v\"}"}}`))
+		case "unknown-bool-status.bin":
+			_, _ = w.Write([]byte(`{"statuscode":0,"status":false,"statusmsg":"temporary upload rejection"}`))
+		default:
+			_, _ = w.Write([]byte(`{"statuscode":0,"status":9,"statusmsg":"unknown upload state"}`))
+		}
+	})
+	mux.HandleFunc("/3.0/gettoken.php", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"StatusCode":"200","AccessKeyId":"ak","AccessKeySecret":"sk","SecurityToken":"sts","Expiration":"2026-06-01T18:00:00Z"}`))
+	})
+	mux.HandleFunc("/files/add", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		switch r.Form.Get("cname") {
+		case "sign-fail":
+			_, _ = w.Write([]byte(`{"state":false,"errno":50020,"error":"签名验证失败"}`))
+		case "bad-req":
+			_, _ = w.Write([]byte(`{"state":false,"errno":50021,"error":"非法请求"}`))
+		}
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	client := NewClient(Config{
+		ProAPIBaseURL:       srv.URL,
+		UplbBaseURL:         srv.URL,
+		WebAPIBaseURL:       srv.URL,
+		DisableUploadCrypto: true,
+		CookieSource: staticCookieSource{cs: CookieSet{
+			UID: "1001_A1_1", CID: "cid", SEID: "seid",
+		}},
+	})
+
+	// 1. callback: [] 在 status=2 与 status=7 均应正常解析。
+	r1, err := client.UploadInit(context.Background(), provider.UploadInitRequest{
+		ParentCID: "0", FileName: "rapid-empty-cb.bin", FileSize: 10, FullSHA1: "aabbcc",
+	})
+	if err != nil || r1.Status != provider.StatusRapidHit || r1.FileID != "1122" {
+		t.Fatalf("rapid with callback:[] failed: %+v err=%v", r1, err)
+	}
+	r2, err := client.UploadInit(context.Background(), provider.UploadInitRequest{
+		ParentCID: "0", FileName: "check-empty-cb.bin", FileSize: 2048, FullSHA1: "aabbcc",
+	})
+	if err != nil || r2.Status != provider.StatusNeedSignCheck || r2.SignRange.End != 1023 {
+		t.Fatalf("sign_check with callback:[] failed: %+v err=%v", r2, err)
+	}
+
+	// 2. callbackBody 中的 & 严禁被 HTML 转义为 \u0026。
+	r3, err := client.UploadInit(context.Background(), provider.UploadInitRequest{
+		ParentCID: "0", FileName: "oss-ampersand.bin", FileSize: 2048, FullSHA1: "deadbeef",
+	})
+	if err != nil || r3.OSS == nil {
+		t.Fatalf("oss with & callback failed: %+v err=%v", r3, err)
+	}
+	if strings.Contains(r3.OSS.Callback, `\u0026`) {
+		t.Fatalf("callbackBody must NOT HTML-escape '&' to \\u0026, got %s", r3.OSS.Callback)
+	}
+	if !strings.Contains(r3.OSS.Callback, "uid=1&sha1=DEADBEEF&pick=${x:pc}&target=U_1_0") {
+		t.Fatalf("unexpected replaced callbackBody: %s", r3.OSS.Callback)
+	}
+
+	// 3. status=false / 未知 status 不得误报 ErrAuthExpired。
+	for _, fn := range []string{"unknown-bool-status.bin", "unknown-9.bin"} {
+		_, err := client.UploadInit(context.Background(), provider.UploadInitRequest{
+			ParentCID: "0", FileName: fn, FileSize: 100, FullSHA1: "aabb",
+		})
+		if err == nil {
+			t.Fatalf("expected error for %s", fn)
+		}
+		if errors.Is(err, provider.ErrAuthExpired) {
+			t.Fatalf("unknown upload status %s must NOT map to ErrAuthExpired: %v", fn, err)
+		}
+	}
+
+	// 4. 通用“签名验证失败”/“非法请求”不得误判为 ErrCaptchaRequired / ErrInvalidName。
+	if _, err := client.Mkdir(context.Background(), "0", "sign-fail"); err == nil || errors.Is(err, provider.ErrCaptchaRequired) {
+		t.Fatalf("签名验证失败 must NOT map to ErrCaptchaRequired: %v", err)
+	}
+	if _, err := client.Mkdir(context.Background(), "0", "bad-req"); err == nil || errors.Is(err, provider.ErrInvalidName) {
+		t.Fatalf("非法请求 must NOT map to ErrInvalidName: %v", err)
+	}
+}

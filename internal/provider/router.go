@@ -256,8 +256,18 @@ func (r *Router) ProbeOpenAPIRecovery(ctx context.Context) (bool, error) {
 
 	if r.riskGuard != nil {
 		r.riskGuard.RecordSuccess(r.accountID)
+		if circuitErr := r.riskGuard.CheckCircuit(r.accountID); circuitErr != nil {
+			r.transitionTo(StatusRiskPaused, ChannelOpenAPI, circuitErr.Error())
+			return false, circuitErr
+		}
 	}
+
 	r.mu.Lock()
+	// 探测期间若策略已被切换为 cookie_only，严禁覆写为 active_openapi。
+	if r.mode == RoutingCookieOnly {
+		r.mu.Unlock()
+		return false, nil
+	}
 	prev := r.status
 	r.degraded = false
 	r.consecOpenAPIFail = 0
@@ -427,13 +437,32 @@ func (r *Router) execute(ctx context.Context, fn func(p CloudProvider) error) (C
 	mode := r.mode
 	allowFallback := r.allowFallback
 	degraded := r.degraded
+	now := r.now()
 	shouldProbe := degraded && mode == RoutingOpenAPIPreferred && r.openAPI != nil &&
-		r.probeInterval > 0 && r.now().Sub(r.lastProbeAt) >= r.probeInterval
+		r.probeInterval > 0 && now.Sub(r.lastProbeAt) >= r.probeInterval
+	if shouldProbe {
+		// 持锁立即推进 lastProbeAt，防止高并发降级请求在同一时间窗口触发探测风暴。
+		r.lastProbeAt = now
+	}
 	r.mu.Unlock()
 
 	if shouldProbe {
-		_, _ = r.ProbeOpenAPIRecovery(ctx)
+		_, probeErr := r.ProbeOpenAPIRecovery(ctx)
+		if probeErr != nil {
+			// 探测遭遇风控熔断、熔断未期满或调用方上下文已取消时立即中止，严禁回退继续调用 Cookie。
+			if IsRiskTrigger(probeErr) || errors.Is(probeErr, risk.ErrCircuitOpen) || ctx.Err() != nil {
+				return ChannelOpenAPI, probeErr
+			}
+		}
+		if r.riskGuard != nil {
+			if circuitErr := r.riskGuard.CheckCircuit(r.accountID); circuitErr != nil {
+				r.transitionTo(StatusRiskPaused, ChannelOpenAPI, circuitErr.Error())
+				return ChannelOpenAPI, circuitErr
+			}
+		}
 		r.mu.Lock()
+		mode = r.mode
+		allowFallback = r.allowFallback
 		degraded = r.degraded
 		r.mu.Unlock()
 	}
@@ -607,8 +636,18 @@ func (r *Router) enterDegraded(reason string) {
 func (r *Router) recordSuccess(ch ChannelType, nextStatus AccountStatus) {
 	if r.riskGuard != nil {
 		r.riskGuard.RecordSuccess(r.accountID)
+		// 并发晚到响应不得覆写仍在熔断窗口内的 risk_paused 状态。
+		if r.riskGuard.State(r.accountID).Paused {
+			r.transitionTo(StatusRiskPaused, ch, "preserving risk_paused during active circuit window")
+			return
+		}
 	}
 	r.mu.Lock()
+	if (ch == ChannelOpenAPI && r.mode == RoutingCookieOnly) || (ch == ChannelCookie && r.mode == RoutingOpenAPIOnly) {
+		r.lastChannel = ch
+		r.mu.Unlock()
+		return
+	}
 	prev := r.status
 	if ch == ChannelOpenAPI {
 		r.consecOpenAPIFail = 0
