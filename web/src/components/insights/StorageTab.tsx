@@ -137,7 +137,7 @@ export function StorageTab({
         api.getStorageOverview({
           account_id: selectedAccountId,
           root_cid: rootCid,
-          min_duplicate_size: dupMinSize,
+          min_duplicate_size: 1,
         }),
         api.getStorageTypes({
           account_id: selectedAccountId,
@@ -157,7 +157,7 @@ export function StorageTab({
     } finally {
       setSummaryLoading(false);
     }
-  }, [selectedAccountId, rootCid, dupMinSize]);
+  }, [selectedAccountId, rootCid]);
 
   const loadTopDirs = useCallback(async () => {
     if (!selectedAccountId) {

@@ -71,6 +71,10 @@ export function SnapshotsTab({
   const [submitting, setSubmitting] = useState(false);
   const [dirPickerOpen, setDirPickerOpen] = useState(false);
 
+  const drawerDefaultsRef = useRef({ selectedAccountId, accounts });
+  drawerDefaultsRef.current = { selectedAccountId, accounts };
+  const wasCreateDrawerOpenRef = useRef(false);
+
   const accountMap = useMemo(() => {
     const map: Record<string, AccountView> = {};
     for (const acc of accounts) {
@@ -112,17 +116,20 @@ export function SnapshotsTab({
     void refreshRef.current(true);
   }, [stream.insightsVersion]);
 
-  // 每次打开抽屉时重置默认表单值
+  // 仅在抽屉由关闭变为打开（false -> true）瞬间初始化表单，避免后台 SSE 刷新 accounts 清空用户草稿
   useEffect(() => {
-    if (!createDrawerOpen) return;
-    setFormAccountId(selectedAccountId || accounts[0]?.id || "");
+    const justOpened = createDrawerOpen && !wasCreateDrawerOpenRef.current;
+    wasCreateDrawerOpenRef.current = createDrawerOpen;
+    if (!justOpened) return;
+    const { selectedAccountId: accId, accounts: accList } = drawerDefaultsRef.current;
+    setFormAccountId(accId || accList[0]?.id || "");
     setFormRootCid("0");
     setFormRootDisplay("/");
     setFormMode("auto");
     setFormPageSize("1000");
     setFormErrors({});
     setFormSubmitErr(null);
-  }, [createDrawerOpen, selectedAccountId, accounts]);
+  }, [createDrawerOpen]);
 
   // 合并 SSE 实时进度与持久化的活跃快照
   const activeSnapshots = useMemo(() => {

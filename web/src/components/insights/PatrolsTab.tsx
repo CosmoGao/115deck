@@ -70,15 +70,43 @@ export function PatrolsTab({
   const [deleteTarget, setDeleteTarget] = useState<PatrolScheduleView | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  // 巡检历史记录
+  // 巡检历史记录（将 schedule_id 筛选与页码同步绑定所属账号，切换顶部账号时立即重置避免跨账号误筛空或请求越界页）
   const [runs, setRuns] = useState<PatrolRun[]>([]);
   const [runsTotal, setRunsTotal] = useState(0);
-  const [runsPage, setRunsPage] = useState(1);
+  const [runsPageState, setRunsPageState] = useState<{ accountId: string; page: number }>({
+    accountId: selectedAccountId,
+    page: 1,
+  });
   const [runsPageSize, setRunsPageSize] = useState(20);
-  const [runsScheduleFilter, setRunsScheduleFilter] = useState("");
+  const [runsScheduleSelection, setRunsScheduleSelection] = useState<{ accountId: string; scheduleId: string }>({
+    accountId: selectedAccountId,
+    scheduleId: "",
+  });
   const [runsStatusFilter, setRunsStatusFilter] = useState("");
   const [runsLoading, setRunsLoading] = useState(false);
   const [runsError, setRunsError] = useState<string | null>(null);
+
+  const runsPage = runsPageState.accountId === selectedAccountId ? runsPageState.page : 1;
+  const setRunsPage = useCallback(
+    (page: number) => {
+      setRunsPageState({ accountId: selectedAccountId, page });
+    },
+    [selectedAccountId]
+  );
+  const runsScheduleFilter =
+    runsScheduleSelection.accountId === selectedAccountId ? runsScheduleSelection.scheduleId : "";
+  const setRunsScheduleFilter = useCallback(
+    (scheduleId: string) => {
+      setRunsScheduleSelection({ accountId: selectedAccountId, scheduleId });
+    },
+    [selectedAccountId]
+  );
+
+  const drawerDefaultsRef = useRef({ selectedAccountId, accounts });
+  drawerDefaultsRef.current = { selectedAccountId, accounts };
+  const wasCreateDrawerOpenRef = useRef(false);
+  const prevAccountRef = useRef(selectedAccountId);
+  const runsReqSeqRef = useRef(0);
 
   // 新建/编辑抽屉状态
   const [editingPatrol, setEditingPatrol] = useState<PatrolScheduleView | null>(null);
@@ -139,6 +167,7 @@ export function PatrolsTab({
   );
 
   const loadRuns = useCallback(async () => {
+    const seq = ++runsReqSeqRef.current;
     setRunsLoading(true);
     setRunsError(null);
     try {
@@ -149,14 +178,27 @@ export function PatrolsTab({
         page: runsPage,
         page_size: runsPageSize,
       });
+      if (runsReqSeqRef.current !== seq) return;
       setRuns(res.items ?? []);
       setRunsTotal(res.total ?? 0);
     } catch (err) {
+      if (runsReqSeqRef.current !== seq) return;
       setRunsError(err instanceof Error ? err.message : "加载巡检历史记录失败");
     } finally {
-      setRunsLoading(false);
+      if (runsReqSeqRef.current === seq) {
+        setRunsLoading(false);
+      }
     }
   }, [selectedAccountId, runsScheduleFilter, runsStatusFilter, runsPage, runsPageSize]);
+
+  // 切换顶部 115 账号时同步重置跨账号筛选状态与页码记录
+  useEffect(() => {
+    if (prevAccountRef.current !== selectedAccountId) {
+      prevAccountRef.current = selectedAccountId;
+      setRunsScheduleSelection({ accountId: selectedAccountId, scheduleId: "" });
+      setRunsPageState({ accountId: selectedAccountId, page: 1 });
+    }
+  }, [selectedAccountId]);
 
   useEffect(() => {
     void loadPatrols(false);
@@ -176,9 +218,10 @@ export function PatrolsTab({
   }, [stream.insightsVersion]);
 
   const openCreateForm = useCallback(() => {
+    const { selectedAccountId: accId, accounts: accList } = drawerDefaultsRef.current;
     setEditingPatrol(null);
     setFormName("");
-    setFormAccountId(selectedAccountId || accounts[0]?.id || "");
+    setFormAccountId(accId || accList[0]?.id || "");
     setFormCron("0 3 * * *");
     setFormEnabled(true);
     setFormRootCid("0");
@@ -198,11 +241,13 @@ export function PatrolsTab({
     setFormSubmitErr(null);
     setFormDirty(false);
     setDrawerOpen(true);
-  }, [selectedAccountId, accounts]);
+  }, []);
 
-  // 响应页头主按钮触发新建抽屉
+  // 仅在新建抽屉由关闭变为打开（false -> true）瞬间初始化表单，避免后台 SSE 刷新 accounts 清空草稿
   useEffect(() => {
-    if (createDrawerOpen) {
+    const justOpened = createDrawerOpen && !wasCreateDrawerOpenRef.current;
+    wasCreateDrawerOpenRef.current = createDrawerOpen;
+    if (justOpened) {
       openCreateForm();
     }
   }, [createDrawerOpen, openCreateForm]);

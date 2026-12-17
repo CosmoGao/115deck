@@ -70,18 +70,41 @@ export function CompareTab({
   const [selectedRunId, setSelectedRunId] = useState<string>("");
   const [cancellingId, setCancellingId] = useState<string | null>(null);
 
-  // 明细筛选与分页
+  // 明细筛选与分页（页码与分类筛选绑定当前账号，切换顶部账号立即归零避免请求旧账号越界页）
   const [items, setItems] = useState<CompareItem[]>([]);
   const [itemsTotal, setItemsTotal] = useState(0);
-  const [itemsPage, setItemsPage] = useState(1);
+  const [itemsPageState, setItemsPageState] = useState<{ accountId: string; page: number }>({
+    accountId: selectedAccountId,
+    page: 1,
+  });
   const [itemsPageSize, setItemsPageSize] = useState(20);
-  const [categoryFilter, setCategoryFilter] = useState<CompareCategory | "">("");
+  const [categoryState, setCategoryState] = useState<{ accountId: string; category: CompareCategory | "" }>({
+    accountId: selectedAccountId,
+    category: "",
+  });
   const [searchInput, setSearchInput] = useState("");
   const [searchApplied, setSearchApplied] = useState("");
   const [minSizeFilter, setMinSizeFilter] = useState(0);
   const [itemsLoading, setItemsLoading] = useState(false);
   const [itemsError, setItemsError] = useState<string | null>(null);
   const [exportingFormat, setExportingFormat] = useState<"json" | "csv" | null>(null);
+
+  const itemsPage = itemsPageState.accountId === selectedAccountId ? itemsPageState.page : 1;
+  const setItemsPage = useCallback(
+    (page: number) => setItemsPageState({ accountId: selectedAccountId, page }),
+    [selectedAccountId]
+  );
+  const categoryFilter = categoryState.accountId === selectedAccountId ? categoryState.category : "";
+  const setCategoryFilter = useCallback(
+    (next: CompareCategory | "" | ((prev: CompareCategory | "") => CompareCategory | "")) => {
+      setCategoryState((prevState) => {
+        const cur = prevState.accountId === selectedAccountId ? prevState.category : "";
+        const val = typeof next === "function" ? next(cur) : next;
+        return { accountId: selectedAccountId, category: val };
+      });
+    },
+    [selectedAccountId]
+  );
 
   // 发起比对抽屉表单状态
   const [completedSnapshots, setCompletedSnapshots] = useState<TreeSnapshot[]>([]);
@@ -101,14 +124,25 @@ export function CompareTab({
   const [submitting, setSubmitting] = useState(false);
   const [dirPickerOpen, setDirPickerOpen] = useState(false);
 
+  const drawerDefaultsRef = useRef({ selectedAccountId, accounts });
+  drawerDefaultsRef.current = { selectedAccountId, accounts };
+  const wasCreateDrawerOpenRef = useRef(false);
+  const prevAccountRef = useRef(selectedAccountId);
+  const itemsReqSeqRef = useRef(0);
+
   const accountSyncJobs = useMemo(
     () => syncJobs.filter((j) => !formAccountId || j.account_id === formAccountId),
     [syncJobs, formAccountId]
   );
 
+  const visibleRuns = useMemo(
+    () => (selectedAccountId ? runs.filter((r) => r.account_id === selectedAccountId) : runs),
+    [runs, selectedAccountId]
+  );
+
   const selectedRun = useMemo(
-    () => runs.find((r) => r.id === selectedRunId) ?? runs[0] ?? null,
-    [runs, selectedRunId]
+    () => visibleRuns.find((r) => r.id === selectedRunId) ?? visibleRuns[0] ?? null,
+    [visibleRuns, selectedRunId]
   );
 
   const loadRuns = useCallback(
@@ -137,9 +171,11 @@ export function CompareTab({
   );
 
   const loadItems = useCallback(async () => {
+    const seq = ++itemsReqSeqRef.current;
     if (!selectedRun) {
       setItems([]);
       setItemsTotal(0);
+      setItemsLoading(false);
       return;
     }
     setItemsLoading(true);
@@ -152,14 +188,30 @@ export function CompareTab({
         page: itemsPage,
         page_size: itemsPageSize,
       });
+      if (itemsReqSeqRef.current !== seq) return;
       setItems(res.items ?? []);
       setItemsTotal(res.total ?? 0);
     } catch (err) {
+      if (itemsReqSeqRef.current !== seq) return;
       setItemsError(err instanceof Error ? err.message : "加载离线比对明细失败");
     } finally {
-      setItemsLoading(false);
+      if (itemsReqSeqRef.current === seq) {
+        setItemsLoading(false);
+      }
     }
   }, [selectedRun, categoryFilter, searchApplied, minSizeFilter, itemsPage, itemsPageSize]);
+
+  // 切换顶部账号时立即重置批次选择与旧明细缓存
+  useEffect(() => {
+    if (prevAccountRef.current !== selectedAccountId) {
+      prevAccountRef.current = selectedAccountId;
+      setItemsPageState({ accountId: selectedAccountId, page: 1 });
+      setCategoryState({ accountId: selectedAccountId, category: "" });
+      setSelectedRunId("");
+      setItems([]);
+      setItemsTotal(0);
+    }
+  }, [selectedAccountId]);
 
   useEffect(() => {
     void loadRuns(false);
@@ -178,11 +230,13 @@ export function CompareTab({
     void refreshRef.current.loadItems();
   }, [stream.insightsVersion]);
 
-  // 打开抽屉初始化默认值并拉取已完成快照
+  // 仅在抽屉由关闭变为打开（false -> true）瞬间初始化默认值，避免后台 SSE 刷新 accounts 清空表单草稿
   useEffect(() => {
-    if (!createDrawerOpen) return;
-    const accId = selectedAccountId || accounts[0]?.id || "";
-    setFormAccountId(accId);
+    const justOpened = createDrawerOpen && !wasCreateDrawerOpenRef.current;
+    wasCreateDrawerOpenRef.current = createDrawerOpen;
+    if (!justOpened) return;
+    const { selectedAccountId: accId, accounts: accList } = drawerDefaultsRef.current;
+    setFormAccountId(accId || accList[0]?.id || "");
     setFormSyncJobId("");
     setFormLocalRoot("");
     setFormRemoteCid("0");
@@ -194,7 +248,7 @@ export function CompareTab({
     setMountProbeErr(null);
     setFormErrors({});
     setFormSubmitErr(null);
-  }, [createDrawerOpen, selectedAccountId, accounts]);
+  }, [createDrawerOpen]);
 
   useEffect(() => {
     if (!createDrawerOpen || !formAccountId) {
@@ -374,12 +428,12 @@ export function CompareTab({
         </AlertBanner>
       ) : null}
 
-      {runsLoading && runs.length === 0 ? (
+      {runsLoading && visibleRuns.length === 0 ? (
         <div className="deck-card flex items-center gap-2" role="status" aria-live="polite">
           <span className="deck-spinner" aria-hidden="true" />
           <span className="deck-text-muted">正在加载离线比对记录…</span>
         </div>
-      ) : runs.length === 0 ? (
+      ) : visibleRuns.length === 0 ? (
         <EmptyState
           icon={<IconCompare size={32} />}
           title="尚未执行本地 vs 云端离线比对"
@@ -410,7 +464,7 @@ export function CompareTab({
                     setItemsPage(1);
                   }}
                 >
-                  {runs.map((run) => (
+                  {visibleRuns.map((run) => (
                     <option key={run.id} value={run.id}>
                       {formatDateTime(run.started_at)} · {run.remote_path_display || "/"}（
                       {runStatusBadge(run.status).label}）
@@ -706,13 +760,21 @@ export function CompareTab({
                           </td>
                           <td>
                             {item.category === "conflict_sha1" && item.local_sha1 && item.remote_sha1 ? (
-                              <div className="flex flex-col gap-0.5 deck-small-text font-mono-code">
-                                <span>本地：{item.local_sha1.slice(0, 12)}…</span>
-                                <span>云端：{item.remote_sha1.slice(0, 12)}…</span>
+                              <div className="flex flex-col gap-1 deck-small-text font-mono-code">
+                                <div className="inline-flex items-center gap-1">
+                                  <span title={item.local_sha1}>本地：{item.local_sha1.slice(0, 12)}…</span>
+                                  <CopyButton value={item.local_sha1} label="复制本地 SHA-1" />
+                                </div>
+                                <div className="inline-flex items-center gap-1">
+                                  <span title={item.remote_sha1}>云端：{item.remote_sha1.slice(0, 12)}…</span>
+                                  <CopyButton value={item.remote_sha1} label="复制云端 SHA-1" />
+                                </div>
                               </div>
                             ) : primarySha1 ? (
                               <div className="inline-flex items-center gap-1">
-                                <span className="font-mono-code deck-small-text">{primarySha1.slice(0, 12)}…</span>
+                                <span className="font-mono-code deck-small-text" title={primarySha1}>
+                                  {primarySha1.slice(0, 12)}…
+                                </span>
                                 <CopyButton value={primarySha1} label="复制 SHA-1" />
                               </div>
                             ) : (

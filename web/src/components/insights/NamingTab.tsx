@@ -72,10 +72,13 @@ export function NamingTab({
   const [sourceTypeFilter, setSourceTypeFilter] = useState<"" | NamingSourceType>("");
   const [selectedRunId, setSelectedRunId] = useState("");
 
-  // 问题明细筛选与分页
+  // 问题明细筛选与分页（页码与当前账号绑定，切换顶部账号立即归零避免新账号请求越界空页）
   const [items, setItems] = useState<NamingAuditItem[]>([]);
   const [itemsTotal, setItemsTotal] = useState(0);
-  const [itemsPage, setItemsPage] = useState(1);
+  const [itemsPageState, setItemsPageState] = useState<{ accountId: string; page: number }>({
+    accountId: selectedAccountId,
+    page: 1,
+  });
   const [itemsPageSize, setItemsPageSize] = useState(20);
   const [severityFilter, setSeverityFilter] = useState<"" | "error" | "warning">("");
   const [ruleCodeFilter, setRuleCodeFilter] = useState("");
@@ -84,6 +87,12 @@ export function NamingTab({
   const [searchApplied, setSearchApplied] = useState("");
   const [itemsLoading, setItemsLoading] = useState(false);
   const [itemsError, setItemsError] = useState<string | null>(null);
+
+  const itemsPage = itemsPageState.accountId === selectedAccountId ? itemsPageState.page : 1;
+  const setItemsPage = useCallback(
+    (page: number) => setItemsPageState({ accountId: selectedAccountId, page }),
+    [selectedAccountId]
+  );
 
   // 修复脚本预览弹窗（严格仅限 local 体检）
   const [scriptModalOpen, setScriptModalOpen] = useState(false);
@@ -110,9 +119,26 @@ export function NamingTab({
   const [submitting, setSubmitting] = useState(false);
   const [dirPickerOpen, setDirPickerOpen] = useState(false);
 
+  const drawerDefaultsRef = useRef({ selectedAccountId, accounts });
+  drawerDefaultsRef.current = { selectedAccountId, accounts };
+  const wasCreateDrawerOpenRef = useRef(false);
+  const prevAccountRef = useRef(selectedAccountId);
+  const itemsReqSeqRef = useRef(0);
+
+  const visibleRuns = useMemo(
+    () => (selectedAccountId ? runs.filter((r) => !r.account_id || r.account_id === selectedAccountId) : runs),
+    [runs, selectedAccountId]
+  );
+
   const selectedRun = useMemo(
-    () => runs.find((r) => r.id === selectedRunId) ?? runs[0] ?? null,
-    [runs, selectedRunId]
+    () => visibleRuns.find((r) => r.id === selectedRunId) ?? visibleRuns[0] ?? null,
+    [visibleRuns, selectedRunId]
+  );
+
+  const isLocalRun = selectedRun?.source_type === "local";
+  const effectiveFixableFilter = isLocalRun ? fixableFilter : "";
+  const hasActiveFilters = Boolean(
+    severityFilter || ruleCodeFilter || effectiveFixableFilter || searchApplied
   );
 
   const loadRuns = useCallback(
@@ -145,30 +171,57 @@ export function NamingTab({
   );
 
   const loadItems = useCallback(async () => {
+    const seq = ++itemsReqSeqRef.current;
     if (!selectedRun) {
       setItems([]);
       setItemsTotal(0);
+      setItemsLoading(false);
       return;
     }
     setItemsLoading(true);
     setItemsError(null);
     try {
+      const fixableParam =
+        selectedRun.source_type === "local" && effectiveFixableFilter !== ""
+          ? effectiveFixableFilter === "true"
+          : undefined;
       const res = await api.listNamingAuditItems(selectedRun.id, {
         severity: severityFilter || undefined,
         rule_code: ruleCodeFilter || undefined,
-        fixable: fixableFilter === "" ? undefined : fixableFilter === "true",
+        fixable: fixableParam,
         search: searchApplied || undefined,
         page: itemsPage,
         page_size: itemsPageSize,
       });
+      if (itemsReqSeqRef.current !== seq) return;
       setItems(res.items ?? []);
       setItemsTotal(res.total ?? 0);
     } catch (err) {
+      if (itemsReqSeqRef.current !== seq) return;
       setItemsError(err instanceof Error ? err.message : "加载命名异常明细失败");
     } finally {
-      setItemsLoading(false);
+      if (itemsReqSeqRef.current === seq) {
+        setItemsLoading(false);
+      }
     }
-  }, [selectedRun, severityFilter, ruleCodeFilter, fixableFilter, searchApplied, itemsPage, itemsPageSize]);
+  }, [selectedRun, severityFilter, ruleCodeFilter, effectiveFixableFilter, searchApplied, itemsPage, itemsPageSize]);
+
+  // 当选中的批次变为非本地（云端快照）时自动清空隐藏的 fixable 筛选，防止静默筛空云端异常
+  useEffect(() => {
+    if (selectedRun && selectedRun.source_type !== "local" && fixableFilter !== "") {
+      setFixableFilter("");
+    }
+  }, [selectedRun, fixableFilter]);
+
+  // 切换顶部 115 账号时重置分页页码与隐藏筛选，防止新账号直接请求越界空页
+  useEffect(() => {
+    if (prevAccountRef.current !== selectedAccountId) {
+      prevAccountRef.current = selectedAccountId;
+      setItemsPageState({ accountId: selectedAccountId, page: 1 });
+      setFixableFilter("");
+      setSelectedRunId("");
+    }
+  }, [selectedAccountId]);
 
   useEffect(() => {
     void loadRuns(false);
@@ -187,10 +240,14 @@ export function NamingTab({
     void refreshRef.current.loadItems();
   }, [stream.insightsVersion]);
 
+  // 仅在抽屉由关闭变为打开（false -> true）瞬间初始化表单，避免后台 SSE 刷新 accounts 清空用户草稿
   useEffect(() => {
-    if (!createDrawerOpen) return;
+    const justOpened = createDrawerOpen && !wasCreateDrawerOpenRef.current;
+    wasCreateDrawerOpenRef.current = createDrawerOpen;
+    if (!justOpened) return;
+    const { selectedAccountId: accId, accounts: accList } = drawerDefaultsRef.current;
     setFormSourceType("local");
-    setFormAccountId(selectedAccountId || accounts[0]?.id || "");
+    setFormAccountId(accId || accList[0]?.id || "");
     setFormSyncJobId("");
     setFormLocalRoot("");
     setFormRemoteCid("0");
@@ -201,7 +258,7 @@ export function NamingTab({
     setMountProbeErr(null);
     setFormErrors({});
     setFormSubmitErr(null);
-  }, [createDrawerOpen, selectedAccountId, accounts]);
+  }, [createDrawerOpen]);
 
   useEffect(() => {
     if (!createDrawerOpen || formSourceType !== "remote_snapshot" || !formAccountId) {
@@ -345,8 +402,6 @@ export function NamingTab({
     }
   };
 
-  const isLocalRun = selectedRun?.source_type === "local";
-
   return (
     <section
       id="insights-panel-naming"
@@ -376,7 +431,11 @@ export function NamingTab({
             aria-label="按体检来源筛选"
             value={sourceTypeFilter}
             onChange={(e) => {
-              setSourceTypeFilter(e.target.value as "" | NamingSourceType);
+              const nextSrc = e.target.value as "" | NamingSourceType;
+              setSourceTypeFilter(nextSrc);
+              if (nextSrc === "remote_snapshot") {
+                setFixableFilter("");
+              }
               setItemsPage(1);
             }}
           >
@@ -385,17 +444,22 @@ export function NamingTab({
             <option value="remote_snapshot">云端快照体检</option>
           </select>
 
-          {runs.length > 0 && selectedRun ? (
+          {visibleRuns.length > 0 && selectedRun ? (
             <select
               className="deck-select deck-select-compact deck-select-auto min-w-[260px]"
               aria-label="选择命名体检批次"
               value={selectedRun.id}
               onChange={(e) => {
-                setSelectedRunId(e.target.value);
+                const nextId = e.target.value;
+                setSelectedRunId(nextId);
+                const nextRun = visibleRuns.find((r) => r.id === nextId);
+                if (nextRun && nextRun.source_type !== "local") {
+                  setFixableFilter("");
+                }
                 setItemsPage(1);
               }}
             >
-              {runs.map((run) => (
+              {visibleRuns.map((run) => (
                 <option key={run.id} value={run.id}>
                   {formatDateTime(run.started_at)} · {namingSourceTypeLabel(run.source_type)} · 发现{" "}
                   {run.issue_count} 项
@@ -406,12 +470,12 @@ export function NamingTab({
         </div>
       </div>
 
-      {runsLoading && runs.length === 0 ? (
+      {runsLoading && visibleRuns.length === 0 ? (
         <div className="deck-card flex items-center gap-2" role="status" aria-live="polite">
           <span className="deck-spinner" aria-hidden="true" />
           <span className="deck-text-muted">正在加载命名体检历史…</span>
         </div>
-      ) : runs.length === 0 ? (
+      ) : visibleRuns.length === 0 ? (
         <EmptyState
           icon={<IconFileText size={32} />}
           title="尚未执行 115 命名兼容性深度体检"
@@ -623,7 +687,7 @@ export function NamingTab({
                 <span>查询</span>
               </Button>
 
-              {severityFilter || ruleCodeFilter || fixableFilter || searchApplied ? (
+              {hasActiveFilters ? (
                 <Button
                   variant="ghost"
                   compact
@@ -666,19 +730,19 @@ export function NamingTab({
             <EmptyState
               icon={<IconShield size={32} />}
               title={
-                severityFilter || ruleCodeFilter || fixableFilter || searchApplied
+                hasActiveFilters
                   ? "当前筛选条件下无匹配命名异常"
                   : selectedRun.issue_count === 0
                     ? "未检出命名兼容性异常"
                     : "正在体检或暂无明细"
               }
               description={
-                severityFilter || ruleCodeFilter || fixableFilter || searchApplied
+                hasActiveFilters
                   ? "可清除筛选条件查看全部命名异常项。"
                   : "所有已扫描的目录和文件名均符合 115 与跨平台命名兼容规范。"
               }
               action={
-                severityFilter || ruleCodeFilter || fixableFilter || searchApplied ? (
+                hasActiveFilters ? (
                   <Button
                     variant="secondary"
                     onClick={() => {
