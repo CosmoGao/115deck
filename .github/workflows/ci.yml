@@ -1,0 +1,131 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Validate, Lint, License & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Setup Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Validate Frontend Standard v1.0.0
+        run: |
+          (cd docs/frontend-standard && sha256sum -c MANIFEST.sha256)
+          python3 docs/frontend-standard/validate.py
+
+      - name: Public Repository Hygiene Scan
+        run: bash scripts/check-hygiene.sh
+
+      - name: Frontend Install, Typecheck & Build
+        working-directory: web
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+
+      - name: License Whitelist Gate (Go + npm)
+        run: |
+          go mod download
+          bash scripts/check-licenses.sh
+
+      - name: Go Vet & Race Tests
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Build Embedded Single Binary
+        run: go build -o /tmp/115deck ./cmd/115deck
+
+  docker:
+    name: Single-Container Build & Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Docker Image
+        run: docker build -t 115deck:ci .
+
+      - name: Non-Root Cold Start & Flock Smoke Test
+        run: |
+          set -euo pipefail
+          DATA_DIR="$(mktemp -d)"
+          trap 'docker rm -f 115deck-ci-primary >/dev/null 2>&1 || true; rm -rf "$DATA_DIR"' EXIT
+          chmod 0777 "$DATA_DIR"
+
+          docker run -d --name 115deck-ci-primary \
+            --user 10001:10001 \
+            -p 127.0.0.1:18115:8115 \
+            -v "$DATA_DIR:/data" \
+            -e DECK_ALLOW_INSECURE_HTTP=true \
+            115deck:ci
+
+          READY=0
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18115/api/v1/health | grep -q '"status":"ok"'; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$READY" -ne 1 ]; then
+            docker logs 115deck-ci-primary || true
+            echo "ERROR: container did not become healthy in time" >&2
+            exit 1
+          fi
+
+          # 验证以非 root 用户 10001:10001 运行且内置 healthcheck 正常
+          test "$(docker exec 115deck-ci-primary id -u)" = "10001"
+          test "$(docker exec 115deck-ci-primary id -g)" = "10001"
+          docker exec 115deck-ci-primary /usr/local/bin/115deck healthcheck
+
+          # 验证健康检查、嵌入式前端托管与未鉴权 401
+          curl -fsS http://127.0.0.1:18115/api/v1/health | grep -q '"journal_mode":"wal"'
+          curl -fsS http://127.0.0.1:18115/api/v1/health | grep -q '"held":true'
+          curl -fsS http://127.0.0.1:18115/ | grep -q '115Deck'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18115/api/v1/capabilities)" = "401"
+
+          # 验证 .master.key 自动创建且权限 0600
+          test "$(stat -c '%a' "$DATA_DIR/.master.key")" = "600"
+
+          # 同 /data 启动第二个实例必须被 flock 拒绝并以非零状态退出
+          set +e
+          SECOND_OUT="$(docker run --rm --user 10001:10001 -v "$DATA_DIR:/data" 115deck:ci 2>&1)"
+          SECOND_RC=$?
+          set -e
+          echo "Second instance rc=$SECOND_RC output=$SECOND_OUT"
+          test "$SECOND_RC" -ne 0
+          echo "$SECOND_OUT" | grep -qi "already locked"
+          echo "Container non-root cold start & flock test PASSED."

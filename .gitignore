@@ -1,0 +1,37 @@
+# Binaries & build outputs
+/115deck
+/bin/
+/dist/
+*.exe
+*.out
+*.test
+coverage.out
+
+# Runtime local data (never commit)
+/data/
+*.db
+*.db-wal
+*.db-shm
+*.lock
+.master.key
+auth_state.*.enc
+auth_state.*.enc.tmp
+
+# Frontend build & dependencies
+web/node_modules/
+web/dist/*
+!web/dist/.gitkeep
+web/.vite/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
