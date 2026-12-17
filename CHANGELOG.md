@@ -4,6 +4,41 @@ All notable changes to **115Deck** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+**v0.2 — Library Governance (`Insights`: Zero-Download Metadata Audit & Storage Insights)** implemented on `main` with **zero new Go or npm dependencies** and 100% forward-compatible database upgrade from `v0.1.0`.
+
+### Added
+
+#### Protocol Extension, Architecture Archive & `002_insights.sql` Forward Migration
+- Archived v0.2 architecture baseline (`docs/design-v0.2.md`) and cloud tree snapshot protocol spike report (`docs/protocol-spike-v0.2.md`).
+- Extended `internal/provider` with optional `DirTreeExporter` interface (`StartExportDir` / `PollExportDir`), `ErrUnsupportedCapability`, `MaxListDirLimit` (`<= 1150`) clamping across OpenAPI and Cookie `ListDir`, pure-Go Cookie `export_dir` UTF-16LE/UTF-16BE/UTF-8 directory tree parser (`internal/provider/cookie/export_dir.go`), and precise `Router.Capabilities().ExportDir` reporting with single-call read-only routing and `internal/risk` enforcement.
+- Added forward-only lossless SQLite migration `internal/db/migrations/002_insights.sql` (without modifying `001_init.sql`): extends `remote_tree_cache` with default-empty `snapshot_id` and `rel_path` columns + indexes, and introduces `tree_snapshots`, `tree_snapshot_queue`, `compare_runs`, `compare_items`, `naming_audit_runs`, `naming_audit_items`, `patrol_schedules`, and `patrol_runs`.
+- Added `module.CapInsights` capability constant and `insights_patrol` notification subscription (`internal/modules/notify`) consuming `insights.patrol_completed` and `insights.patrol_failed` for Feishu and Webhook channels.
+
+#### Cloud Metadata Snapshots, Offline Diff, Naming Deep Audit & Storage Insights Engines
+- **Cloud Metadata Snapshot Engine** (`internal/insights/snapshot`): dual-strategy (`auto` / `export_dir` / `paged_bfs`) tree metadata collector defaulting to low-risk persisted-queue paged BFS (zero cloud writes/deletes, complete `sha1`/`size`/`updated_at`), O(1) resumable checkpoint queue (`tree_snapshot_queue`), orphan cleanup on full completion, cancel / risk-pause / restart recovery, and throttled SSE events (`insights.snapshot_progress`, `insights.snapshot_updated`).
+- **Local `:ro` vs. Cloud Offline Compare Engine** (`internal/insights/compare`): zero-network 5-way classifier (`matched`, `local_only`, `remote_only`, `conflict_sha1`, `moved_or_renamed`), on-demand single-pass SHA-1 reusing `local_file_index`, paginated item filtering, and redacted JSON / CSV report export with CSV formula-injection neutralization.
+- **115 Naming Compatibility Deep Audit & Safe POSIX Fix Script** (`internal/insights/naming`): dual-source (`local` `:ro` & `remote_snapshot`) 5-category rule engine (leading/trailing spaces & sibling collisions, `> 255` UTF-8 bytes / 8.3 short-name / `> 4096`-byte path, control characters, cross-platform illegal characters / trailing dot / Windows reserved names, case-insensitive sibling collisions) and deterministic deepest-first POSIX `/bin/sh` fix script preview/download (`local` audits only, `DRY_RUN=1` default, POSIX single-quote escaping, `mv -n --` no-overwrite guards, no hardcoded host paths).
+- **Offline Cloud SHA-1 Deduplication & Storage Analytics** (`internal/insights/storage`): strictly zero-network, read-only queries over `remote_tree_cache` for overview metrics, SHA-1 duplicate groups and reclaimable byte totals, recursive Top-N directory rollups with `parent_cid` drill-down, 7 file categories & Top-N extension distribution, and 6-tier hot/warm/cool/cold/archive/unknown mtime temperature buckets.
+
+#### Insights `DeckModule`, Scheduled Patrols, REST/SSE API & WebUI
+- Registered `insights` `DeckModule` (`internal/modules/insights`, version `0.2.0`, capabilities `["insights", "export_dir"]`) with complete `/api/v1/modules/insights/*` REST endpoints, Cron scheduled 5-step patrol orchestrator (`robfig/cron/v3`), startup recovery, graceful shutdown drain, and updated `docs/api.md` contract.
+- Built the embedded WebUI **Insights (`/insights`)** page (`web/src/pages/InsightsPage.tsx` and `web/src/components/insights/{Snapshots,Compare,Naming,Storage,Patrols}Tab.tsx`) dynamically discovered via `/api/v1/capabilities`, plus a Dashboard governance summary card, SSE live updates, and Settings `insights_patrol` notification subscription — strictly compliant with `Frontend Standard v1.0.0`.
+
+#### Upgrade Compatibility, E2E Smoke & Documentation
+- Added `scripts/seed_v01_fixture.go`, strengthened `internal/db` and `internal/server` `v0.1 -> v0.2` forward-upgrade regression tests, extended `scripts/smoke-e2e.sh` across full v0.2 `insights` flows and `v0.1 -> v0.2` upgrade verification (including recursive source-directory zero-write assertions), and added a non-root single-container `v0.1 -> v0.2` upgrade compatibility smoke step in `.github/workflows/ci.yml`.
+- Synchronized `README.md`, `README.zh-CN.md`, `AGENTS.md`, `docs/design.md`, `docs/api.md`, and `THIRD_PARTY_NOTICES.md`.
+
+### Changed
+- Expanded `GET /api/v1/diagnostics/export` (`internal/server/diagnostics_handler.go`) to include sanitized `insights` summaries (`recent_snapshots`, `patrol_schedules`, `recent_patrol_runs`, `recent_compare_runs`, `recent_naming_audits`) while scrubbing `local_root` paths across `sync_jobs`, `compare_runs`, `naming_audit_runs`, and `patrol_schedules`.
+- Updated `GET /api/v1/capabilities` to expose registered `insights` module metadata alongside `notify` and `sync`.
+
+### Security
+- Enforced strict **Cloud Read-Only Audit** guarantees across `v0.2`: zero endpoints, protocol methods, or UI controls to delete, move, overwrite, or rename cloud files; `remote_snapshot` naming audits strictly reject fix-script export (`400 fix_script_local_only`).
+- Enforced strict **Source `:ro` Zero-Write** guarantees across offline compare and local naming audits, verified with recursive host-directory integrity checks in E2E smoke tests.
+- Enforced strict **Redaction & Zero-Leakage** across compare JSON/CSV exports (stripping host `local_root` and neutralizing CSV formulas), POSIX fix scripts (parameterized `--root`, never embedding host paths), `insights_patrol` alerts (whitelist aggregate counters only), and diagnostic exports.
+
 ## [0.1.0] - 2026-12-17
 
 Initial **v0.1 MVP** release of **115Deck**, a self-hosted, single-container (`Apache-2.0`) 115 Cloud Drive workbench for personal servers and home NAS deployments.

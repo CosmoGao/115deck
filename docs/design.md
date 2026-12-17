@@ -1,6 +1,6 @@
 # 115Deck 技术架构设计方案
 
-> 状态：**已确认基线**（开源协议：`Apache-2.0`）
+> 状态：**已确认基线**（开源协议：`Apache-2.0` · 当前已落地 `v0.1` MVP 与 `v0.2` 盘库治理；v0.2 详细架构见 [`docs/design-v0.2.md`](design-v0.2.md)，v0.2 协议核验见 [`docs/protocol-spike-v0.2.md`](protocol-spike-v0.2.md)）
 
 ## 摘要与已确认架构决策（D1–D5）
 
@@ -27,7 +27,7 @@
 | **开源合规** | 公开仓库固定 `Apache-2.0`，绝不引入 GPL/AGPL/LGPL/SSPL/EUPL 依赖，严禁拷贝上游未明确授权源码 | CI 依赖许可证白名单门禁（`scripts/check-licenses.sh`） |
 | **公开净空** | 严禁提交私网 IP/内部域名、NAS 真实路径/隐私文件名、Cookie/Token/密钥/第三方公共 `AppID`、本机绝对路径 | CI 公开仓净空门禁（`scripts/check-hygiene.sh`）与测试夹具隔离 |
 | **源盘零写入** | 本地同步源目录一律只读挂载（`:ro`），应用层绝不修改或删除源文件 | 同步模块零本地写/删调用；通过只读方式探测挂载态，可写时 UI 醒目告警 |
-| **云端只增不删** | 同步模块绝不删除、覆盖或静默重命名 115 已有文件 | 数据库与代码层仅允许 `skip_and_record` 冲突策略；同名异 SHA-1 写入冲突队列待人工裁决 |
+| **云端只增不删与只读审计** | 同步模块绝不删除、覆盖或静默重命名 115 已有文件；v0.2 盘库治理坚持云端只读审计，严禁暴露任何云端删除、移动、覆盖或重命名接口与按钮 | 数据库与代码层仅允许 `skip_and_record` 冲突策略；同名异 SHA-1 写入冲突队列待人工裁决；`internal/insights/storage` 不依赖 `CloudProvider` |
 | **原生传输** | 源文件直看、不加密分块、**必须走 115 原生 SHA-1 秒传（含 `>= 1 MiB` 二次范围校验）+ 阿里云 OSS v2 分片续传**，不走 WebDAV 中转 | 协议层直连 115 上传初始化接口 + 自研统一流式哈希与 OSS v2 分片回调引擎 |
 | **令牌与风控** | OpenAPI `refresh_token` 为一次性滚动令牌，绝不可并发刷新或丢失新值；严控调用频率避免触发 115 限流封控 | 单进程 `flock` + 账号级内存互斥锁 + SQLite 事务原子回写与应急文件双写；全局单账号限流与熔断退避 |
 
@@ -37,7 +37,7 @@
 
 ### 2.1 技术栈基线（Go 1.24 + SQLite + React 19 / TS）
 
-- **单二进制与零许可争议**：Go 1.24 静态构建（`CGO_ENABLED=0`）并内嵌 `web/dist` 前端静态资源，全链路依赖采用 `Apache-2.0` / `MIT` / `BSD` / `ISC` 宽松许可组件（如 `github.com/go-chi/chi/v5`、`modernc.org/sqlite`、`golang.org/x/crypto`、`OpenListTeam/115-sdk-go`、`alibabacloud-oss-go-sdk-v2` 等）。
+- **单二进制与零许可争议**：Go 1.24 静态构建（`CGO_ENABLED=0`）并内嵌 `web/dist` 前端静态资源，全链路依赖采用 `Apache-2.0` / `MIT` / `BSD` / `ISC` 宽松许可组件（如 `github.com/go-chi/chi/v5`、`modernc.org/sqlite`、`golang.org/x/crypto`、`github.com/robfig/cron/v3`、`filippo.io/nistec`、`alibabacloud-oss-go-sdk-v2` 等；协议层采用自研纯 Go 适配器，零外部 115 SDK 许可风险，且 v0.2 全程零新增第三方依赖）。
 - **天然适配家庭 NAS**：容器镜像精简轻量、常驻内存低，流式 SHA-1 计算、字节区间校验与限速 OSS 分片上传具备极低 CPU/内存开销。
 - **单进程令牌并发安全**：单二进制单进程配合进程级 `flock` 与账号级 `sync.Mutex`，从根本上杜绝多 worker 并发刷新导致一次性 `refresh_token` 作废。
 - **未来演进统一**：同一 Go 二进制天然支持在 `v0.3` 扩展为 Server + CLI + MCP Server 一体化交付形态。
@@ -122,8 +122,8 @@ flowchart TB
 ### 增值模块扩展点（`DeckModule` 契约）
 
 系统不引入高运维复杂度的动态 `.so` 或外部进程插件，而是在 Go 内部采用 **强类型模块注册契约**（`internal/module`）：
-- 每个功能域独立成包（`internal/modules/sync`、`notify`、`audit`、`dedup`、`download`、`offline`），实现统一接口：
-  - `Meta() ModuleMeta`：声明模块 ID、名称、版本、启用状态，以及所需/提供的能力集（如 `upload`、`export_dir`、`download_url`、`offline_task`、`notify`）。
+- 每个功能域独立成包（已落地 `internal/modules/sync`、`notify`、`insights`，`v0.3` 规划 `download`、`offline`），实现统一接口：
+  - `Meta() ModuleMeta`：声明模块 ID、名称、版本、启用状态，以及所需/提供的能力集（如 `upload`、`notify`、`insights`、`export_dir`，以及 `v0.3` 预留的 `download_url`、`offline_task`）。
   - `RegisterRoutes(r chi.Router)`：挂载独立命名空间 `/api/v1/modules/<id>/*`。
 - 前端按后端 `GET /api/v1/capabilities` 返回的已启用模块与能力清单动态渲染导航与功能入口，不出现空壳或死菜单。
 
@@ -193,7 +193,7 @@ stateDiagram-v2
 | 创建目录 | 支持 | 支持 | v0.1 |
 | 上传初始化（秒传 + `>= 1 MiB` 二次区间 SHA-1 校验） | 支持（`/open/upload/init`） | 支持（`uplb/4.0/initupload.php`） | v0.1 |
 | 获取上传 STS 凭证与断点续传凭证 | 支持（`/open/upload/get_token`、`/resume`） | 支持（初始化返回 OSS STS + Callback） | v0.1 |
-| 目录树批量导出（`export_dir` 离线树快照） | 不支持 / 受限 | 原生支持 | v0.2 |
+| 目录树批量导出（`export_dir` 离线树快照） | 不支持（`Capabilities.ExportDir=false`） | 支持 `DirTreeExporter` 原生导出；因原生导出缺 SHA-1/体积且会在云端写临时 `.txt`，快照引擎默认走低风控持久化队列分页 BFS（云端零写入），显式 `export_dir` 缺元数据时自动回退（详见 `docs/protocol-spike-v0.2.md`） | v0.2（已落地） |
 | 获取文件直链下载 URL | 支持（`/open/ufile/downurl`） | 支持（`proapi` ECDH 直链） | v0.3 |
 | 离线下载任务提交与查询 | 支持（`/open/offline/*`） | 支持 | v0.3 |
 
@@ -267,7 +267,7 @@ sequenceDiagram
 
 ### 4.4 SQLite 数据模型设计（WAL + 前向迁移）
 
-采用无 CGO 的 `modernc.org/sqlite`，强制开启 `PRAGMA journal_mode = WAL`、`PRAGMA foreign_keys = ON`、`PRAGMA busy_timeout = 5000`、`PRAGMA synchronous = FULL`；数据库结构严格遵循编号前向迁移契约（`internal/db/migrations/001_init.sql` 起步）。
+采用无 CGO 的 `modernc.org/sqlite`，强制开启 `PRAGMA journal_mode = WAL`、`PRAGMA foreign_keys = ON`、`PRAGMA busy_timeout = 5000`、`PRAGMA synchronous = FULL`；数据库结构严格遵循编号前向迁移契约（`internal/db/migrations/001_init.sql` 起步，`v0.2` 新增无损前向迁移 `internal/db/migrations/002_insights.sql`，完整 v0.2 表结构与索引见 [`docs/design-v0.2.md`](design-v0.2.md)）。
 
 ```mermaid
 erDiagram
@@ -385,7 +385,7 @@ erDiagram
 | **同步备份（Sync）** | `v0.1` | 任务列表与新建/编辑抽屉（`:ro` 状态检测、115 目标目录选择器、Cron、并发/间隔/限速/排除规则）、批次历史与实时队列、冲突与命名异常面板（无覆盖远端操作） |
 | **连接与凭证（Connections）** | `v0.1` | 115 账号管理、OpenAPI 自配 `AppID` + PKCE 扫码授权弹窗、独立端 Cookie 扫码弹窗与应急导入、双模路由与降级开关 |
 | **通知与设置（Settings）** | `v0.1` | 飞书/通用 Webhook 渠道配置与测试发送、全局风控阈值、管理员密码与主题持久化、脱敏诊断日志导出 |
-| **盘库与治理（Insights）** | `v0.2` | 离线元数据全量比对、命名兼容深度体检、云端 SHA-1 查重与目录空间洞察 |
+| **盘库与治理（Insights）** | `v0.2`（已落地） | 五大子视图：云端元数据快照（断点续扫与 SSE 实时进度）、本地 vs 云端离线树比对与脱敏 JSON/CSV 导出、115 命名深度体检与安全 POSIX 修复脚本预览/下载、云端 SHA-1 查重与目录/类型/冷热洞察、定时巡检计划与执行历史（详见 `docs/design-v0.2.md`） |
 | **下载与离线（Tasks）** | `v0.3` | SHA-1 校验断点下载队列、115 离线下载编排、CLI / MCP API Key 配置 |
 
 ---
@@ -408,9 +408,9 @@ erDiagram
 
 | 版本 | 核心主题 | 交付范围 | 明确边界 |
 | --- | --- | --- | --- |
-| **v0.1（MVP）** | 稳固底座 + 低风控同步闭环 | Go+SQLite+React 单容器底座；双模认证守护；原生 SHA-1 秒传 + OSS v2 分片续传；单向只读同步、冲突记录与命名预检；飞书/Webhook 告警；合规 WebUI | 不做离线全量比对与查重；不做下载与离线任务；不做云端删改覆盖；不做 CLI/MCP；不做 WebDAV/FUSE |
-| **v0.2（盘库治理）** | 零流量元数据审计与空间洞察 | `remote_tree_cache` 全量快照、本地 vs 云端离线树比对与 SHA-1 精检、命名兼容体检与修复建议导出、云端查重与容量分布 | 默认云端只读审计，不静默删除云端文件 |
-| **v0.3（双向与开放）** | 校验补全下载、离线编排与 Agent 化 | SHA-1 校验断点下载（独立 `/downloads` 卷）、离线下载编排、同二进制 CLI / 分级 API Key / MCP Server | 不做公网 SaaS 多租户运营 |
+| **v0.1（MVP）** | 稳固底座 + 低风控同步闭环 | Go+SQLite+React 单容器底座；双模认证守护；原生 SHA-1 秒传 + OSS v2 分片续传；单向只读同步、冲突记录与命名预检；飞书/Webhook 告警；合规 WebUI（**已落地发布 `v0.1.0`**） | 不做离线全量比对与查重；不做下载与离线任务；不做云端删改覆盖；不做 CLI/MCP；不做 WebDAV/FUSE |
+| **v0.2（盘库治理）** | 零流量元数据审计与空间洞察 | `002_insights.sql` 无损前向迁移、`remote_tree_cache` 断点续扫快照、本地 vs 云端五分类离线比对与脱敏 JSON/CSV 导出、5 大类命名深度体检与默认 `--dry-run` POSIX 修复脚本、云端 SHA-1 查重与目录/类别/冷热洞察、Cron 定时巡检与脱敏通知、`Insights` WebUI 全功能页面（**已在 `main` 落地，详见 [`docs/design-v0.2.md`](design-v0.2.md) 与 [`docs/protocol-spike-v0.2.md`](protocol-spike-v0.2.md)**） | 坚持云端只读审计与源盘 `:ro` 零写入，绝不删除/移动/覆盖云端文件；不进入 v0.3 范围 |
+| **v0.3（双向与开放）** | 校验补全下载、离线编排与 Agent 化 | SHA-1 校验断点下载（独立 `/downloads` 卷）、离线下载编排、同二进制 CLI / 分级 API Key / MCP Server（规划中） | 不做公网 SaaS 多租户运营 |
 
 ### 5.2 MVP（v0.1）分阶段实施路径
 
@@ -422,6 +422,18 @@ erDiagram
 | **Stage 3** | **T4：同步调度引擎、告警与 API/SSE** | `:ro` 只读扫描、默认排除规则、大文件优先排队、同名冲突零覆盖、命名预检、Cron 与重启恢复、飞书/Webhook 脱敏告警、完整 REST API 与 SSE |
 | **Stage 4** | **T5：MVP WebUI 全功能页面** | 严格遵循 `Frontend Standard v1.0.0` 的登录/总览/同步/连接/设置页面及多视口浅深双主题与键盘验收 |
 | **Stage 4** | **T6：端到端联调、安全审计与部署文档** | 中英文 `README`、QNAP Portainer Compose 模板、`THIRD_PARTY_NOTICES.md`、`CHANGELOG.md`、公开仓净空审计与单容器冷启动冒烟验收 |
+
+### 5.3 v0.2（盘库治理）已落地实施概要
+
+v0.2 详细技术架构与协议核验结论分别归档于 [`docs/design-v0.2.md`](design-v0.2.md) 与 [`docs/protocol-spike-v0.2.md`](protocol-spike-v0.2.md)，核心交付分为 5 个阶段并已完整合入 `main`：
+
+| 阶段 | 模块与交付物 | 关键落点 |
+| --- | --- | --- |
+| **协议与迁移底座** | `DirTreeExporter`、`002_insights.sql`、`CapInsights`、`insights_patrol` | 零新增第三方依赖；`001_init.sql` → `002_insights.sql` 无损前向升级；Cookie `export_dir` 解析与风控守卫联动 |
+| **快照与离线比对** | `internal/insights/snapshot`、`internal/insights/compare` | `tree_snapshot_queue` O(1) 持久化断点续扫 + SSE 进度；本地 `:ro` vs 云端五分类离线比对 + 脱敏 JSON/CSV 导出 |
+| **命名体检与空间洞察** | `internal/insights/naming`、`internal/insights/storage` | 5 大类命名深度体检 + 本地默认 `--dry-run` POSIX 修复脚本；纯离线 SHA-1 查重、目录 Top-N 下钻、7 大类别与 6 档冷热分布 |
+| **模块装配与定时巡检** | `internal/modules/insights`、`/api/v1/modules/insights/*`、脱敏诊断扩展 | `insights` `DeckModule` 注册、Cron 定时五步巡检与重启自愈、飞书/Webhook 脱敏摘要告警、`docs/api.md` 契约 |
+| **WebUI 与升级验收** | `web/src/pages/InsightsPage.tsx`、`web/src/components/insights/*`、`scripts/smoke-e2e.sh` | 遵循 `Frontend Standard v1.0.0` 的盘库与治理 5 子视图 + `v0.1 → v0.2` 数据库升级兼容单容器冒烟与全仓合规审计 |
 
 ---
 

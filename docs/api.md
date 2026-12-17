@@ -349,7 +349,7 @@ data: {"id":"42","type":"sync.transfer_progress","timestamp":"2026-12-17T08:00:0
     - 未登录统一由外层会话中间件返回 `401`（`unauthorized`）；
     - 115 上游认证失效返回 `409`（`code: "upstream_auth_expired"`），**严禁返回 `401`**；
     - 115 风控熔断或限流返回 `429`（`code: "risk_circuit_open"` 或 `"upstream_rate_limited"`）；
-    - 并发任务冲突或状态冲突返回 `409`（`snapshot_already_running`、`patrol_already_running`、`snapshot_not_running`、`snapshot_not_resumable`、`compare_not_running`、`naming_audit_not_completed`）；
+    - 并发任务冲突、通道策略限制或状态冲突返回 `409`（`channel_not_configured`、`fallback_disabled`、`snapshot_already_running`、`patrol_already_running`、`snapshot_not_running`、`snapshot_not_resumable`、`compare_not_running`、`naming_audit_not_completed`）；
     - 参数非法或不支持操作返回 `400`（`bad_request`、`invalid_input`、`fix_script_local_only`）；资源不存在返回 `404`（`not_found`）。
 
 ### 8.1 盘库总览摘要
@@ -377,7 +377,7 @@ data: {"id":"42","type":"sync.transfer_progress","timestamp":"2026-12-17T08:00:0
 
 | 方法与路径 | 说明 | 请求体 / 查询参数 | 响应 |
 | --- | --- | --- | --- |
-| `GET /api/v1/modules/insights/compares` | 查询离线比对历史批次（按 `started_at DESC` 排序） | `?account_id=&status=&limit=50&offset=0` | `200`: `{ "items": [CompareRun] }` |
+| `GET /api/v1/modules/insights/compares` | 查询离线比对历史批次（按 `started_at DESC` 排序） | `?account_id=&status=&limit=50&offset=0`（亦兼容 `page` / `page_size`） | `200`: `{ "items": [CompareRun] }` |
 | `POST /api/v1/modules/insights/compares` | 异步启动本地 `:ro` 源目录与 `remote_tree_cache` 零流量离线比对（可传 `sync_job_id` 自动继承路径与排除规则） | `{ "account_id", "snapshot_id"?: "", "sync_job_id"?: "", "local_root"?: "", "remote_cid"?: "0", "remote_path_display"?: "/", "verify_sha1"?: true, "exclude_rules"?: [] }` | `202`: `{ "run": CompareRun }` |
 | `GET /api/v1/modules/insights/compares/{id}` | 获取单个离线比对批次及五分类汇总计数/字节统计 | 无 | `200`: `{ "run": CompareRun }` |
 | `GET /api/v1/modules/insights/compares/{id}/items` | 分页筛选五分类比对明细 | `?category=matched\|local_only\|remote_only\|conflict_sha1\|moved_or_renamed&search=&min_size=0&page=1&page_size=50` | `200`: `{ "items": [CompareItem], "total", "page", "page_size" }` |
@@ -390,7 +390,7 @@ data: {"id":"42","type":"sync.transfer_progress","timestamp":"2026-12-17T08:00:0
 
 | 方法与路径 | 说明 | 请求体 / 查询参数 | 响应 |
 | --- | --- | --- | --- |
-| `GET /api/v1/modules/insights/naming/audits` | 查询命名深度体检批次历史 | `?account_id=&source_type=local\|remote_snapshot&status=&limit=50&offset=0` | `200`: `{ "items": [NamingAuditRun] }` |
+| `GET /api/v1/modules/insights/naming/audits` | 查询命名深度体检批次历史 | `?account_id=&source_type=local\|remote_snapshot&status=&limit=50&offset=0`（亦兼容 `page` / `page_size`） | `200`: `{ "items": [NamingAuditRun] }` |
 | `POST /api/v1/modules/insights/naming/audits` | 异步发起本地 `:ro` 源目录或云端快照命名深度体检（5 大类规则） | `{ "source_type": "local\|remote_snapshot", "account_id"?: "", "snapshot_id"?: "", "sync_job_id"?: "", "local_root"?: "", "remote_cid"?: "0", "remote_path_display"?: "/", "exclude_rules"?: [] }` | `202`: `{ "run": NamingAuditRun }` |
 | `GET /api/v1/modules/insights/naming/audits/{id}` | 获取单个命名体检批次详情及汇总统计 | 无 | `200`: `{ "run": NamingAuditRun }` |
 | `GET /api/v1/modules/insights/naming/audits/{id}/items` | 分页筛选命名异常明细与修复建议 | `?severity=error\|warning&rule_code=&fixable=true\|false&search=&page=1&page_size=50` | `200`: `{ "items": [NamingAuditItem], "total", "page", "page_size" }` |
