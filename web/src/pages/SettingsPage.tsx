@@ -536,7 +536,7 @@ export function SettingsPage({
             <EmptyState
               icon={<IconBell size={32} />}
               title="尚未配置通知告警渠道"
-              description="支持飞书自定义机器人（含 v2 HMAC-SHA256 加签）与通用 Webhook，在凭据过期、风控熔断或同步冲突时自动发送脱敏告警。"
+              description="支持飞书自定义机器人（含 v2 HMAC-SHA256 加签）与通用 Webhook，在凭据过期、风控熔断、同步冲突或定时盘库巡检时自动发送脱敏告警。"
               action={
                 <Button variant="primary" onClick={openNewChannelDrawer}>
                   <IconPlus size={16} />
@@ -963,8 +963,8 @@ export function SettingsPage({
               <ul className="m-0 pl-5 flex flex-col gap-1 deck-text-muted">
                 <li>服务版本、构建信息与 SQLite WAL / PRAGMA 状态</li>
                 <li>已启用模块列表与全局风控参数</li>
-                <li>账号连接状态机摘要与同步任务策略参数</li>
-                <li>最近 50 条执行批次与最近 200 条脱敏审计事件</li>
+                <li>账号连接状态机摘要、同步任务策略与盘库治理脱敏汇总</li>
+                <li>最近 50 条同步批次、最近 20 条盘库巡检与最近 200 条脱敏审计事件</li>
               </ul>
             </div>
             <div>

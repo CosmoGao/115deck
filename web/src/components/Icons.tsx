@@ -300,3 +300,83 @@ export function IconKey(props: IconProps) {
     </BaseIcon>
   );
 }
+
+export function IconInsights(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <ellipse cx="11" cy="5.5" rx="7" ry="2.5" />
+      <path d="M4 5.5v5c0 1.38 3.13 2.5 7 2.5 1.15 0 2.24-.1 3.2-.28" />
+      <path d="M4 10.5v5c0 1.38 3.13 2.5 7 2.5" />
+      <path d="M18 5.5v4.5" />
+      <circle cx="16.5" cy="16.5" r="3.5" />
+      <path d="m21 21-1.9-1.9" />
+    </BaseIcon>
+  );
+}
+
+export function IconTerminal(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <polyline points="7 9 10 12 7 15" />
+      <line x1="12.5" y1="15" x2="17" y2="15" />
+    </BaseIcon>
+  );
+}
+
+export function IconFilter(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <polygon points="3 5 21 5 14 13 14 19 10 21 10 13 3 5" />
+    </BaseIcon>
+  );
+}
+
+export function IconClock(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <circle cx="12" cy="12" r="9" />
+      <polyline points="12 7 12 12 15.5 14" />
+    </BaseIcon>
+  );
+}
+
+export function IconChevronDown(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <polyline points="6 9 12 15 18 9" />
+    </BaseIcon>
+  );
+}
+
+export function IconDatabase(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <ellipse cx="12" cy="5" rx="8" ry="3" />
+      <path d="M4 5v14c0 1.66 3.58 3 8 3s8-1.34 8-3V5" />
+      <path d="M4 12c0 1.66 3.58 3 8 3s8-1.34 8-3" />
+    </BaseIcon>
+  );
+}
+
+export function IconCompare(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <rect x="3" y="4" width="7" height="16" rx="1.5" />
+      <rect x="14" y="4" width="7" height="16" rx="1.5" />
+      <path d="M10 9h4" />
+      <path d="M10 15h4" />
+    </BaseIcon>
+  );
+}
+
+export function IconFileText(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z" />
+      <polyline points="14 3 14 8 19 8" />
+      <line x1="9" y1="13" x2="15" y2="13" />
+      <line x1="9" y1="17" x2="13" y2="17" />
+    </BaseIcon>
+  );
+}

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, type AccountView, type HealthResponse, type SyncSummary } from "../api";
-import { IconLink, IconRefresh, IconShield, IconSync } from "../components/Icons";
+import { api, type AccountView, type HealthResponse, type InsightsSummary, type SyncSummary } from "../api";
+import { IconInsights, IconLink, IconRefresh, IconShield, IconSync } from "../components/Icons";
 import { useToast } from "../components/Toast";
 import { AlertBanner, Badge, Button, EmptyState, ProgressBar } from "../components/ui";
 import type { AppRoute } from "../router";
@@ -15,15 +15,19 @@ import {
   formatPercent,
   formatRoutingMode,
   formatSpeed,
+  runStatusBadge,
+  snapshotStrategyLabel,
 } from "../utils/format";
 
 export function DashboardPage({
   health,
   syncEnabled,
+  insightsEnabled,
   onNavigate,
 }: {
   health: HealthResponse | null;
   syncEnabled: boolean;
+  insightsEnabled: boolean;
   onNavigate: (route: AppRoute, query?: Record<string, string | undefined>) => void;
 }) {
   const { pushToast } = useToast();
@@ -31,6 +35,7 @@ export function DashboardPage({
 
   const [accounts, setAccounts] = useState<AccountView[]>([]);
   const [summary, setSummary] = useState<SyncSummary | null>(null);
+  const [insightsSummary, setInsightsSummary] = useState<InsightsSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -47,12 +52,14 @@ export function DashboardPage({
       }
       setError(null);
       try {
-        const [accRes, sumRes] = await Promise.all([
+        const [accRes, sumRes, insRes] = await Promise.all([
           api.listAccounts(),
           syncEnabled ? api.getSyncSummary() : Promise.resolve(null),
+          insightsEnabled ? api.getInsightsSummary().catch(() => null) : Promise.resolve(null),
         ]);
         setAccounts(accRes.items ?? []);
         setSummary(sumRes);
+        setInsightsSummary(insRes);
       } catch (err) {
         setError(err instanceof Error ? err.message : "读取总览数据失败");
       } finally {
@@ -60,7 +67,7 @@ export function DashboardPage({
         setRefreshing(false);
       }
     },
-    [syncEnabled]
+    [syncEnabled, insightsEnabled]
   );
 
   useEffect(() => {
@@ -68,10 +75,10 @@ export function DashboardPage({
   }, [loadData]);
 
   useEffect(() => {
-    if (stream.syncVersion > 0 || stream.accountVersion > 0) {
+    if (stream.syncVersion > 0 || stream.accountVersion > 0 || stream.insightsVersion > 0) {
       void loadData(true);
     }
-  }, [stream.syncVersion, stream.accountVersion, loadData]);
+  }, [stream.syncVersion, stream.accountVersion, stream.insightsVersion, loadData]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
@@ -287,6 +294,132 @@ export function DashboardPage({
         </section>
       ) : null}
 
+      {/* 盘库与空间洞察快捷摘要卡（仅当 capabilities 启用 insights 模块时渲染） */}
+      {insightsEnabled ? (
+        <section className="deck-card flex flex-col gap-4" aria-labelledby="dashboard-insights-heading">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 id="dashboard-insights-heading" className="deck-section-title">
+                  盘库与空间洞察
+                </h2>
+                <Badge tone="info">云端只读审计</Badge>
+                {(insightsSummary?.active_snapshots ?? 0) > 0 ? (
+                  <Badge tone="info">快照采集中</Badge>
+                ) : null}
+              </div>
+              <p className="mt-1 mb-0 deck-small-text deck-text-muted">
+                基于本地云端目录树元数据缓存的零流量空间冗余与盘库治理摘要。
+              </p>
+            </div>
+            <Button variant="secondary" compact onClick={() => onNavigate("insights")}>
+              <IconInsights size={16} />
+              <span>进入盘库与治理</span>
+            </Button>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+            <button
+              type="button"
+              className="deck-subpanel deck-card-interactive flex flex-col gap-1"
+              onClick={() => onNavigate("insights", { tab: "snapshots" })}
+            >
+              <div className="flex items-center justify-between gap-2 w-full">
+                <span className="deck-small-text deck-text-muted font-medium">最近云端快照</span>
+                {insightsSummary?.latest_snapshot_status ? (
+                  <Badge tone={runStatusBadge(insightsSummary.latest_snapshot_status).tone}>
+                    {runStatusBadge(insightsSummary.latest_snapshot_status).label}
+                  </Badge>
+                ) : (
+                  <Badge tone="neutral">未采集</Badge>
+                )}
+              </div>
+              <div className="font-mono-code font-semibold tabular-nums">
+                {insightsSummary?.latest_snapshot_at ? formatDateTime(insightsSummary.latest_snapshot_at) : "—"}
+              </div>
+              <span className="deck-small-text deck-text-muted tabular-nums">
+                缓存 {insightsSummary?.cached_files ?? 0} 文件 · {formatBytes(insightsSummary?.cached_bytes ?? 0)}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              className="deck-subpanel deck-card-interactive flex flex-col gap-1"
+              onClick={() => onNavigate("insights", { tab: "storage" })}
+            >
+              <div className="flex items-center justify-between gap-2 w-full">
+                <span className="deck-small-text deck-text-muted font-medium">可回收冗余空间</span>
+                {(insightsSummary?.duplicate_groups ?? 0) > 0 ? (
+                  <Badge tone="warning">{insightsSummary?.duplicate_groups} 组重复</Badge>
+                ) : (
+                  <Badge tone="neutral">0 组</Badge>
+                )}
+              </div>
+              <div
+                className={`text-xl font-semibold font-mono-code tabular-nums ${
+                  (insightsSummary?.reclaimable_bytes ?? 0) > 0 ? "deck-text-warning" : ""
+                }`}
+              >
+                {loading && !insightsSummary ? "—" : formatBytes(insightsSummary?.reclaimable_bytes ?? 0)}
+              </div>
+              <span className="deck-small-text deck-text-muted">按 SHA-1 查重统计 · 点击查看查重与空间</span>
+            </button>
+
+            <button
+              type="button"
+              className="deck-subpanel deck-card-interactive flex flex-col gap-1"
+              onClick={() => onNavigate("insights", { tab: "compare" })}
+            >
+              <div className="flex items-center justify-between gap-2 w-full">
+                <span className="deck-small-text deck-text-muted font-medium">最近比对同名冲突</span>
+                {(insightsSummary?.latest_conflict_count ?? 0) > 0 ? (
+                  <Badge tone="danger">需核对</Badge>
+                ) : (
+                  <Badge tone="neutral">正常</Badge>
+                )}
+              </div>
+              <div
+                className={`text-xl font-semibold font-mono-code tabular-nums ${
+                  (insightsSummary?.latest_conflict_count ?? 0) > 0 ? "deck-text-danger" : ""
+                }`}
+              >
+                {loading && !insightsSummary ? "—" : (insightsSummary?.latest_conflict_count ?? 0)}
+              </div>
+              <span className="deck-small-text deck-text-muted tabular-nums">
+                本地独有 {insightsSummary?.latest_local_only_count ?? 0} ·{" "}
+                {insightsSummary?.latest_compare_at ? formatDateTime(insightsSummary.latest_compare_at) : "尚未比对"}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              className="deck-subpanel deck-card-interactive flex flex-col gap-1"
+              onClick={() => onNavigate("insights", { tab: "naming" })}
+            >
+              <div className="flex items-center justify-between gap-2 w-full">
+                <span className="deck-small-text deck-text-muted font-medium">最近命名深度体检异常</span>
+                {(insightsSummary?.latest_naming_issue_count ?? 0) > 0 ? (
+                  <Badge tone="warning">待核对</Badge>
+                ) : (
+                  <Badge tone="neutral">正常</Badge>
+                )}
+              </div>
+              <div
+                className={`text-xl font-semibold font-mono-code tabular-nums ${
+                  (insightsSummary?.latest_naming_issue_count ?? 0) > 0 ? "deck-text-warning" : ""
+                }`}
+              >
+                {loading && !insightsSummary ? "—" : (insightsSummary?.latest_naming_issue_count ?? 0)}
+              </div>
+              <span className="deck-small-text deck-text-muted">
+                {insightsSummary?.latest_naming_at ? formatDateTime(insightsSummary.latest_naming_at) : "尚未体检"} ·
+                巡检计划 {insightsSummary?.patrol_schedules_enabled ?? 0}/{insightsSummary?.patrol_schedules_total ?? 0}
+              </span>
+            </button>
+          </div>
+        </section>
+      ) : null}
+
       {/* 实时传输速率与 SSE 事件监控 */}
       <section className="deck-card flex flex-col gap-4" aria-labelledby="live-transfer-heading">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -351,6 +484,26 @@ export function DashboardPage({
             <span className="font-mono-code tabular-nums deck-text-muted">0 B/s</span>
           </div>
         )}
+
+        {Object.values(stream.activeSnapshotByAccount).length > 0 ? (
+          <div className="flex flex-col gap-2">
+            {Object.values(stream.activeSnapshotByAccount).map((snap) => (
+              <div key={snap.snapshot_id} className="deck-subpanel flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <Badge tone="info">云端快照扫描中</Badge>
+                  <Badge tone="neutral">{snapshotStrategyLabel(snap.strategy_used)}</Badge>
+                  <span className="font-mono-code deck-small-text break-all">
+                    {snap.root_path_display || "/"}（已扫 {snap.dirs_scanned} 目录 / {snap.files_scanned} 文件，待扫{" "}
+                    {snap.pending_dirs}）
+                  </span>
+                </div>
+                <Button variant="secondary" compact onClick={() => onNavigate("insights", { tab: "snapshots" })}>
+                  查看快照进度
+                </Button>
+              </div>
+            ))}
+          </div>
+        ) : null}
 
         {stream.recentEvents.length > 0 ? (
           <div>

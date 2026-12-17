@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
-import type { RiskAccountState, SyncRun } from "./api";
+import type { CompareRun, PatrolRun, RiskAccountState, SyncRun, TreeSnapshot } from "./api";
 
 export interface TransferProgressPayload {
   job_id: string;
@@ -26,6 +26,64 @@ export interface RunUpdatedPayload {
   run?: SyncRun;
 }
 
+export interface SnapshotProgressPayload {
+  snapshot_id: string;
+  account_id: string;
+  root_cid: string;
+  root_path_display: string;
+  status: string;
+  strategy_used: string;
+  channel_used?: string;
+  dirs_scanned: number;
+  files_scanned: number;
+  total_bytes: number;
+  pending_dirs: number;
+  requests_made: number;
+  current_dir?: string;
+  timestamp: string;
+}
+
+export interface SnapshotUpdatedPayload {
+  snapshot_id: string;
+  account_id: string;
+  status: string;
+  snapshot?: TreeSnapshot;
+}
+
+export interface CompareUpdatedPayload {
+  run_id: string;
+  account_id: string;
+  status: string;
+  run?: CompareRun;
+}
+
+export interface NamingUpdatedPayload {
+  run_id: string;
+  source_type?: string;
+  account_id?: string;
+  snapshot_id?: string;
+  remote_cid?: string;
+  remote_path_display?: string;
+  source_mount_status?: string;
+  source_writable_warning?: boolean;
+  status: string;
+  scanned_entries?: number;
+  issue_count?: number;
+  error_count?: number;
+  warning_count?: number;
+  fixable_count?: number;
+  error_message?: string;
+}
+
+export interface PatrolUpdatedPayload {
+  schedule_id: string;
+  schedule_name?: string;
+  run_id: string;
+  account_id: string;
+  status: string;
+  run?: PatrolRun;
+}
+
 export interface LiveEventRecord {
   id: string;
   type: string;
@@ -38,10 +96,15 @@ export interface LiveStreamState {
   lastHeartbeatAt: string | null;
   transfersByJob: Record<string, TransferProgressPayload>;
   activeTransfer: TransferProgressPayload | null;
+  /** 活跃云端快照 SSE 实时进度（按 snapshot_id 索引） */
+  snapshotProgressById: Record<string, SnapshotProgressPayload>;
+  /** 每个账号当前运行中的云端快照进度（按 account_id 索引） */
+  activeSnapshotByAccount: Record<string, SnapshotProgressPayload>;
   recentEvents: LiveEventRecord[];
   /** 单调递增的版本号，供页面按需触发轻量局部刷新 */
   syncVersion: number;
   accountVersion: number;
+  insightsVersion: number;
 }
 
 const initialStreamState: LiveStreamState = {
@@ -49,9 +112,12 @@ const initialStreamState: LiveStreamState = {
   lastHeartbeatAt: null,
   transfersByJob: {},
   activeTransfer: null,
+  snapshotProgressById: {},
+  activeSnapshotByAccount: {},
   recentEvents: [],
   syncVersion: 0,
   accountVersion: 0,
+  insightsVersion: 0,
 };
 
 const LiveStreamContext = createContext<LiveStreamState>(initialStreamState);
@@ -69,6 +135,13 @@ const BUS_EVENT_TYPES = [
   "auth.cookie_expired",
   "risk.circuit_opened",
   "risk.circuit_resumed",
+  "insights.snapshot_progress",
+  "insights.snapshot_updated",
+  "insights.compare_updated",
+  "insights.naming_updated",
+  "insights.patrol_updated",
+  "insights.patrol_completed",
+  "insights.patrol_failed",
 ] as const;
 
 interface Envelope {
@@ -118,6 +191,32 @@ function summarizeEvent(type: string, payload: unknown): string {
     }
     case "risk.circuit_resumed":
       return `风控熔断已解除，通道恢复调度`;
+    case "insights.snapshot_progress": {
+      const sp = payload as SnapshotProgressPayload;
+      return `云端快照扫描中：已扫 ${sp.dirs_scanned} 目录 / ${sp.files_scanned} 文件`;
+    }
+    case "insights.snapshot_updated": {
+      const su = payload as SnapshotUpdatedPayload;
+      const rootLabel = su.snapshot?.root_path_display || "/";
+      return `云端快照状态更新：${rootLabel}（${su.status || "更新"}）`;
+    }
+    case "insights.compare_updated": {
+      const cu = payload as CompareUpdatedPayload;
+      return `离线比对批次更新（${cu.status || "更新"}）：云端 ${cu.run?.remote_path_display || "/"}`;
+    }
+    case "insights.naming_updated": {
+      const nu = payload as NamingUpdatedPayload;
+      const src = nu.source_type === "local" ? "本地源目录" : "云端快照";
+      return `命名深度体检更新（${src} · ${nu.status || "更新"}）：发现 ${nu.issue_count ?? 0} 项`;
+    }
+    case "insights.patrol_updated": {
+      const pu = payload as PatrolUpdatedPayload;
+      return `定时盘库巡检更新：${pu.schedule_name || pu.schedule_id}（${pu.status || "更新"}）`;
+    }
+    case "insights.patrol_completed":
+      return `定时盘库巡检完成：${String(p.schedule_name ?? p.schedule_id ?? "计划")}（文件 ${String(p.total_files ?? 0)}，异常 ${String(p.naming_issue_count ?? 0)}）`;
+    case "insights.patrol_failed":
+      return `定时盘库巡检失败：${String(p.schedule_name ?? p.schedule_id ?? "计划")} ${String(p.error_message ?? "")}`.trim();
     default:
       return type;
   }
@@ -192,10 +291,15 @@ export function LiveStreamProvider({ enabled, children }: { enabled: boolean; ch
 
         setState((prev) => {
           const nextTransfers = { ...prev.transfersByJob };
+          const nextSnapById = { ...prev.snapshotProgressById };
+          const nextSnapByAcc = { ...prev.activeSnapshotByAccount };
           let activeTransfer = prev.activeTransfer;
           let syncVersion = prev.syncVersion;
           let accountVersion = prev.accountVersion;
+          let insightsVersion = prev.insightsVersion;
           let pushRecord = true;
+
+          const terminalStatuses = ["completed", "failed", "cancelled", "paused", "paused_risk", "interrupted"];
 
           if (eventType === "sync.transfer_progress" && payload && typeof payload === "object") {
             const tp = payload as TransferProgressPayload;
@@ -214,14 +318,58 @@ export function LiveStreamProvider({ enabled, children }: { enabled: boolean; ch
             if (eventType === "sync.run_updated" && payload && typeof payload === "object") {
               const rp = payload as RunUpdatedPayload;
               const runStatus = rp.run?.status;
-              if (
-                rp.job_id &&
-                runStatus &&
-                ["completed", "failed", "cancelled", "paused", "paused_risk", "interrupted"].includes(runStatus)
-              ) {
+              if (rp.job_id && runStatus && terminalStatuses.includes(runStatus)) {
                 delete nextTransfers[rp.job_id];
                 if (activeTransfer?.job_id === rp.job_id) {
                   activeTransfer = Object.values(nextTransfers)[0] ?? null;
+                }
+              }
+            }
+          } else if (eventType === "insights.snapshot_progress" && payload && typeof payload === "object") {
+            const sp = payload as SnapshotProgressPayload;
+            pushRecord = false;
+            if (sp.snapshot_id) {
+              if (terminalStatuses.includes(sp.status)) {
+                delete nextSnapById[sp.snapshot_id];
+                if (sp.account_id && nextSnapByAcc[sp.account_id]?.snapshot_id === sp.snapshot_id) {
+                  delete nextSnapByAcc[sp.account_id];
+                }
+              } else {
+                nextSnapById[sp.snapshot_id] = sp;
+                if (sp.account_id) {
+                  nextSnapByAcc[sp.account_id] = sp;
+                }
+              }
+            }
+          } else if (eventType.startsWith("insights.")) {
+            insightsVersion += 1;
+            if (eventType === "insights.snapshot_updated" && payload && typeof payload === "object") {
+              const su = payload as SnapshotUpdatedPayload;
+              if (su.snapshot_id && terminalStatuses.includes(su.status)) {
+                delete nextSnapById[su.snapshot_id];
+                if (su.account_id && nextSnapByAcc[su.account_id]?.snapshot_id === su.snapshot_id) {
+                  delete nextSnapByAcc[su.account_id];
+                }
+              } else if (su.snapshot && (su.status === "running" || su.status === "pending")) {
+                const snapProgress: SnapshotProgressPayload = {
+                  snapshot_id: su.snapshot.id,
+                  account_id: su.snapshot.account_id,
+                  root_cid: su.snapshot.root_cid,
+                  root_path_display: su.snapshot.root_path_display,
+                  status: su.snapshot.status,
+                  strategy_used: su.snapshot.strategy_used,
+                  channel_used: su.snapshot.channel_used,
+                  dirs_scanned: su.snapshot.dirs_scanned,
+                  files_scanned: su.snapshot.files_scanned,
+                  total_bytes: su.snapshot.total_bytes,
+                  pending_dirs: su.snapshot.pending_dirs,
+                  requests_made: su.snapshot.requests_made,
+                  current_dir: nextSnapById[su.snapshot.id]?.current_dir,
+                  timestamp,
+                };
+                nextSnapById[su.snapshot.id] = snapProgress;
+                if (su.snapshot.account_id) {
+                  nextSnapByAcc[su.snapshot.account_id] = snapProgress;
                 }
               }
             }
@@ -250,9 +398,12 @@ export function LiveStreamProvider({ enabled, children }: { enabled: boolean; ch
             status: "connected",
             transfersByJob: nextTransfers,
             activeTransfer,
+            snapshotProgressById: nextSnapById,
+            activeSnapshotByAccount: nextSnapByAcc,
             recentEvents,
             syncVersion,
             accountVersion,
+            insightsVersion,
           };
         });
       };
