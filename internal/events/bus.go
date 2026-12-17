@@ -2,6 +2,7 @@ package events
 
 import (
 	"context"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,9 +24,10 @@ type Bus interface {
 
 // MemoryBus 是线程安全的内存事件总线实现，慢消费者自动丢弃新事件，绝不阻塞发布方。
 type MemoryBus struct {
-	mu     sync.RWMutex
-	nextID atomic.Uint64
-	subs   map[uint64]chan Event
+	mu          sync.RWMutex
+	nextID      atomic.Uint64
+	nextEventID atomic.Uint64
+	subs        map[uint64]chan Event
 }
 
 // NewMemoryBus 创建内存事件总线。
@@ -35,8 +37,11 @@ func NewMemoryBus() *MemoryBus {
 	}
 }
 
-// Publish 向当前全部订阅者广播事件；若未填 Timestamp 则自动填充当前 UTC 时间。
+// Publish 向当前全部订阅者广播事件；若未填 ID 或 Timestamp 则自动填充。
 func (b *MemoryBus) Publish(event Event) {
+	if event.ID == "" {
+		event.ID = strconv.FormatUint(b.nextEventID.Add(1), 10)
+	}
 	if event.Timestamp.IsZero() {
 		event.Timestamp = time.Now().UTC()
 	}

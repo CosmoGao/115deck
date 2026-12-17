@@ -5,7 +5,9 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"time"
 
+	"github.com/CosmoGao/115deck/internal/accounts"
 	"github.com/CosmoGao/115deck/internal/authweb"
 	"github.com/CosmoGao/115deck/internal/buildinfo"
 	"github.com/CosmoGao/115deck/internal/config"
@@ -13,20 +15,25 @@ import (
 	"github.com/CosmoGao/115deck/internal/events"
 	"github.com/CosmoGao/115deck/internal/lock"
 	"github.com/CosmoGao/115deck/internal/module"
+	"github.com/CosmoGao/115deck/internal/risk"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 )
 
 // Options 聚合 HTTP 服务构造所需的核心组件。
 type Options struct {
-	Config   config.Config
-	DB       *db.DB
-	Lock     *lock.FileLock
-	Auth     *authweb.Service
-	Registry *module.Registry
-	Events   events.Bus
-	StaticFS fs.FS
-	Logger   *slog.Logger
+	Config               config.Config
+	DB                   *db.DB
+	Lock                 *lock.FileLock
+	Auth                 *authweb.Service
+	Accounts             *accounts.Manager
+	RiskGuard            *risk.Guard
+	Registry             *module.Registry
+	Events               events.Bus
+	StaticFS             fs.FS
+	Logger               *slog.Logger
+	SSEHeartbeatInterval time.Duration
+	OnDensityThreshold   func(threshold int)
 }
 
 // Server 封装 115Deck 的 chi 路由器与核心接口处理器。
@@ -66,6 +73,14 @@ func New(opts Options) *Server {
 				pr.Use(opts.Auth.RequireAuth)
 			}
 			pr.Get("/capabilities", s.handleCapabilities)
+			pr.Get("/events", s.handleEvents)
+			pr.Get("/settings", s.handleGetSettings)
+			pr.Put("/settings", s.handleUpdateSettings)
+			pr.Patch("/settings", s.handleUpdateSettings)
+			pr.Post("/settings/password", s.handleChangePassword)
+			pr.Get("/diagnostics/export", s.handleExportDiagnostics)
+
+			s.mountAccountRoutes(pr)
 			opts.Registry.MountRoutes(pr)
 		})
 
@@ -136,12 +151,19 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleCapabilities(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 	info := buildinfo.Current()
+	accountCaps := []accounts.CapabilitySummary{}
+	if s.opts.Accounts != nil {
+		if list, err := s.opts.Accounts.ListCapabilitySummaries(r.Context()); err == nil && list != nil {
+			accountCaps = list
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":      info.Version,
 		"modules":      s.opts.Registry.ListMeta(),
 		"capabilities": s.opts.Registry.EnabledCapabilities(),
+		"accounts":     accountCaps,
 	})
 }
 
