@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
+	"github.com/CosmoGao/115deck/internal/accounts"
+	"github.com/CosmoGao/115deck/internal/auth"
 	"github.com/CosmoGao/115deck/internal/authweb"
 	"github.com/CosmoGao/115deck/internal/buildinfo"
 	"github.com/CosmoGao/115deck/internal/config"
@@ -19,7 +22,13 @@ import (
 	"github.com/CosmoGao/115deck/internal/events"
 	"github.com/CosmoGao/115deck/internal/lock"
 	"github.com/CosmoGao/115deck/internal/module"
+	"github.com/CosmoGao/115deck/internal/modules/notify"
+	syncmod "github.com/CosmoGao/115deck/internal/modules/sync"
+	"github.com/CosmoGao/115deck/internal/provider/cookie"
+	"github.com/CosmoGao/115deck/internal/provider/openapi"
+	"github.com/CosmoGao/115deck/internal/risk"
 	"github.com/CosmoGao/115deck/internal/server"
+	"github.com/CosmoGao/115deck/internal/transfer"
 	"github.com/CosmoGao/115deck/web"
 )
 
@@ -86,13 +95,16 @@ func runServer() error {
 	if err != nil {
 		return fmt.Errorf("initialize master key: %w", err)
 	}
-	if _, err := crypto.NewVault(masterKey); err != nil {
+	vault, err := crypto.NewVault(masterKey)
+	if err != nil {
 		return fmt.Errorf("initialize crypto vault: %w", err)
 	}
 
 	// 3. 打开 SQLite WAL 数据库并执行编号前向迁移。
-	ctx := context.Background()
-	database, err := db.Open(ctx, cfg.DBPath())
+	appCtx, cancelApp := context.WithCancel(context.Background())
+	defer cancelApp()
+
+	database, err := db.Open(appCtx, cfg.DBPath())
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
 	}
@@ -102,38 +114,146 @@ func runServer() error {
 		}
 	}()
 
-	if err := database.Migrate(ctx); err != nil {
+	if err := database.Migrate(appCtx); err != nil {
 		return fmt.Errorf("run database migrations: %w", err)
 	}
 
 	// 4. 初始化内网轻量管理员认证服务（可选通过环境变量首次引导）。
 	authSvc := authweb.NewService(database, cfg.AllowInsecureHTTP)
-	if err := authSvc.EnsureBootstrapAdmin(ctx, cfg.AdminUser, cfg.AdminPassword); err != nil {
+	if err := authSvc.EnsureBootstrapAdmin(appCtx, cfg.AdminUser, cfg.AdminPassword); err != nil {
 		return fmt.Errorf("bootstrap initial admin: %w", err)
 	}
 
-	// 5. 组装模块注册表、进程内事件总线与内嵌前端静态资源。
-	registry := module.NewRegistry()
+	// 5. 加载持久化全局风控阈值与事件总线。
+	globalSettings, err := server.LoadGlobalSettings(appCtx, database)
+	if err != nil {
+		return fmt.Errorf("load global settings: %w", err)
+	}
 	eventBus := events.NewMemoryBus()
+
+	var accountMgr *accounts.Manager
+	riskGuard := risk.NewGuard(risk.Config{
+		RequestsPerSecond: globalSettings.RiskRequestsPerSecond,
+		Burst:             globalSettings.RiskBurst,
+		FileInterval:      time.Duration(globalSettings.DefaultFileIntervalMS) * time.Millisecond,
+		FileJitter:        time.Duration(globalSettings.DefaultJitterMS) * time.Millisecond,
+		EventBus:          eventBus,
+		OnStateChange: func(state risk.AccountState) {
+			if accountMgr != nil {
+				accountMgr.HandleRiskStateChange(state)
+			}
+		},
+	})
+
+	// 6. 组装双模认证守护（OpenAPI PKCE + refresh_token 四重锁控 + 独立端扫码 Cookie）与账号运行时。
+	authStore := auth.NewStore(database, vault, cfg.DataDir)
+	openAPIAuthClient := openapi.NewClient(openapi.Config{})
+	tokenManager := auth.NewTokenManager(auth.TokenManagerConfig{
+		Store:     authStore,
+		Refresher: openAPIAuthClient,
+		FileLock:  fileLock,
+		EventBus:  eventBus,
+	})
+	pkceManager := auth.NewPKCEManager(openAPIAuthClient, tokenManager, auth.DefaultPKCESessionTTL, nil)
+
+	cookieAuthClient := cookie.NewClient(cookie.Config{})
+	cookieManager := auth.NewCookieManager(auth.CookieManagerConfig{
+		Store:      authStore,
+		AuthClient: cookieAuthClient,
+		EventBus:   eventBus,
+	})
+
+	accountMgr = accounts.NewManager(accounts.ManagerConfig{
+		DB:            database,
+		Vault:         vault,
+		AuthStore:     authStore,
+		TokenManager:  tokenManager,
+		PKCEManager:   pkceManager,
+		CookieManager: cookieManager,
+		RiskGuard:     riskGuard,
+		EventBus:      eventBus,
+	})
+	if err := accountMgr.Start(appCtx); err != nil {
+		return fmt.Errorf("start account manager: %w", err)
+	}
+
+	// 7. 组装并注册 DeckModule：通知告警模块（notify）与单向增量同步模块（sync）。
+	registry := module.NewRegistry()
+
+	notifySvc := notify.NewService(notify.ServiceConfig{
+		DB:       database,
+		Vault:    vault,
+		EventBus: eventBus,
+	})
+	notifySvc.Start(appCtx)
+	notifyMod := notify.NewModule(notifySvc)
+	if err := registry.Register(notifyMod); err != nil {
+		return fmt.Errorf("register notify module: %w", err)
+	}
+
+	checkpointStore := transfer.NewSQLiteCheckpointStore(database)
+	ossUploader := transfer.NewOSSUploader(transfer.WithCheckpointStore(checkpointStore))
+	scanner := syncmod.NewScanner(syncmod.ScannerConfig{
+		DB:                        database,
+		CheckpointStore:           checkpointStore,
+		EventBus:                  eventBus,
+		SmallFileDensityThreshold: globalSettings.SmallFileDensityThreshold,
+	})
+	executor := syncmod.NewExecutor(syncmod.ExecutorConfig{
+		DB:              database,
+		Accounts:        accountMgr,
+		Scanner:         scanner,
+		Uploader:        ossUploader,
+		CheckpointStore: checkpointStore,
+		EventBus:        eventBus,
+	})
+	scheduler := syncmod.NewScheduler(syncmod.SchedulerConfig{
+		DB:              database,
+		Executor:        executor,
+		CheckpointStore: checkpointStore,
+		EventBus:        eventBus,
+	})
+	recovery, err := scheduler.Start(appCtx)
+	if err != nil {
+		return fmt.Errorf("start sync scheduler: %w", err)
+	}
+	if recovery != nil && (recovery.RecoveredRuns > 0 || recovery.ResetUploading > 0 || recovery.ExpiredCheckpoints > 0) {
+		logger.Warn("sync startup recovery completed",
+			"recovered_runs", recovery.RecoveredRuns,
+			"reset_uploading_files", recovery.ResetUploading,
+			"expired_checkpoints_cleaned", recovery.ExpiredCheckpoints,
+		)
+	}
+	syncModule := syncmod.NewModule(scheduler)
+	if err := registry.Register(syncModule); err != nil {
+		return fmt.Errorf("register sync module: %w", err)
+	}
+
+	// 8. 装配内嵌前端静态资源与 HTTP 服务。
 	staticFS, err := web.DistFS()
 	if err != nil {
 		return fmt.Errorf("load embedded frontend fs: %w", err)
 	}
 
 	srv := server.New(server.Options{
-		Config:   cfg,
-		DB:       database,
-		Lock:     fileLock,
-		Auth:     authSvc,
-		Registry: registry,
-		Events:   eventBus,
-		StaticFS: staticFS,
-		Logger:   logger,
+		Config:             cfg,
+		DB:                 database,
+		Lock:               fileLock,
+		Auth:               authSvc,
+		Accounts:           accountMgr,
+		RiskGuard:          riskGuard,
+		Registry:           registry,
+		Events:             eventBus,
+		StaticFS:           staticFS,
+		Logger:             logger,
+		ShutdownCtx:        appCtx,
+		OnDensityThreshold: scheduler.UpdateSmallFileDensityThreshold,
 	})
 
 	httpServer := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           srv.Handler(),
+		BaseContext:       func(net.Listener) context.Context { return appCtx },
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
@@ -158,11 +278,15 @@ func runServer() error {
 
 	select {
 	case serveErr := <-errCh:
+		cancelApp()
+		scheduler.Stop(context.Background())
 		return serveErr
 	case <-sigCtx.Done():
-		logger.Info("shutdown signal received, draining connections")
+		logger.Info("shutdown signal received, draining connections and sync workers")
+		cancelApp()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 		defer cancel()
+		scheduler.Stop(shutdownCtx)
 		if shutdownErr := httpServer.Shutdown(shutdownCtx); shutdownErr != nil {
 			return fmt.Errorf("graceful shutdown failed: %w", shutdownErr)
 		}

@@ -1,0 +1,619 @@
+package notify
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/CosmoGao/115deck/internal/auth"
+	"github.com/CosmoGao/115deck/internal/crypto"
+	"github.com/CosmoGao/115deck/internal/db"
+	"github.com/CosmoGao/115deck/internal/events"
+	"github.com/CosmoGao/115deck/internal/redact"
+	"github.com/CosmoGao/115deck/internal/risk"
+)
+
+type channelRecord struct {
+	ID          string
+	Name        string
+	ChannelType string
+	Enabled     bool
+	Config      ChannelSecretConfig
+	Events      []string
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+}
+
+// ServiceConfig 配置通知告警服务。
+type ServiceConfig struct {
+	DB         *db.DB
+	Vault      *crypto.Vault
+	EventBus   events.Bus
+	HTTPClient *http.Client
+	Clock      func() time.Time
+}
+
+// Service 管理加密存储的通知渠道、告警脱敏分发及进程内事件总线订阅。
+type Service struct {
+	db         *db.DB
+	vault      *crypto.Vault
+	eventBus   events.Bus
+	httpClient *http.Client
+	now        func() time.Time
+}
+
+// NewService 创建通知告警服务。
+func NewService(cfg ServiceConfig) *Service {
+	hc := cfg.HTTPClient
+	if hc == nil {
+		hc = &http.Client{Timeout: 10 * time.Second}
+	}
+	clock := cfg.Clock
+	if clock == nil {
+		clock = func() time.Time { return time.Now().UTC() }
+	}
+	return &Service{
+		db:         cfg.DB,
+		vault:      cfg.Vault,
+		eventBus:   cfg.EventBus,
+		httpClient: hc,
+		now:        clock,
+	}
+}
+
+// Start 订阅进程内事件总线，自动将认证过期、风控熔断、同步失败与冲突摘要转发至已启用通知渠道。
+func (s *Service) Start(ctx context.Context) {
+	if s.eventBus == nil {
+		return
+	}
+	ch, cancel := s.eventBus.Subscribe(ctx, 64)
+	go func() {
+		defer cancel()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ev, ok := <-ch:
+				if !ok {
+					return
+				}
+				alert, ok := s.eventToAlert(ev)
+				if !ok {
+					continue
+				}
+				sendCtx, sendCancel := context.WithTimeout(ctx, 15*time.Second)
+				_, _ = s.Dispatch(sendCtx, alert)
+				sendCancel()
+			}
+		}
+	}()
+}
+
+// CreateChannel 加密保存新通知渠道。
+func (s *Service) CreateChannel(ctx context.Context, in CreateChannelInput) (*ChannelView, error) {
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		return nil, fmt.Errorf("%w: channel name is required", ErrInvalidChannel)
+	}
+	chType, err := ValidateChannelType(in.ChannelType)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidChannel, err)
+	}
+	webhookURL, err := ValidateWebhookURL(in.WebhookURL)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidChannel, err)
+	}
+	evs, err := NormalizeEvents(in.Events)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidChannel, err)
+	}
+
+	enabled := true
+	if in.Enabled != nil {
+		enabled = *in.Enabled
+	}
+	cfg := ChannelSecretConfig{
+		WebhookURL:    webhookURL,
+		Secret:        strings.TrimSpace(in.Secret),
+		CustomHeaders: sanitizeHeaderMap(in.CustomHeaders),
+	}
+	encConfig, err := s.vault.EncryptJSON(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("encrypt notification channel config: %w", err)
+	}
+	eventsJSON, err := json.Marshal(evs)
+	if err != nil {
+		return nil, err
+	}
+
+	now := s.now()
+	nowStr := now.UTC().Format(utcTimestampLayout)
+	id := uuid.NewString()
+	enInt := 0
+	if enabled {
+		enInt = 1
+	}
+
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO notification_channels (
+			id, name, channel_type, enabled, encrypted_config, events_json, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, name, chType, enInt, encConfig, string(eventsJSON), nowStr, nowStr,
+	); err != nil {
+		return nil, fmt.Errorf("insert notification channel: %w", err)
+	}
+
+	rec := channelRecord{
+		ID:          id,
+		Name:        name,
+		ChannelType: chType,
+		Enabled:     enabled,
+		Config:      cfg,
+		Events:      evs,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	view := toChannelView(rec)
+	return &view, nil
+}
+
+// UpdateChannel 更新通知渠道；未传入的敏感字段保留原加密配置。
+func (s *Service) UpdateChannel(ctx context.Context, id string, in UpdateChannelInput) (*ChannelView, error) {
+	rec, err := s.getChannelRecord(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+
+	if in.Name != nil {
+		trimmed := strings.TrimSpace(*in.Name)
+		if trimmed == "" {
+			return nil, fmt.Errorf("%w: channel name must not be empty", ErrInvalidChannel)
+		}
+		rec.Name = trimmed
+	}
+	if in.ChannelType != nil {
+		chType, err := ValidateChannelType(*in.ChannelType)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidChannel, err)
+		}
+		rec.ChannelType = chType
+	}
+	if in.Enabled != nil {
+		rec.Enabled = *in.Enabled
+	}
+	if in.WebhookURL != nil && strings.TrimSpace(*in.WebhookURL) != "" {
+		u, err := ValidateWebhookURL(*in.WebhookURL)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidChannel, err)
+		}
+		rec.Config.WebhookURL = u
+	}
+	if in.ClearSecret {
+		rec.Config.Secret = ""
+	} else if in.Secret != nil && strings.TrimSpace(*in.Secret) != "" {
+		rec.Config.Secret = strings.TrimSpace(*in.Secret)
+	}
+	if in.CustomHeaders != nil {
+		rec.Config.CustomHeaders = sanitizeHeaderMap(in.CustomHeaders)
+	}
+	if in.Events != nil {
+		evs, err := NormalizeEvents(*in.Events)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidChannel, err)
+		}
+		rec.Events = evs
+	}
+
+	encConfig, err := s.vault.EncryptJSON(rec.Config)
+	if err != nil {
+		return nil, fmt.Errorf("encrypt updated notification channel config: %w", err)
+	}
+	eventsJSON, err := json.Marshal(rec.Events)
+	if err != nil {
+		return nil, err
+	}
+	now := s.now()
+	enInt := 0
+	if rec.Enabled {
+		enInt = 1
+	}
+
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE notification_channels
+		SET name = ?, channel_type = ?, enabled = ?, encrypted_config = ?, events_json = ?, updated_at = ?
+		WHERE id = ?`,
+		rec.Name, rec.ChannelType, enInt, encConfig, string(eventsJSON), now.UTC().Format(utcTimestampLayout), id,
+	); err != nil {
+		return nil, fmt.Errorf("update notification channel %s: %w", id, err)
+	}
+	rec.UpdatedAt = now
+	view := toChannelView(*rec)
+	return &view, nil
+}
+
+// DeleteChannel 删除指定通知渠道。
+func (s *Service) DeleteChannel(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM notification_channels WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("delete notification channel %s: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrChannelNotFound
+	}
+	return nil
+}
+
+// GetChannel 返回脱敏后的单个通知渠道视图。
+func (s *Service) GetChannel(ctx context.Context, id string) (*ChannelView, error) {
+	rec, err := s.getChannelRecord(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	view := toChannelView(*rec)
+	return &view, nil
+}
+
+// ListChannels 返回全部脱敏后的通知渠道视图。
+func (s *Service) ListChannels(ctx context.Context) ([]ChannelView, error) {
+	recs, err := s.listChannelRecords(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ChannelView, 0, len(recs))
+	for _, r := range recs {
+		out = append(out, toChannelView(r))
+	}
+	return out, nil
+}
+
+// SendTest 向指定渠道发送一条脱敏测试消息并返回投递结果。
+func (s *Service) SendTest(ctx context.Context, id string) (*DeliveryResult, error) {
+	rec, err := s.getChannelRecord(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	alert := Alert{
+		EventType:  EventTest,
+		Severity:   "info",
+		Title:      "115Deck 通知渠道测试消息",
+		Message:    "这是一条来自 115Deck 的测试通知，用于确认告警渠道连通性与加签配置正常。",
+		OccurredAt: s.now(),
+		Details: map[string]any{
+			"channel_name": rec.Name,
+			"channel_type": rec.ChannelType,
+		},
+	}
+	res := s.deliverToChannel(ctx, *rec, alert)
+	s.recordDeliveryAudit(ctx, alert, res)
+	return &res, nil
+}
+
+// Dispatch 将脱敏告警分发给全部已启用且订阅该事件类型的通知渠道。
+func (s *Service) Dispatch(ctx context.Context, alert Alert) ([]DeliveryResult, error) {
+	recs, err := s.listChannelRecords(ctx)
+	if err != nil {
+		return nil, err
+	}
+	safeAlert := SanitizeAlert(alert)
+	if safeAlert.OccurredAt.IsZero() {
+		safeAlert.OccurredAt = s.now()
+	}
+
+	var results []DeliveryResult
+	for _, rec := range recs {
+		if !rec.Enabled {
+			continue
+		}
+		if !channelSubscribes(rec.Events, safeAlert.EventType) {
+			continue
+		}
+		res := s.deliverToChannel(ctx, rec, safeAlert)
+		results = append(results, res)
+		s.recordDeliveryAudit(ctx, safeAlert, res)
+	}
+	return results, nil
+}
+
+func (s *Service) eventToAlert(ev events.Event) (Alert, bool) {
+	ts := ev.Timestamp
+	if ts.IsZero() {
+		ts = s.now()
+	}
+
+	switch ev.Type {
+	case auth.EventAuthExpired, auth.EventCookieExpired:
+		var p auth.AlertPayload
+		if v, ok := ev.Payload.(auth.AlertPayload); ok {
+			p = v
+		} else {
+			_ = remarshal(ev.Payload, &p)
+		}
+		authLabel := "OpenAPI"
+		if p.AuthType == auth.AuthTypeCookie || ev.Type == auth.EventCookieExpired {
+			authLabel = "独立端 Cookie"
+		}
+		return Alert{
+			EventType:  EventAuthExpired,
+			Severity:   "error",
+			Title:      fmt.Sprintf("115 账号 %s 凭据已过期", authLabel),
+			Message:    fmt.Sprintf("账号凭据已失效，受影响同步任务已自动暂停，请重新扫码授权。原因：%s", redact.Text(p.Reason)),
+			AccountID:  p.AccountID,
+			OccurredAt: ts,
+			Details: map[string]any{
+				"auth_type": p.AuthType,
+			},
+		}, true
+
+	case risk.EventCircuitOpened:
+		var st risk.AccountState
+		if v, ok := ev.Payload.(risk.AccountState); ok {
+			st = v
+		} else {
+			_ = remarshal(ev.Payload, &st)
+		}
+		details := map[string]any{
+			"trigger":    string(st.Trigger),
+			"trip_count": st.TripCount,
+		}
+		if st.PausedUntil != nil {
+			details["paused_until"] = st.PausedUntil.UTC().Format(time.RFC3339)
+		}
+		return Alert{
+			EventType:  EventRiskCircuit,
+			Severity:   "warning",
+			Title:      "115 账号触发风控熔断，已自动退避暂停",
+			Message:    fmt.Sprintf("触发风控保护（%s），同步调度已暂停退避，请等待退避期满或确认正常后在面板人工解除。原因：%s", st.Trigger, redact.Text(st.Reason)),
+			AccountID:  st.AccountID,
+			OccurredAt: ts,
+			Details:    details,
+		}, true
+
+	case BusEventSyncRunFailed:
+		var m map[string]any
+		_ = remarshal(ev.Payload, &m)
+		jobName := stringFromMap(m, "job_name")
+		errMsg := redact.Text(stringFromMap(m, "error_message"))
+		return Alert{
+			EventType:  EventSyncFailed,
+			Severity:   "error",
+			Title:      fmt.Sprintf("同步任务「%s」执行异常", nonEmpty(jobName, stringFromMap(m, "job_id"))),
+			Message:    fmt.Sprintf("批次状态：%s，失败文件数：%v。摘要：%s", stringFromMap(m, "status"), m["failed_count"], errMsg),
+			AccountID:  stringFromMap(m, "account_id"),
+			JobID:      stringFromMap(m, "job_id"),
+			RunID:      stringFromMap(m, "run_id"),
+			OccurredAt: ts,
+			Details: map[string]any{
+				"status":       stringFromMap(m, "status"),
+				"failed_count": m["failed_count"],
+			},
+		}, true
+
+	case BusEventSyncRunConflict:
+		var m map[string]any
+		_ = remarshal(ev.Payload, &m)
+		jobName := stringFromMap(m, "job_name")
+		return Alert{
+			EventType:  EventSyncConflict,
+			Severity:   "warning",
+			Title:      fmt.Sprintf("同步任务「%s」发现冲突或命名异常（已跳过未覆盖）", nonEmpty(jobName, stringFromMap(m, "job_id"))),
+			Message:    fmt.Sprintf("本次扫描/同步检测到同名异哈希冲突 %v 项、命名异常 %v 项；按只增不删原则已全部跳过并记入待核查清单。", m["conflict_count"], m["naming_blocked_count"]),
+			AccountID:  stringFromMap(m, "account_id"),
+			JobID:      stringFromMap(m, "job_id"),
+			RunID:      stringFromMap(m, "run_id"),
+			OccurredAt: ts,
+			Details: map[string]any{
+				"conflict_count":       m["conflict_count"],
+				"naming_blocked_count": m["naming_blocked_count"],
+			},
+		}, true
+
+	default:
+		return Alert{}, false
+	}
+}
+
+func (s *Service) recordDeliveryAudit(ctx context.Context, alert Alert, res DeliveryResult) {
+	if s.db == nil {
+		return
+	}
+	severity := "info"
+	evType := "notify.sent"
+	summary := fmt.Sprintf("notification sent via %s (%s) for %s", res.ChannelName, res.ChannelType, alert.EventType)
+	if !res.OK {
+		severity = "warning"
+		evType = "notify.failed"
+		summary = fmt.Sprintf("notification failed via %s (%s) for %s: %s", res.ChannelName, res.ChannelType, alert.EventType, redact.Text(res.Error))
+	}
+	_, _ = s.db.ExecContext(ctx, `
+		INSERT INTO audit_events (id, account_id, job_id, run_id, category, severity, event_type, summary, details_json, created_at)
+		VALUES (?, ?, ?, ?, 'notify', ?, ?, ?, '{}', ?)`,
+		uuid.NewString(),
+		nullableText(alert.AccountID),
+		nullableText(alert.JobID),
+		nullableText(alert.RunID),
+		severity,
+		evType,
+		summary,
+		s.now().UTC().Format(utcTimestampLayout),
+	)
+}
+
+func (s *Service) listChannelRecords(ctx context.Context) ([]channelRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, name, channel_type, enabled, encrypted_config, events_json, created_at, updated_at
+		FROM notification_channels
+		ORDER BY created_at ASC, id ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("list notification channels: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []channelRecord
+	for rows.Next() {
+		rec, err := s.scanChannelRecord(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) getChannelRecord(ctx context.Context, id string) (*channelRecord, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, name, channel_type, enabled, encrypted_config, events_json, created_at, updated_at
+		FROM notification_channels
+		WHERE id = ?`, id)
+	rec, err := s.scanChannelRecord(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrChannelNotFound
+		}
+		return nil, err
+	}
+	return &rec, nil
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func (s *Service) scanChannelRecord(sc rowScanner) (channelRecord, error) {
+	var (
+		rec        channelRecord
+		enInt      int
+		encCfg     string
+		eventsJSON string
+		createdStr string
+		updatedStr string
+	)
+	if err := sc.Scan(&rec.ID, &rec.Name, &rec.ChannelType, &enInt, &encCfg, &eventsJSON, &createdStr, &updatedStr); err != nil {
+		return channelRecord{}, err
+	}
+	rec.Enabled = enInt == 1
+	if err := s.vault.DecryptJSON(encCfg, &rec.Config); err != nil {
+		return channelRecord{}, fmt.Errorf("decrypt notification channel %s: %w", rec.ID, err)
+	}
+	if err := json.Unmarshal([]byte(eventsJSON), &rec.Events); err != nil {
+		rec.Events = []string{}
+	}
+	if rec.Events == nil {
+		rec.Events = []string{}
+	}
+	rec.CreatedAt = parseTS(createdStr)
+	rec.UpdatedAt = parseTS(updatedStr)
+	return rec, nil
+}
+
+func toChannelView(rec channelRecord) ChannelView {
+	headerKeys := make([]string, 0, len(rec.Config.CustomHeaders))
+	for k := range rec.Config.CustomHeaders {
+		headerKeys = append(headerKeys, k)
+	}
+	sort.Strings(headerKeys)
+
+	evs := rec.Events
+	if evs == nil {
+		evs = []string{}
+	}
+	return ChannelView{
+		ID:               rec.ID,
+		Name:             rec.Name,
+		ChannelType:      rec.ChannelType,
+		Enabled:          rec.Enabled,
+		Events:           evs,
+		WebhookURLMasked: redact.MaskURL(rec.Config.WebhookURL),
+		HasSecret:        strings.TrimSpace(rec.Config.Secret) != "",
+		CustomHeaderKeys: headerKeys,
+		CreatedAt:        rec.CreatedAt,
+		UpdatedAt:        rec.UpdatedAt,
+	}
+}
+
+func channelSubscribes(subscribed []string, eventType string) bool {
+	if eventType == EventTest || len(subscribed) == 0 {
+		return true
+	}
+	for _, ev := range subscribed {
+		if strings.EqualFold(ev, eventType) {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeHeaderMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		hk := strings.TrimSpace(k)
+		if hk == "" {
+			continue
+		}
+		out[hk] = strings.TrimSpace(v)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func remarshal(src any, dst any) error {
+	if src == nil {
+		return nil
+	}
+	b, err := json.Marshal(src)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(b, dst)
+}
+
+func stringFromMap(m map[string]any, key string) string {
+	if m == nil {
+		return ""
+	}
+	if v, ok := m[key].(string); ok {
+		return v
+	}
+	return ""
+}
+
+func nonEmpty(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
+}
+
+func nullableText(s string) any {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	return s
+}
+
+func parseTS(raw string) time.Time {
+	s := strings.TrimSpace(raw)
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC()
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.UTC()
+	}
+	return time.Time{}
+}
