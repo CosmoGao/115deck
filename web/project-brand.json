@@ -1,0 +1,22 @@
+{
+  "$comment": "115Deck 独立品牌配置（遵循 Frontend Standard v1.0.0 规范结构；独立原创品牌资产）。",
+  "standardVersion": "1.0",
+  "nameZh": "115Deck",
+  "nameEn": "115Deck",
+  "shortName": "115Deck",
+  "logoLight": "/brand/logo-light.svg",
+  "logoDark": "/brand/logo-dark.svg",
+  "appIcon": "/brand/mark.svg",
+  "favicon": "/brand/favicon.svg",
+  "logoClearSpaceRatio": 0.25,
+  "logoMinSizePx": 20,
+  "logoLockupMinHeightPx": 24,
+  "brandAssetStatus": "approved-project-original",
+  "brandOverrideStylesheet": null,
+  "themeOverrides": {
+    "light": {},
+    "dark": {}
+  },
+  "overrideApprovalReference": null,
+  "assetLicenseReference": "Apache-2.0 (115Deck original project artwork)"
+}

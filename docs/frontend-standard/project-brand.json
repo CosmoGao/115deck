@@ -1,0 +1,19 @@
+{
+  "$comment": "品牌配置示例，不是已确认品牌；按项目现有资产填写，null 表示尚未提供。覆盖不得降低主规范门槛。",
+  "standardVersion": "1.0",
+  "nameZh": null,
+  "nameEn": null,
+  "shortName": null,
+  "logoLight": null,
+  "logoDark": null,
+  "appIcon": null,
+  "favicon": null,
+  "logoClearSpaceRatio": 0.25,
+  "logoMinSizePx": 20,
+  "logoLockupMinHeightPx": 24,
+  "brandAssetStatus": "use-existing-or-text-only",
+  "brandOverrideStylesheet": null,
+  "themeOverrides": { "light": {}, "dark": {} },
+  "overrideApprovalReference": null,
+  "assetLicenseReference": null
+}
