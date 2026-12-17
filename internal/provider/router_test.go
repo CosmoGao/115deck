@@ -412,3 +412,258 @@ func TestRouter_RecoveryProbeNoConcurrentStormAndGuardsPolicyAndRisk(t *testing.
 		t.Fatalf("expected recordSuccess during active circuit window to preserve risk_paused, got %s", router.AccountStatus())
 	}
 }
+
+type mockExportDirProvider struct {
+	mockCloudProvider
+	exportCalls atomic.Int32
+	pollCalls   atomic.Int32
+	exportErr   error
+	pollErr     error
+	muExport    sync.Mutex
+}
+
+func (m *mockExportDirProvider) setExportErr(err error) {
+	m.muExport.Lock()
+	m.exportErr = err
+	m.muExport.Unlock()
+}
+
+func (m *mockExportDirProvider) setPollErr(err error) {
+	m.muExport.Lock()
+	m.pollErr = err
+	m.muExport.Unlock()
+}
+
+func (m *mockExportDirProvider) StartExportDir(_ context.Context, _ ExportDirRequest) (*ExportDirTask, error) {
+	m.exportCalls.Add(1)
+	m.muExport.Lock()
+	err := m.exportErr
+	m.muExport.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return &ExportDirTask{ExportID: "exp-1", ChannelUsed: m.channel}, nil
+}
+
+func (m *mockExportDirProvider) PollExportDir(_ context.Context, exportID string) (*ExportDirStatus, error) {
+	m.pollCalls.Add(1)
+	m.muExport.Lock()
+	err := m.pollErr
+	m.muExport.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return &ExportDirStatus{
+		ExportID:    exportID,
+		Completed:   true,
+		FileID:      "f-exp",
+		FileName:    "tree.txt",
+		PickCode:    "pc-exp",
+		ChannelUsed: m.channel,
+	}, nil
+}
+
+func TestRouter_ExportDirCapabilitiesMatrix(t *testing.T) {
+	oa := &mockCloudProvider{channel: ChannelOpenAPI}
+	ck := &mockExportDirProvider{mockCloudProvider: mockCloudProvider{channel: ChannelCookie}}
+
+	cases := []struct {
+		name          string
+		mode          RoutingMode
+		allowFallback bool
+		openAPI       CloudProvider
+		cookie        CloudProvider
+		wantChannel   ChannelType
+		wantExportDir bool
+	}{
+		{"openapi_only_with_cookie_and_fallback_true", RoutingOpenAPIOnly, true, oa, ck, ChannelOpenAPI, false},
+		{"openapi_only_without_openapi_never_leaks_cookie", RoutingOpenAPIOnly, true, nil, ck, "", false},
+		{"cookie_only_with_cookie", RoutingCookieOnly, false, oa, ck, ChannelCookie, true},
+		{"cookie_only_without_cookie", RoutingCookieOnly, true, oa, nil, "", false},
+		{"openapi_preferred_fallback_enabled_with_cookie", RoutingOpenAPIPreferred, true, oa, ck, ChannelOpenAPI, true},
+		{"openapi_preferred_fallback_disabled_with_cookie", RoutingOpenAPIPreferred, false, oa, ck, ChannelOpenAPI, false},
+		{"openapi_preferred_fallback_enabled_without_cookie", RoutingOpenAPIPreferred, true, oa, nil, ChannelOpenAPI, false},
+		{"openapi_preferred_only_cookie_fallback_enabled", RoutingOpenAPIPreferred, true, nil, ck, ChannelCookie, true},
+		{"openapi_preferred_only_cookie_fallback_disabled", RoutingOpenAPIPreferred, false, nil, ck, "", false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := NewRouter(RouterConfig{
+				AccountID:           "acc-cap",
+				RoutingMode:         tc.mode,
+				AllowCookieFallback: tc.allowFallback,
+				OpenAPI:             tc.openAPI,
+				Cookie:              tc.cookie,
+			})
+			caps := r.Capabilities()
+			if caps.Channel != tc.wantChannel || caps.ExportDir != tc.wantExportDir {
+				t.Fatalf("Capabilities()=%+v, want channel=%q export_dir=%v", caps, tc.wantChannel, tc.wantExportDir)
+			}
+		})
+	}
+
+	// 动态切换策略时 Capabilities().ExportDir 实时更新。
+	r := NewRouter(RouterConfig{
+		AccountID:           "acc-dyn",
+		RoutingMode:         RoutingOpenAPIPreferred,
+		AllowCookieFallback: false,
+		OpenAPI:             oa,
+		Cookie:              ck,
+	})
+	if r.Capabilities().ExportDir {
+		t.Fatalf("expected ExportDir=false initially")
+	}
+	r.UpdatePolicy(RoutingOpenAPIPreferred, true)
+	if !r.Capabilities().ExportDir || r.Capabilities().Channel != ChannelOpenAPI {
+		t.Fatalf("expected ExportDir=true on openapi channel after enabling fallback, got %+v", r.Capabilities())
+	}
+	r.UpdatePolicy(RoutingOpenAPIOnly, true)
+	if r.Capabilities().ExportDir {
+		t.Fatalf("expected ExportDir=false in openapi_only mode")
+	}
+}
+
+func TestRouter_ExportDirRoutingIsolationAndNoPermanentDegrade(t *testing.T) {
+	oa := &mockCloudProvider{channel: ChannelOpenAPI}
+	ck := &mockExportDirProvider{mockCloudProvider: mockCloudProvider{channel: ChannelCookie}}
+
+	// 1. openapi_only：直接返回 ErrUnsupportedCapability 且绝不触碰 Cookie。
+	rOnly := NewRouter(RouterConfig{
+		AccountID:           "acc-only",
+		RoutingMode:         RoutingOpenAPIOnly,
+		AllowCookieFallback: true,
+		OpenAPI:             oa,
+		Cookie:              ck,
+	})
+	if _, err := rOnly.StartExportDir(context.Background(), ExportDirRequest{RootCID: "0"}); !IsUnsupportedCapability(err) {
+		t.Fatalf("openapi_only StartExportDir expected ErrUnsupportedCapability, got %v", err)
+	}
+	if _, err := rOnly.PollExportDir(context.Background(), "exp-1"); !IsUnsupportedCapability(err) {
+		t.Fatalf("openapi_only PollExportDir expected ErrUnsupportedCapability, got %v", err)
+	}
+	if ck.exportCalls.Load() != 0 || ck.pollCalls.Load() != 0 {
+		t.Fatalf("openapi_only must never call cookie exporter")
+	}
+
+	// 2. openapi_preferred + allow_cookie_fallback=false：返回 ErrFallbackDisabled 且绝不触碰 Cookie。
+	rNoFallback := NewRouter(RouterConfig{
+		AccountID:           "acc-nofb",
+		RoutingMode:         RoutingOpenAPIPreferred,
+		AllowCookieFallback: false,
+		OpenAPI:             oa,
+		Cookie:              ck,
+	})
+	if _, err := rNoFallback.StartExportDir(context.Background(), ExportDirRequest{RootCID: "0"}); !errors.Is(err, ErrFallbackDisabled) {
+		t.Fatalf("expected ErrFallbackDisabled when fallback disabled, got %v", err)
+	}
+	if ck.exportCalls.Load() != 0 {
+		t.Fatalf("fallback disabled must not invoke cookie exporter")
+	}
+
+	// 3. openapi_preferred + allow_cookie_fallback=true + 无 Cookie：返回 ErrUnsupportedCapability。
+	rNoCookie := NewRouter(RouterConfig{
+		AccountID:           "acc-nock",
+		RoutingMode:         RoutingOpenAPIPreferred,
+		AllowCookieFallback: true,
+		OpenAPI:             oa,
+		Cookie:              nil,
+	})
+	if _, err := rNoCookie.StartExportDir(context.Background(), ExportDirRequest{RootCID: "0"}); !IsUnsupportedCapability(err) {
+		t.Fatalf("expected ErrUnsupportedCapability without cookie, got %v", err)
+	}
+
+	// 4. openapi_preferred + allow_cookie_fallback=true + Cookie 存在：
+	//    仅当次只读能力定向路由至 Cookie，绝不把常规 OpenAPI 状态永久降级为 degraded_cookie！
+	var transitions []StatusTransition
+	rDual := NewRouter(RouterConfig{
+		AccountID:           "acc-dual-exp",
+		RoutingMode:         RoutingOpenAPIPreferred,
+		AllowCookieFallback: true,
+		OpenAPI:             oa,
+		Cookie:              ck,
+		OnStatusChange: func(tr StatusTransition) {
+			transitions = append(transitions, tr)
+		},
+	})
+	task, err := rDual.StartExportDir(context.Background(), ExportDirRequest{RootCID: "0"})
+	if err != nil || task.ChannelUsed != ChannelCookie || task.ExportID != "exp-1" {
+		t.Fatalf("StartExportDir targeted cookie failed: task=%+v err=%v", task, err)
+	}
+	st, err := rDual.PollExportDir(context.Background(), task.ExportID)
+	if err != nil || !st.Completed || st.ChannelUsed != ChannelCookie {
+		t.Fatalf("PollExportDir targeted cookie failed: st=%+v err=%v", st, err)
+	}
+	if rDual.AccountStatus() != StatusActiveOpenAPI || rDual.ActiveChannel() != ChannelOpenAPI || rDual.State().Degraded {
+		t.Fatalf("targeted export_dir must NOT permanently degrade openapi router, state=%+v", rDual.State())
+	}
+	if len(transitions) != 0 {
+		t.Fatalf("targeted export_dir should not emit degraded transition, got %+v", transitions)
+	}
+	// 后续常规 ListDir 仍走 OpenAPI 通道。
+	list, err := rDual.ListDir(context.Background(), "0", 0, 100)
+	if err != nil || list.ChannelUsed != ChannelOpenAPI {
+		t.Fatalf("subsequent ListDir expected OpenAPI channel, got list=%+v err=%v", list, err)
+	}
+
+	// 5. cookie_only 直接走 Cookie。
+	rCookie := NewRouter(RouterConfig{
+		AccountID:   "acc-ck-only",
+		RoutingMode: RoutingCookieOnly,
+		Cookie:      ck,
+	})
+	if task, err := rCookie.StartExportDir(context.Background(), ExportDirRequest{RootCID: "0"}); err != nil || task.ChannelUsed != ChannelCookie {
+		t.Fatalf("cookie_only StartExportDir failed: task=%+v err=%v", task, err)
+	}
+}
+
+func TestRouter_ExportDirEnforcesRiskQuotaAndCircuitBreaker(t *testing.T) {
+	oa := &mockCloudProvider{channel: ChannelOpenAPI}
+	ck := &mockExportDirProvider{mockCloudProvider: mockCloudProvider{channel: ChannelCookie}}
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	guard := risk.NewGuard(risk.Config{
+		RequestsPerSecond: 1000,
+		Burst:             100,
+		Clock:             func() time.Time { return now },
+	})
+
+	router := NewRouter(RouterConfig{
+		AccountID:           "acc-exp-risk",
+		RoutingMode:         RoutingOpenAPIPreferred,
+		AllowCookieFallback: true,
+		OpenAPI:             oa,
+		Cookie:              ck,
+		RiskGuard:           guard,
+		Clock:               func() time.Time { return now },
+	})
+
+	// 1. StartExportDir 遭遇 429 立即触发全局单账号风控熔断。
+	ck.setExportErr(ErrRateLimited)
+	if _, err := router.StartExportDir(context.Background(), ExportDirRequest{RootCID: "0"}); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("expected ErrRateLimited, got %v", err)
+	}
+	if router.AccountStatus() != StatusRiskPaused {
+		t.Fatalf("expected StatusRiskPaused after export_dir 429, got %s", router.AccountStatus())
+	}
+
+	// 2. 熔断期间再次调用 PollExportDir 与常规 ListDir 均直接返回 risk.ErrCircuitOpen，不打上游。
+	pollBefore := ck.pollCalls.Load()
+	if _, err := router.PollExportDir(context.Background(), "exp-1"); !errors.Is(err, risk.ErrCircuitOpen) {
+		t.Fatalf("expected risk.ErrCircuitOpen during pause, got %v", err)
+	}
+	if ck.pollCalls.Load() != pollBefore {
+		t.Fatalf("PollExportDir must not hit upstream while circuit is open")
+	}
+
+	// 3. 人工解除后，PollExportDir 遇验证码同样触发熔断。
+	ck.setExportErr(nil)
+	ck.setPollErr(ErrCaptchaRequired)
+	router.ResumeFromRisk()
+	if _, err := router.PollExportDir(context.Background(), "exp-1"); !errors.Is(err, ErrCaptchaRequired) {
+		t.Fatalf("expected ErrCaptchaRequired, got %v", err)
+	}
+	if router.AccountStatus() != StatusRiskPaused {
+		t.Fatalf("expected StatusRiskPaused after captcha, got %s", router.AccountStatus())
+	}
+}

@@ -344,3 +344,30 @@ func TestClient_UploadInitCallbackArrayUnknownStatusAndNoHTMLEscape(t *testing.T
 		t.Fatalf("非法请求 must NOT map to ErrInvalidName: %v", err)
 	}
 }
+
+func TestClient_ListDirLimitClampedToMax1150(t *testing.T) {
+	var gotLimit string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotLimit = r.URL.Query().Get("limit")
+		_, _ = w.Write([]byte(`{"state":true,"count":0,"offset":0,"limit":1150,"data":[]}`))
+	}))
+	defer srv.Close()
+
+	client := NewClient(Config{
+		WebAPIBaseURL: srv.URL,
+		CookieSource: staticCookieSource{cs: CookieSet{
+			UID: "1001_A1_1", CID: "cid", SEID: "seid",
+		}},
+	})
+	if !client.Capabilities().ExportDir {
+		t.Fatalf("cookie client must declare Capabilities().ExportDir=true")
+	}
+
+	listing, err := client.ListDir(context.Background(), "0", 0, 5000)
+	if err != nil {
+		t.Fatalf("ListDir failed: %v", err)
+	}
+	if gotLimit != "1150" || listing.Limit != provider.MaxListDirLimit {
+		t.Fatalf("expected limit clamped to 1150, got query=%q listing.Limit=%d", gotLimit, listing.Limit)
+	}
+}

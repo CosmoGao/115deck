@@ -25,6 +25,8 @@ var (
 	ErrFallbackDisabled = errors.New("cookie fallback is disabled for account")
 	// ErrNotFound 表示远端目录或文件不存在。
 	ErrNotFound = errors.New("115 remote object not found")
+	// ErrUnsupportedCapability 表示当前通道或路由策略不支持所请求的可选能力（如 export_dir）。
+	ErrUnsupportedCapability = errors.New("115 provider capability not supported")
 )
 
 // APIError 封装 115 上游协议返回的标准化错误，同时保留 HTTP 状态码与业务码用于排障。
@@ -101,4 +103,9 @@ func IsOpenAPIUnavailable(err error) bool {
 // IsRiskTrigger 判断错误是否应立即触发全局单账号风控熔断。
 func IsRiskTrigger(err error) bool {
 	return IsRateLimited(err) || IsCaptchaRequired(err)
+}
+
+// IsUnsupportedCapability 判断错误是否属于通道或路由策略不支持的能力。
+func IsUnsupportedCapability(err error) bool {
+	return errors.Is(err, ErrUnsupportedCapability)
 }

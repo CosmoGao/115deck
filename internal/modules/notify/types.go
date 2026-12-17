@@ -11,15 +11,20 @@ const (
 	ChannelFeishu  = "feishu"
 	ChannelWebhook = "webhook"
 
-	EventAuthExpired  = "auth_expired"
-	EventRiskCircuit  = "risk_circuit"
-	EventSyncFailed   = "sync_failed"
-	EventSyncConflict = "sync_conflict"
-	EventTest         = "test"
+	EventAuthExpired    = "auth_expired"
+	EventRiskCircuit    = "risk_circuit"
+	EventSyncFailed     = "sync_failed"
+	EventSyncConflict   = "sync_conflict"
+	EventInsightsPatrol = "insights_patrol"
+	EventTest           = "test"
 
 	// 进程内同步模块向事件总线广播的告警事件类型。
 	BusEventSyncRunFailed   = "sync.run_failed"
 	BusEventSyncRunConflict = "sync.run_conflict"
+
+	// 进程内盘库治理模块向事件总线广播的巡检脱敏摘要事件类型。
+	BusEventInsightsPatrolCompleted = "insights.patrol_completed"
+	BusEventInsightsPatrolFailed    = "insights.patrol_failed"
 
 	utcTimestampLayout = "2006-01-02T15:04:05.000000000Z"
 )
@@ -99,6 +104,24 @@ type DeliveryResult struct {
 	SentAt      time.Time `json:"sent_at"`
 }
 
+// InsightsPatrolEventPayload 为盘库定时巡检完成/异常时发布至事件总线的脱敏摘要载荷。
+// 仅承载聚合统计指标，严禁写入真实文件名、相对路径、宿主机绝对路径或凭据。
+type InsightsPatrolEventPayload struct {
+	ScheduleID       string `json:"schedule_id,omitempty"`
+	ScheduleName     string `json:"schedule_name,omitempty"`
+	RunID            string `json:"run_id,omitempty"`
+	AccountID        string `json:"account_id,omitempty"`
+	Status           string `json:"status,omitempty"`
+	TotalFiles       int64  `json:"total_files"`
+	TotalBytes       int64  `json:"total_bytes,omitempty"`
+	ReclaimableBytes int64  `json:"reclaimable_bytes"`
+	DuplicateGroups  int64  `json:"duplicate_groups"`
+	LocalOnlyCount   int64  `json:"local_only_count"`
+	ConflictCount    int64  `json:"conflict_count"`
+	NamingIssueCount int64  `json:"naming_issue_count"`
+	ErrorMessage     string `json:"error_message,omitempty"`
+}
+
 // ValidateChannelType 校验渠道类型。
 func ValidateChannelType(t string) (string, error) {
 	norm := strings.ToLower(strings.TrimSpace(t))
@@ -136,7 +159,7 @@ func NormalizeEvents(raw []string) ([]string, error) {
 			continue
 		}
 		switch norm {
-		case EventAuthExpired, EventRiskCircuit, EventSyncFailed, EventSyncConflict:
+		case EventAuthExpired, EventRiskCircuit, EventSyncFailed, EventSyncConflict, EventInsightsPatrol:
 		default:
 			return nil, errors.New("unsupported alert event type: " + ev)
 		}

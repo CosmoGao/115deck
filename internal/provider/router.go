@@ -211,27 +211,49 @@ func (r *Router) AccountStatus() AccountStatus {
 	return r.status
 }
 
-// Capabilities 返回当前活跃通道的能力声明。
+// Capabilities 返回当前路由策略下精准聚合的能力声明。
+//   - openapi_only：仅返回 OpenAPI 能力（ExportDir=false）；
+//   - cookie_only：仅返回 Cookie 能力（已配置时 ExportDir=true）；
+//   - openapi_preferred：当前走 OpenAPI 且 allow_cookie_fallback=true 且 Cookie 具备 ExportDir 能力时，
+//     精准将 ExportDir 置为 true，反映只读目录树导出可定向路由至 Cookie 通道。
 func (r *Router) Capabilities() Capabilities {
 	r.mu.Lock()
-	ch := r.activeChannel
+	mode := r.mode
+	allowFallback := r.allowFallback
+	degraded := r.degraded
 	openAPI := r.openAPI
 	ck := r.cookie
 	r.mu.Unlock()
 
-	if ch == ChannelCookie && ck != nil {
-		return ck.Capabilities()
+	switch mode {
+	case RoutingOpenAPIOnly:
+		if openAPI != nil {
+			return openAPI.Capabilities()
+		}
+		return Capabilities{}
+	case RoutingCookieOnly:
+		if ck != nil {
+			return ck.Capabilities()
+		}
+		return Capabilities{}
+	case RoutingOpenAPIPreferred:
+		if degraded && allowFallback && ck != nil {
+			return ck.Capabilities()
+		}
+		if openAPI != nil {
+			caps := openAPI.Capabilities()
+			if allowFallback && ck != nil && ck.Capabilities().ExportDir {
+				caps.ExportDir = true
+			}
+			return caps
+		}
+		if allowFallback && ck != nil {
+			return ck.Capabilities()
+		}
+		return Capabilities{}
+	default:
+		return Capabilities{}
 	}
-	if ch == ChannelOpenAPI && openAPI != nil {
-		return openAPI.Capabilities()
-	}
-	if openAPI != nil {
-		return openAPI.Capabilities()
-	}
-	if ck != nil {
-		return ck.Capabilities()
-	}
-	return Capabilities{}
 }
 
 // ProbeOpenAPIRecovery 主动探测 OpenAPI 是否恢复可用；若恢复则从 degraded_cookie 切回 active_openapi。
@@ -426,6 +448,193 @@ func (r *Router) UploadResumeToken(ctx context.Context, req ResumeTokenRequest) 
 		out.ChannelUsed = ch
 	}
 	return out, nil
+}
+
+var _ DirTreeExporter = (*Router)(nil)
+
+// StartExportDir 按双模路由策略与全局风控守卫执行只读目录树异步导出。
+// 在 openapi_preferred 且开启 allow_cookie_fallback 时，仅本次只读能力调用定向路由至 Cookie 通道，
+// 绝不将常规 OpenAPI 路由状态永久降级为 degraded_cookie。
+func (r *Router) StartExportDir(ctx context.Context, req ExportDirRequest) (*ExportDirTask, error) {
+	var out *ExportDirTask
+	ch, err := r.executeDirExport(ctx, "exportDirStart", func(exp DirTreeExporter) error {
+		res, callErr := exp.StartExportDir(ctx, req)
+		if callErr != nil {
+			return callErr
+		}
+		out = res
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if out != nil {
+		out.ChannelUsed = ch
+	}
+	return out, nil
+}
+
+// PollExportDir 按双模路由策略与全局风控守卫轮询目录树导出任务状态。
+func (r *Router) PollExportDir(ctx context.Context, exportID string) (*ExportDirStatus, error) {
+	var out *ExportDirStatus
+	ch, err := r.executeDirExport(ctx, "exportDirPoll", func(exp DirTreeExporter) error {
+		res, callErr := exp.PollExportDir(ctx, exportID)
+		if callErr != nil {
+			return callErr
+		}
+		out = res
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if out != nil {
+		out.ChannelUsed = ch
+	}
+	return out, nil
+}
+
+func (r *Router) executeDirExport(ctx context.Context, op string, fn func(exp DirTreeExporter) error) (ChannelType, error) {
+	// 严格经由全局单账号风控守卫限流与熔断检查，绝不绕过 internal/risk。
+	if err := r.waitRiskQuota(ctx); err != nil {
+		return "", err
+	}
+
+	r.mu.Lock()
+	mode := r.mode
+	allowFallback := r.allowFallback
+	degraded := r.degraded
+	openAPI := r.openAPI
+	ck := r.cookie
+	r.mu.Unlock()
+
+	switch mode {
+	case RoutingOpenAPIOnly:
+		if openAPI != nil {
+			if exp, ok := openAPI.(DirTreeExporter); ok && openAPI.Capabilities().ExportDir {
+				return r.execDirExportOnChannel(exp, ChannelOpenAPI, StatusActiveOpenAPI, false, fn)
+			}
+		}
+		return ChannelOpenAPI, &APIError{
+			Sentinel:  ErrUnsupportedCapability,
+			Channel:   ChannelOpenAPI,
+			Operation: op,
+			Message:   "openapi_only routing mode does not support export_dir",
+		}
+
+	case RoutingCookieOnly:
+		if ck == nil {
+			return "", ErrChannelNotConfigured
+		}
+		exp, ok := ck.(DirTreeExporter)
+		if !ok || !ck.Capabilities().ExportDir {
+			return ChannelCookie, &APIError{
+				Sentinel:  ErrUnsupportedCapability,
+				Channel:   ChannelCookie,
+				Operation: op,
+				Message:   "cookie provider does not support export_dir",
+			}
+		}
+		return r.execDirExportOnChannel(exp, ChannelCookie, StatusActiveCookie, false, fn)
+
+	case RoutingOpenAPIPreferred:
+		if degraded {
+			if !allowFallback || ck == nil {
+				return "", ErrChannelNotConfigured
+			}
+			exp, ok := ck.(DirTreeExporter)
+			if !ok || !ck.Capabilities().ExportDir {
+				return ChannelCookie, &APIError{
+					Sentinel:  ErrUnsupportedCapability,
+					Channel:   ChannelCookie,
+					Operation: op,
+					Message:   "cookie provider does not support export_dir",
+				}
+			}
+			return r.execDirExportOnChannel(exp, ChannelCookie, StatusDegradedCookie, false, fn)
+		}
+
+		// 若 OpenAPI 通道自身声明支持（例如扩展实现或测试夹具），优先在 OpenAPI 上执行。
+		if openAPI != nil {
+			if exp, ok := openAPI.(DirTreeExporter); ok && openAPI.Capabilities().ExportDir {
+				return r.execDirExportOnChannel(exp, ChannelOpenAPI, StatusActiveOpenAPI, false, fn)
+			}
+		}
+
+		if !allowFallback {
+			return ChannelOpenAPI, &APIError{
+				Sentinel:  ErrFallbackDisabled,
+				Channel:   ChannelOpenAPI,
+				Operation: op,
+				Message:   "export_dir requires cookie fallback, which is disabled for this account",
+			}
+		}
+		if ck == nil {
+			return ChannelOpenAPI, &APIError{
+				Sentinel:  ErrUnsupportedCapability,
+				Channel:   ChannelOpenAPI,
+				Operation: op,
+				Message:   "export_dir is unsupported on openapi and cookie channel is not configured",
+			}
+		}
+		exp, ok := ck.(DirTreeExporter)
+		if !ok || !ck.Capabilities().ExportDir {
+			return ChannelCookie, &APIError{
+				Sentinel:  ErrUnsupportedCapability,
+				Channel:   ChannelCookie,
+				Operation: op,
+				Message:   "cookie provider does not support export_dir",
+			}
+		}
+		// 仅本次只读能力调用定向路由至 Cookie，不将常规 OpenAPI 路由状态降级为 degraded_cookie。
+		return r.execDirExportOnChannel(exp, ChannelCookie, StatusActiveOpenAPI, true, fn)
+
+	default:
+		return "", ErrChannelNotConfigured
+	}
+}
+
+func (r *Router) execDirExportOnChannel(
+	exp DirTreeExporter,
+	ch ChannelType,
+	nextStatus AccountStatus,
+	preserveOpenAPIRoute bool,
+	fn func(exp DirTreeExporter) error,
+) (ChannelType, error) {
+	err := fn(exp)
+	if err == nil {
+		if preserveOpenAPIRoute {
+			r.recordTargetedCookieSuccess()
+		} else {
+			r.recordSuccess(ch, nextStatus)
+		}
+		return ch, nil
+	}
+	if r.handleRiskIfNeeded(err) {
+		return ch, err
+	}
+	if IsAuthExpired(err) && !preserveOpenAPIRoute {
+		reason := "cookie auth expired during export_dir"
+		if ch == ChannelOpenAPI {
+			reason = "openapi auth expired during export_dir"
+		}
+		r.transitionTo(StatusAuthExpired, ch, reason)
+	}
+	return ch, err
+}
+
+func (r *Router) recordTargetedCookieSuccess() {
+	if r.riskGuard != nil {
+		r.riskGuard.RecordSuccess(r.accountID)
+		if r.riskGuard.State(r.accountID).Paused {
+			r.transitionTo(StatusRiskPaused, ChannelCookie, "preserving risk_paused during active circuit window")
+			return
+		}
+	}
+	r.mu.Lock()
+	// 仅更新 lastChannel，不改变 activeChannel / degraded / active_openapi 常规路由状态。
+	r.lastChannel = ChannelCookie
+	r.mu.Unlock()
 }
 
 func (r *Router) execute(ctx context.Context, fn func(p CloudProvider) error) (ChannelType, error) {

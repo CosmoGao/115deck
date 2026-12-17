@@ -256,6 +256,9 @@ func (c *Client) ListDir(ctx context.Context, cid string, offset, limit int64) (
 	if limit <= 0 {
 		limit = 200
 	}
+	if limit > provider.MaxListDirLimit {
+		limit = provider.MaxListDirLimit
+	}
 
 	query := url.Values{}
 	query.Set("cid", cid)

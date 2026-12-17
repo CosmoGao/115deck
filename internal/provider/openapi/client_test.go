@@ -333,3 +333,32 @@ func TestClient_HTTPTimeoutQRCode40199002IntStateAndStrictErrorMapping(t *testin
 		}
 	}
 }
+
+func TestClient_ListDirLimitClampedAndExportDirUnsupported(t *testing.T) {
+	var gotLimit string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotLimit = r.URL.Query().Get("limit")
+		_, _ = w.Write([]byte(`{"state":true,"code":0,"count":0,"offset":0,"limit":1150,"data":[]}`))
+	}))
+	defer srv.Close()
+
+	client := NewClient(Config{
+		APIBaseURL:  srv.URL,
+		TokenSource: newStubTokenSource("tok-1", 1),
+	})
+
+	if client.Capabilities().ExportDir {
+		t.Fatalf("openapi client must declare Capabilities().ExportDir=false")
+	}
+	if _, ok := any(client).(provider.DirTreeExporter); ok {
+		t.Fatalf("openapi client must not implement provider.DirTreeExporter")
+	}
+
+	listing, err := client.ListDir(context.Background(), "0", 0, 9999)
+	if err != nil {
+		t.Fatalf("ListDir failed: %v", err)
+	}
+	if gotLimit != "1150" || listing.Limit != provider.MaxListDirLimit {
+		t.Fatalf("expected limit clamped to 1150, got query=%q listing.Limit=%d", gotLimit, listing.Limit)
+	}
+}

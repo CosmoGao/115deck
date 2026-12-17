@@ -419,8 +419,106 @@ func (s *Service) eventToAlert(ev events.Event) (Alert, bool) {
 			},
 		}, true
 
+	case BusEventInsightsPatrolCompleted, BusEventInsightsPatrolFailed:
+		return buildInsightsPatrolAlert(ev.Type, ev.Payload, ts), true
+
 	default:
 		return Alert{}, false
+	}
+}
+
+func buildInsightsPatrolAlert(busEventType string, payload any, ts time.Time) Alert {
+	var m map[string]any
+	_ = remarshal(payload, &m)
+
+	// 采集可能误入载荷的敏感字面量仅用于强制擦除，绝不输出到通知内容。
+	sensitiveHints := collectSensitiveHints(m)
+	sanitize := func(raw string) string {
+		if strings.TrimSpace(raw) == "" {
+			return ""
+		}
+		return redact.SanitizeHostPaths(raw, sensitiveHints...)
+	}
+
+	scheduleID := strings.TrimSpace(stringFromMap(m, "schedule_id"))
+	rawScheduleName := nonEmpty(
+		stringFromMap(m, "schedule_name"),
+		nonEmpty(stringFromMap(m, "patrol_name"), nonEmpty(stringFromMap(m, "name"), scheduleID)),
+	)
+	scheduleName := sanitize(rawScheduleName)
+	if scheduleName == "" {
+		scheduleName = "盘库巡检"
+	}
+
+	accountID := strings.TrimSpace(stringFromMap(m, "account_id"))
+	runID := strings.TrimSpace(stringFromMap(m, "run_id"))
+	totalFiles := int64FromMap(m, "total_files")
+	reclaimableBytes := int64FromMap(m, "reclaimable_bytes")
+	if reclaimableBytes < 0 {
+		reclaimableBytes = 0
+	}
+	reclaimableHuman := formatHumanBytes(reclaimableBytes)
+	duplicateGroups := int64FromMap(m, "duplicate_groups")
+	localOnlyCount := int64FromMap(m, "local_only_count")
+	conflictCount := int64FromMap(m, "conflict_count")
+	namingIssueCount := int64FromMap(m, "naming_issue_count")
+
+	isFailed := busEventType == BusEventInsightsPatrolFailed
+	status := strings.TrimSpace(stringFromMap(m, "status"))
+	if status == "" {
+		if isFailed {
+			status = "failed"
+		} else {
+			status = "completed"
+		}
+	}
+
+	details := map[string]any{
+		"schedule_name":      scheduleName,
+		"status":             status,
+		"total_files":        totalFiles,
+		"reclaimable_bytes":  reclaimableBytes,
+		"reclaimable_human":  reclaimableHuman,
+		"duplicate_groups":   duplicateGroups,
+		"local_only_count":   localOnlyCount,
+		"conflict_count":     conflictCount,
+		"naming_issue_count": namingIssueCount,
+	}
+	if scheduleID != "" {
+		details["schedule_id"] = scheduleID
+	}
+
+	if isFailed {
+		errSummary := sanitize(nonEmpty(stringFromMap(m, "error_message"), stringFromMap(m, "error_summary")))
+		if errSummary == "" {
+			errSummary = "巡检执行异常，请前往 115Deck 面板查看详情"
+		}
+		details["error_summary"] = errSummary
+		return Alert{
+			EventType:  EventInsightsPatrol,
+			Severity:   "error",
+			Title:      fmt.Sprintf("盘库巡检「%s」执行异常", scheduleName),
+			Message:    fmt.Sprintf("巡检状态：%s；总文件数：%d；重复组数：%d（可回收冗余：%s / %d B）；本地独有：%d；同名冲突：%d；命名异常：%d。摘要：%s", status, totalFiles, duplicateGroups, reclaimableHuman, reclaimableBytes, localOnlyCount, conflictCount, namingIssueCount, errSummary),
+			AccountID:  accountID,
+			RunID:      runID,
+			OccurredAt: ts,
+			Details:    details,
+		}
+	}
+
+	severity := "info"
+	if conflictCount > 0 || namingIssueCount > 0 {
+		severity = "warning"
+	}
+	return Alert{
+		EventType:  EventInsightsPatrol,
+		Severity:   severity,
+		Title:      fmt.Sprintf("盘库巡检「%s」已完成", scheduleName),
+		Message:    fmt.Sprintf("巡检状态：%s；总文件数：%d；重复组数：%d（可回收冗余：%s / %d B）；本地独有：%d；同名冲突：%d；命名异常：%d。", status, totalFiles, duplicateGroups, reclaimableHuman, reclaimableBytes, localOnlyCount, conflictCount, namingIssueCount),
+		AccountID:  accountID,
+		RunID:      runID,
+		OccurredAt: ts,
+		Details:    details,
 	}
 }
 
@@ -591,6 +689,60 @@ func stringFromMap(m map[string]any, key string) string {
 		return v
 	}
 	return ""
+}
+
+func int64FromMap(m map[string]any, key string) int64 {
+	if m == nil {
+		return 0
+	}
+	switch v := m[key].(type) {
+	case float64:
+		return int64(v)
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case json.Number:
+		if iv, err := v.Int64(); err == nil {
+			return iv
+		}
+	}
+	return 0
+}
+
+func collectSensitiveHints(m map[string]any) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := []string{
+		"local_root", "source_path", "host_path",
+		"file_name", "filename", "rel_path", "file_path", "remote_path", "local_path",
+	}
+	hints := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if v := strings.TrimSpace(stringFromMap(m, k)); len(v) >= 2 {
+			hints = append(hints, v)
+		}
+	}
+	return hints
+}
+
+func formatHumanBytes(b int64) string {
+	if b < 0 {
+		b = 0
+	}
+	const unit = 1024
+	if b < unit {
+		return fmt.Sprintf("%d B", b)
+	}
+	units := []string{"KiB", "MiB", "GiB", "TiB", "PiB"}
+	val := float64(b)
+	idx := -1
+	for val >= unit && idx < len(units)-1 {
+		val /= unit
+		idx++
+	}
+	return fmt.Sprintf("%.2f %s", val, units[idx])
 }
 
 func nonEmpty(a, b string) string {

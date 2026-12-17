@@ -13,6 +13,9 @@ type ChannelType string
 const (
 	ChannelOpenAPI ChannelType = "openapi"
 	ChannelCookie  ChannelType = "cookie"
+
+	// MaxListDirLimit 为 115 OpenAPI 与 Cookie 通道单页列目录允许的最大条数上限。
+	MaxListDirLimit int64 = 1150
 )
 
 // RoutingMode 表示双模通道路由策略（与数据库 accounts.routing_mode 约束一致）。
@@ -192,4 +195,38 @@ type ResumeTokenRequest struct {
 type ResumeTokenResult struct {
 	OSS         OSSUploadParams `json:"oss"`
 	ChannelUsed ChannelType     `json:"channel_used,omitempty"`
+}
+
+// ExportDirRequest 为 115 异步目录树导出（export_dir）请求参数。
+type ExportDirRequest struct {
+	RootCID    string `json:"root_cid"`
+	TargetCID  string `json:"target_cid,omitempty"`
+	LayerLimit int    `json:"layer_limit,omitempty"`
+}
+
+// ExportDirTask 表示已提交的目录树异步导出任务句柄。
+type ExportDirTask struct {
+	ExportID    string      `json:"export_id"`
+	ChannelUsed ChannelType `json:"channel_used,omitempty"`
+}
+
+// ExportDirStatus 表示目录树异步导出任务的轮询状态与导出文件元信息。
+// Entries 为可选的结构化返回字段，便于扩展实现或确定性单测直接返回带完整元数据的节点列表。
+type ExportDirStatus struct {
+	ExportID    string      `json:"export_id"`
+	Completed   bool        `json:"completed"`
+	FileID      string      `json:"file_id,omitempty"`
+	FileName    string      `json:"file_name,omitempty"`
+	PickCode    string      `json:"pick_code,omitempty"`
+	Entries     []DirEntry  `json:"entries,omitempty"`
+	ChannelUsed ChannelType `json:"channel_used,omitempty"`
+}
+
+// ExportedTreeNode 表示从 115 目录树导出文本解析出的单个层级节点。
+type ExportedTreeNode struct {
+	Name          string `json:"name"`
+	RelPath       string `json:"rel_path"`
+	ParentRelPath string `json:"parent_rel_path"`
+	Depth         int    `json:"depth"`
+	IsDir         bool   `json:"is_dir"`
 }
