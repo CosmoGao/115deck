@@ -3,6 +3,7 @@ module github.com/CosmoGao/115deck
 go 1.24.0
 
 require (
+	filippo.io/nistec v0.0.3
 	github.com/aliyun/alibabacloud-oss-go-sdk-v2 v1.6.2
 	github.com/go-chi/chi/v5 v5.2.1
 	github.com/google/uuid v1.6.0

@@ -1,0 +1,667 @@
+package provider
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"time"
+
+	"github.com/CosmoGao/115deck/internal/events"
+	"github.com/CosmoGao/115deck/internal/risk"
+)
+
+const (
+	// DefaultOpenAPIUnavailableThreshold OpenAPI 连续不可用达到该次数后触发显式降级。
+	DefaultOpenAPIUnavailableThreshold = 2
+	// DefaultRecoveryProbeInterval 降级至 Cookie 后定期探测 OpenAPI 恢复的默认周期。
+	DefaultRecoveryProbeInterval = 5 * time.Minute
+	// EventRouterStatusChanged 账号双模路由与状态机变更事件类型。
+	EventRouterStatusChanged = "provider.status_changed"
+)
+
+// StatusTransition 描述账号双模状态机的一次显式迁移。
+type StatusTransition struct {
+	AccountID  string        `json:"account_id"`
+	From       AccountStatus `json:"from"`
+	To         AccountStatus `json:"to"`
+	Channel    ChannelType   `json:"channel,omitempty"`
+	Reason     string        `json:"reason,omitempty"`
+	OccurredAt time.Time     `json:"occurred_at"`
+}
+
+// RouterState 为双模路由器对外透出的实时运行态快照。
+type RouterState struct {
+	AccountID                  string        `json:"account_id"`
+	RoutingMode                RoutingMode   `json:"routing_mode"`
+	AllowCookieFallback        bool          `json:"allow_cookie_fallback"`
+	Status                     AccountStatus `json:"status"`
+	ActiveChannel              ChannelType   `json:"active_channel,omitempty"`
+	LastChannel                ChannelType   `json:"last_channel,omitempty"`
+	Degraded                   bool          `json:"degraded"`
+	ConsecutiveOpenAPIFailures int           `json:"consecutive_openapi_failures"`
+	LastOpenAPIProbeAt         *time.Time    `json:"last_openapi_probe_at,omitempty"`
+}
+
+// RouterConfig 配置双模通道路由器。
+type RouterConfig struct {
+	AccountID            string
+	RoutingMode          RoutingMode
+	AllowCookieFallback  bool
+	OpenAPI              CloudProvider
+	Cookie               CloudProvider
+	RiskGuard            *risk.Guard
+	EventBus             events.Bus
+	UnavailableThreshold int
+	RecoveryProbeEvery   time.Duration
+	Clock                func() time.Time
+	OnStatusChange       func(tr StatusTransition)
+}
+
+// Router 实现 OpenAPI 与独立端 Cookie 双模策略路由、显式降级、定期探测恢复与风控联动。
+type Router struct {
+	accountID        string
+	openAPI          CloudProvider
+	cookie           CloudProvider
+	riskGuard        *risk.Guard
+	eventBus         events.Bus
+	unavailThreshold int
+	probeInterval    time.Duration
+	now              func() time.Time
+	onStatusChange   func(tr StatusTransition)
+
+	mu                sync.Mutex
+	mode              RoutingMode
+	allowFallback     bool
+	status            AccountStatus
+	activeChannel     ChannelType
+	lastChannel       ChannelType
+	degraded          bool
+	consecOpenAPIFail int
+	lastProbeAt       time.Time
+}
+
+// NewRouter 创建双模通道路由器。
+func NewRouter(cfg RouterConfig) *Router {
+	mode := cfg.RoutingMode
+	if !mode.Valid() {
+		mode = RoutingOpenAPIPreferred
+	}
+	threshold := cfg.UnavailableThreshold
+	if threshold <= 0 {
+		threshold = DefaultOpenAPIUnavailableThreshold
+	}
+	probeEvery := cfg.RecoveryProbeEvery
+	if probeEvery <= 0 {
+		probeEvery = DefaultRecoveryProbeInterval
+	}
+	clock := cfg.Clock
+	if clock == nil {
+		clock = func() time.Time { return time.Now().UTC() }
+	}
+
+	r := &Router{
+		accountID:        cfg.AccountID,
+		openAPI:          cfg.OpenAPI,
+		cookie:           cfg.Cookie,
+		riskGuard:        cfg.RiskGuard,
+		eventBus:         cfg.EventBus,
+		unavailThreshold: threshold,
+		probeInterval:    probeEvery,
+		now:              clock,
+		onStatusChange:   cfg.OnStatusChange,
+		mode:             mode,
+		allowFallback:    cfg.AllowCookieFallback,
+	}
+	r.initStatusLocked()
+	return r
+}
+
+func (r *Router) initStatusLocked() {
+	switch r.mode {
+	case RoutingOpenAPIOnly:
+		if r.openAPI != nil {
+			r.status = StatusActiveOpenAPI
+			r.activeChannel = ChannelOpenAPI
+		} else {
+			r.status = StatusUnconfigured
+			r.activeChannel = ""
+		}
+	case RoutingCookieOnly:
+		if r.cookie != nil {
+			r.status = StatusActiveCookie
+			r.activeChannel = ChannelCookie
+		} else {
+			r.status = StatusUnconfigured
+			r.activeChannel = ""
+		}
+	case RoutingOpenAPIPreferred:
+		if r.openAPI != nil {
+			r.status = StatusActiveOpenAPI
+			r.activeChannel = ChannelOpenAPI
+		} else if r.allowFallback && r.cookie != nil {
+			r.status = StatusDegradedCookie
+			r.activeChannel = ChannelCookie
+			r.degraded = true
+		} else {
+			r.status = StatusUnconfigured
+			r.activeChannel = ""
+		}
+	}
+}
+
+// UpdatePolicy 动态更新账号的双模路由策略与 Cookie 自动降级开关。
+func (r *Router) UpdatePolicy(mode RoutingMode, allowCookieFallback bool) {
+	if !mode.Valid() {
+		return
+	}
+	r.mu.Lock()
+	r.mode = mode
+	r.allowFallback = allowCookieFallback
+	if mode != RoutingOpenAPIPreferred || !allowCookieFallback {
+		r.degraded = false
+		r.consecOpenAPIFail = 0
+	}
+	prev := r.status
+	r.initStatusLocked()
+	tr := r.makeTransitionLocked(prev, r.status, r.activeChannel, "routing policy updated")
+	r.mu.Unlock()
+
+	r.emitTransition(tr)
+}
+
+// State 返回路由器当前策略、状态机状态与实际通道快照。
+func (r *Router) State() RouterState {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	st := RouterState{
+		AccountID:                  r.accountID,
+		RoutingMode:                r.mode,
+		AllowCookieFallback:        r.allowFallback,
+		Status:                     r.status,
+		ActiveChannel:              r.activeChannel,
+		LastChannel:                r.lastChannel,
+		Degraded:                   r.degraded,
+		ConsecutiveOpenAPIFailures: r.consecOpenAPIFail,
+	}
+	if !r.lastProbeAt.IsZero() {
+		t := r.lastProbeAt
+		st.LastOpenAPIProbeAt = &t
+	}
+	return st
+}
+
+// ActiveChannel 返回当前规划使用的通道类型。
+func (r *Router) ActiveChannel() ChannelType {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.activeChannel
+}
+
+// LastChannel 返回最近一次真实执行业务请求的通道类型。
+func (r *Router) LastChannel() ChannelType {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.lastChannel
+}
+
+// AccountStatus 返回当前账号状态机状态。
+func (r *Router) AccountStatus() AccountStatus {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.status
+}
+
+// Capabilities 返回当前活跃通道的能力声明。
+func (r *Router) Capabilities() Capabilities {
+	r.mu.Lock()
+	ch := r.activeChannel
+	openAPI := r.openAPI
+	ck := r.cookie
+	r.mu.Unlock()
+
+	if ch == ChannelCookie && ck != nil {
+		return ck.Capabilities()
+	}
+	if ch == ChannelOpenAPI && openAPI != nil {
+		return openAPI.Capabilities()
+	}
+	if openAPI != nil {
+		return openAPI.Capabilities()
+	}
+	if ck != nil {
+		return ck.Capabilities()
+	}
+	return Capabilities{}
+}
+
+// ProbeOpenAPIRecovery 主动探测 OpenAPI 是否恢复可用；若恢复则从 degraded_cookie 切回 active_openapi。
+func (r *Router) ProbeOpenAPIRecovery(ctx context.Context) (bool, error) {
+	r.mu.Lock()
+	openAPI := r.openAPI
+	r.lastProbeAt = r.now()
+	r.mu.Unlock()
+
+	if openAPI == nil {
+		return false, ErrChannelNotConfigured
+	}
+	if err := r.waitRiskQuota(ctx); err != nil {
+		return false, err
+	}
+
+	_, err := openAPI.UserInfo(ctx)
+	if err != nil {
+		r.handleRiskIfNeeded(err)
+		return false, err
+	}
+
+	if r.riskGuard != nil {
+		r.riskGuard.RecordSuccess(r.accountID)
+	}
+	r.mu.Lock()
+	prev := r.status
+	r.degraded = false
+	r.consecOpenAPIFail = 0
+	r.activeChannel = ChannelOpenAPI
+	r.lastChannel = ChannelOpenAPI
+	r.status = StatusActiveOpenAPI
+	tr := r.makeTransitionLocked(prev, r.status, ChannelOpenAPI, "openapi recovery probe succeeded")
+	r.mu.Unlock()
+
+	r.emitTransition(tr)
+	return true, nil
+}
+
+// StartRecoveryProber 启动后台周期探测协程：当处于 degraded_cookie 时定期探测 OpenAPI 恢复。
+func (r *Router) StartRecoveryProber(ctx context.Context) {
+	ticker := time.NewTicker(r.probeInterval)
+	go func() {
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				st := r.State()
+				if st.Degraded && st.RoutingMode == RoutingOpenAPIPreferred {
+					_, _ = r.ProbeOpenAPIRecovery(ctx)
+				}
+			}
+		}
+	}()
+}
+
+// ResumeFromRisk 解除风控熔断并同步恢复账号状态机。
+func (r *Router) ResumeFromRisk() {
+	if r.riskGuard != nil {
+		r.riskGuard.ResumeAccount(r.accountID)
+	}
+	r.mu.Lock()
+	prev := r.status
+	if r.status == StatusRiskPaused {
+		switch {
+		case r.degraded && r.cookie != nil:
+			r.status = StatusDegradedCookie
+			r.activeChannel = ChannelCookie
+		case r.mode == RoutingCookieOnly && r.cookie != nil:
+			r.status = StatusActiveCookie
+			r.activeChannel = ChannelCookie
+		case r.openAPI != nil:
+			r.status = StatusActiveOpenAPI
+			r.activeChannel = ChannelOpenAPI
+		default:
+			r.status = StatusUnconfigured
+		}
+	}
+	tr := r.makeTransitionLocked(prev, r.status, r.activeChannel, "risk circuit resumed")
+	r.mu.Unlock()
+
+	r.emitTransition(tr)
+}
+
+// UserInfo 按双模策略执行用户信息查询并标记实际使用通道。
+func (r *Router) UserInfo(ctx context.Context) (*UserInfo, error) {
+	var out *UserInfo
+	ch, err := r.execute(ctx, func(p CloudProvider) error {
+		res, callErr := p.UserInfo(ctx)
+		if callErr != nil {
+			return callErr
+		}
+		out = res
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if out != nil {
+		out.ChannelUsed = ch
+	}
+	return out, nil
+}
+
+// ListDir 按双模策略执行分页目录列举并标记实际使用通道。
+func (r *Router) ListDir(ctx context.Context, cid string, offset, limit int64) (*DirListing, error) {
+	var out *DirListing
+	ch, err := r.execute(ctx, func(p CloudProvider) error {
+		res, callErr := p.ListDir(ctx, cid, offset, limit)
+		if callErr != nil {
+			return callErr
+		}
+		out = res
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if out != nil {
+		out.ChannelUsed = ch
+	}
+	return out, nil
+}
+
+// Mkdir 按双模策略执行目录创建并标记实际使用通道。
+func (r *Router) Mkdir(ctx context.Context, parentCID, name string) (*MkdirResult, error) {
+	var out *MkdirResult
+	ch, err := r.execute(ctx, func(p CloudProvider) error {
+		res, callErr := p.Mkdir(ctx, parentCID, name)
+		if callErr != nil {
+			return callErr
+		}
+		out = res
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if out != nil {
+		out.ChannelUsed = ch
+	}
+	return out, nil
+}
+
+// UploadInit 按双模策略执行上传初始化（三态结果）并标记实际使用通道。
+func (r *Router) UploadInit(ctx context.Context, req UploadInitRequest) (*UploadInitResult, error) {
+	var out *UploadInitResult
+	ch, err := r.execute(ctx, func(p CloudProvider) error {
+		res, callErr := p.UploadInit(ctx, req)
+		if callErr != nil {
+			return callErr
+		}
+		out = res
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if out != nil {
+		out.ChannelUsed = ch
+	}
+	return out, nil
+}
+
+// UploadResumeToken 按双模策略执行分片续传 STS 换签并标记实际使用通道。
+func (r *Router) UploadResumeToken(ctx context.Context, req ResumeTokenRequest) (*ResumeTokenResult, error) {
+	var out *ResumeTokenResult
+	ch, err := r.execute(ctx, func(p CloudProvider) error {
+		res, callErr := p.UploadResumeToken(ctx, req)
+		if callErr != nil {
+			return callErr
+		}
+		out = res
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if out != nil {
+		out.ChannelUsed = ch
+	}
+	return out, nil
+}
+
+func (r *Router) execute(ctx context.Context, fn func(p CloudProvider) error) (ChannelType, error) {
+	if err := r.waitRiskQuota(ctx); err != nil {
+		return "", err
+	}
+
+	r.mu.Lock()
+	mode := r.mode
+	allowFallback := r.allowFallback
+	degraded := r.degraded
+	shouldProbe := degraded && mode == RoutingOpenAPIPreferred && r.openAPI != nil &&
+		r.probeInterval > 0 && r.now().Sub(r.lastProbeAt) >= r.probeInterval
+	r.mu.Unlock()
+
+	if shouldProbe {
+		_, _ = r.ProbeOpenAPIRecovery(ctx)
+		r.mu.Lock()
+		degraded = r.degraded
+		r.mu.Unlock()
+	}
+
+	switch mode {
+	case RoutingOpenAPIOnly:
+		return r.execStrictOpenAPI(fn)
+	case RoutingCookieOnly:
+		return r.execStrictCookie(fn)
+	case RoutingOpenAPIPreferred:
+		if degraded {
+			return r.execDegradedCookie(fn)
+		}
+		return r.execOpenAPIPreferred(ctx, allowFallback, fn)
+	default:
+		return "", ErrChannelNotConfigured
+	}
+}
+
+func (r *Router) execStrictOpenAPI(fn func(p CloudProvider) error) (ChannelType, error) {
+	if r.openAPI == nil {
+		return "", ErrChannelNotConfigured
+	}
+	err := fn(r.openAPI)
+	if err == nil {
+		r.recordSuccess(ChannelOpenAPI, StatusActiveOpenAPI)
+		return ChannelOpenAPI, nil
+	}
+	if r.handleRiskIfNeeded(err) {
+		return ChannelOpenAPI, err
+	}
+	if IsAuthExpired(err) {
+		r.transitionTo(StatusAuthExpired, ChannelOpenAPI, "openapi auth expired")
+	}
+	return ChannelOpenAPI, err
+}
+
+func (r *Router) execStrictCookie(fn func(p CloudProvider) error) (ChannelType, error) {
+	if r.cookie == nil {
+		return "", ErrChannelNotConfigured
+	}
+	err := fn(r.cookie)
+	if err == nil {
+		r.recordSuccess(ChannelCookie, StatusActiveCookie)
+		return ChannelCookie, nil
+	}
+	if r.handleRiskIfNeeded(err) {
+		return ChannelCookie, err
+	}
+	if IsAuthExpired(err) {
+		r.transitionTo(StatusAuthExpired, ChannelCookie, "cookie auth expired")
+	}
+	return ChannelCookie, err
+}
+
+func (r *Router) execDegradedCookie(fn func(p CloudProvider) error) (ChannelType, error) {
+	if r.cookie == nil {
+		return "", ErrChannelNotConfigured
+	}
+	err := fn(r.cookie)
+	if err == nil {
+		r.recordSuccess(ChannelCookie, StatusDegradedCookie)
+		return ChannelCookie, nil
+	}
+	if r.handleRiskIfNeeded(err) {
+		return ChannelCookie, err
+	}
+	if IsAuthExpired(err) {
+		r.transitionTo(StatusAuthExpired, ChannelCookie, "cookie auth expired while degraded")
+	}
+	return ChannelCookie, err
+}
+
+func (r *Router) execOpenAPIPreferred(ctx context.Context, allowFallback bool, fn func(p CloudProvider) error) (ChannelType, error) {
+	if r.openAPI == nil {
+		if allowFallback && r.cookie != nil {
+			r.enterDegraded("openapi provider not configured; degraded to cookie")
+			return r.execDegradedCookie(fn)
+		}
+		return "", ErrChannelNotConfigured
+	}
+
+	err := fn(r.openAPI)
+	if err == nil {
+		r.recordSuccess(ChannelOpenAPI, StatusActiveOpenAPI)
+		return ChannelOpenAPI, nil
+	}
+
+	// 风控 405/429/验证码属于账号级限制，严禁通过切换 Cookie 规避，必须立即全局熔断。
+	if r.handleRiskIfNeeded(err) {
+		return ChannelOpenAPI, err
+	}
+
+	if IsOpenAPIUnavailable(err) {
+		r.mu.Lock()
+		r.consecOpenAPIFail++
+		fails := r.consecOpenAPIFail
+		threshold := r.unavailThreshold
+		r.mu.Unlock()
+
+		// 未显式开启 allow_cookie_fallback 时严禁越权切换至 Cookie。
+		if !allowFallback || r.cookie == nil {
+			return ChannelOpenAPI, err
+		}
+		if fails >= threshold {
+			r.enterDegraded("openapi consecutive unavailability reached threshold")
+			if waitErr := r.waitRiskQuota(ctx); waitErr != nil {
+				return ChannelCookie, waitErr
+			}
+			return r.execDegradedCookie(fn)
+		}
+		return ChannelOpenAPI, err
+	}
+
+	if IsAuthExpired(err) {
+		if allowFallback && r.cookie != nil {
+			r.enterDegraded("openapi auth expired; degraded to cookie fallback")
+			if waitErr := r.waitRiskQuota(ctx); waitErr != nil {
+				return ChannelCookie, waitErr
+			}
+			return r.execDegradedCookie(fn)
+		}
+		r.transitionTo(StatusAuthExpired, ChannelOpenAPI, "openapi auth expired without fallback")
+		return ChannelOpenAPI, err
+	}
+
+	return ChannelOpenAPI, err
+}
+
+func (r *Router) waitRiskQuota(ctx context.Context) error {
+	if r.riskGuard == nil {
+		return nil
+	}
+	if err := r.riskGuard.WaitRequest(ctx, r.accountID); err != nil {
+		if errors.Is(err, risk.ErrCircuitOpen) {
+			r.transitionTo(StatusRiskPaused, r.ActiveChannel(), err.Error())
+		}
+		return err
+	}
+	return nil
+}
+
+func (r *Router) handleRiskIfNeeded(err error) bool {
+	if !IsRiskTrigger(err) {
+		return false
+	}
+	trigger := risk.TriggerRateLimit
+	if IsCaptchaRequired(err) {
+		trigger = risk.TriggerCaptcha
+	}
+	if r.riskGuard != nil {
+		r.riskGuard.TriggerCircuit(r.accountID, trigger, err.Error())
+	}
+	r.transitionTo(StatusRiskPaused, r.ActiveChannel(), err.Error())
+	return true
+}
+
+func (r *Router) enterDegraded(reason string) {
+	r.mu.Lock()
+	prev := r.status
+	r.degraded = true
+	r.lastProbeAt = r.now()
+	r.activeChannel = ChannelCookie
+	r.status = StatusDegradedCookie
+	tr := r.makeTransitionLocked(prev, r.status, ChannelCookie, reason)
+	r.mu.Unlock()
+
+	r.emitTransition(tr)
+}
+
+func (r *Router) recordSuccess(ch ChannelType, nextStatus AccountStatus) {
+	if r.riskGuard != nil {
+		r.riskGuard.RecordSuccess(r.accountID)
+	}
+	r.mu.Lock()
+	prev := r.status
+	if ch == ChannelOpenAPI {
+		r.consecOpenAPIFail = 0
+		r.degraded = false
+	}
+	r.activeChannel = ch
+	r.lastChannel = ch
+	r.status = nextStatus
+	tr := r.makeTransitionLocked(prev, r.status, ch, "request succeeded")
+	r.mu.Unlock()
+
+	r.emitTransition(tr)
+}
+
+func (r *Router) transitionTo(next AccountStatus, ch ChannelType, reason string) {
+	r.mu.Lock()
+	prev := r.status
+	r.status = next
+	if ch != "" {
+		r.lastChannel = ch
+	}
+	tr := r.makeTransitionLocked(prev, next, ch, reason)
+	r.mu.Unlock()
+
+	r.emitTransition(tr)
+}
+
+func (r *Router) makeTransitionLocked(from, to AccountStatus, ch ChannelType, reason string) *StatusTransition {
+	if from == to {
+		return nil
+	}
+	return &StatusTransition{
+		AccountID:  r.accountID,
+		From:       from,
+		To:         to,
+		Channel:    ch,
+		Reason:     reason,
+		OccurredAt: r.now(),
+	}
+}
+
+func (r *Router) emitTransition(tr *StatusTransition) {
+	if tr == nil {
+		return
+	}
+	if r.onStatusChange != nil {
+		r.onStatusChange(*tr)
+	}
+	if r.eventBus != nil {
+		r.eventBus.Publish(events.Event{
+			Type:      EventRouterStatusChanged,
+			Timestamp: tr.OccurredAt,
+			Payload:   *tr,
+		})
+	}
+}
