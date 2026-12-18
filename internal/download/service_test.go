@@ -862,3 +862,247 @@ waitWritten2:
 		t.Fatalf("expected cancelled after CancelTask, got %+v (err=%v)", cancelled, err)
 	}
 }
+
+func TestServiceChecksumMismatchResumeRedownloadsFromZero(t *testing.T) {
+	ctx := context.Background()
+	database := openTestDB(t)
+	seedTestAccount(t, database, "acc-1")
+
+	goodBytes := bytes.Repeat([]byte("GOOD-PAYLOAD-BYTES-"), 128)
+	corruptBytes := bytes.Repeat([]byte("BAD!-PAYLOAD-BYTES-"), 128) // 与 goodBytes 等长但 SHA-1 不同
+	if len(goodBytes) != len(corruptBytes) {
+		t.Fatalf("fixture length mismatch")
+	}
+	wantSHA1 := sha1HexUpper(goodBytes)
+
+	var (
+		serveGood   atomic.Bool
+		httpReqs    atomic.Int32
+		secondRange string
+		mu          sync.Mutex
+	)
+	cdnSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := httpReqs.Add(1)
+		if n == 2 {
+			mu.Lock()
+			secondRange = r.Header.Get("Range")
+			mu.Unlock()
+		}
+		if serveGood.Load() {
+			w.Header().Set("ETag", `"etag-good"`)
+			w.Header().Set("Content-Length", strconv.Itoa(len(goodBytes)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(goodBytes)
+			return
+		}
+		w.Header().Set("ETag", `"etag-corrupt"`)
+		w.Header().Set("Content-Length", strconv.Itoa(len(corruptBytes)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(corruptBytes)
+	}))
+	defer cdnSrv.Close()
+
+	stubProv := &stubCloudProvider{
+		urlFn: func(ctx context.Context, pickCode string) (*provider.DownloadURLResult, error) {
+			return &provider.DownloadURLResult{
+				URL:         cdnSrv.URL + "/" + pickCode,
+				ChannelUsed: provider.ChannelOpenAPI,
+			}, nil
+		},
+	}
+
+	dlDir := t.TempDir()
+	zero := 0
+	svc := NewService(ServiceConfig{
+		DB:             database,
+		Accounts:       &stubAccountRuntime{providers: map[string]provider.CloudProvider{"acc-1": stubProv}},
+		DownloadDir:    dlDir,
+		DataDir:        t.TempDir(),
+		HTTPClient:     cdnSrv.Client(),
+		CheckMountFunc: mockMountRW,
+	})
+
+	// 1. 首次下载收到等长损坏数据 -> ErrChecksumMismatch -> failed，损坏 .part 被清理且不落盘
+	task, err := svc.CreateTask(ctx, CreateTaskInput{
+		AccountID:      "acc-1",
+		SourceType:     SourceTypeFile,
+		PickCode:       "pc-corrupt-resume",
+		FileName:       "verify-resume.bin",
+		ExpectedSize:   int64(len(goodBytes)),
+		ExpectedSHA1:   wantSHA1,
+		FileIntervalMS: &zero,
+		JitterMS:       &zero,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask failed: %v", err)
+	}
+	failedTask := waitForTaskStatus(t, svc, task.ID, TaskStatusFailed)
+	if !failedTask.Resumable || failedTask.FailedFiles != 1 {
+		t.Fatalf("expected failed resumable task, got %+v", failedTask)
+	}
+	if _, statErr := os.Lstat(filepath.Join(dlDir, "verify-resume.bin")); !os.IsNotExist(statErr) {
+		t.Fatalf("final file must not exist after checksum mismatch, statErr=%v", statErr)
+	}
+	if _, partErr := os.Lstat(filepath.Join(dlDir, "verify-resume.bin"+PartFileSuffix)); !os.IsNotExist(partErr) {
+		t.Fatalf("corrupted .part must be removed after checksum mismatch, partErr=%v", partErr)
+	}
+	itemsAfterFail, err := svc.ListItems(ctx, task.ID, ListItemsFilter{})
+	if err != nil || len(itemsAfterFail.Items) != 1 {
+		t.Fatalf("ListItems after fail: %+v (err=%v)", itemsAfterFail, err)
+	}
+	if itemsAfterFail.Items[0].DownloadedBytes != 0 || itemsAfterFail.Items[0].ETag != "" {
+		t.Fatalf("expected item downloaded_bytes=0 and etag='' reset, got %+v", itemsAfterFail.Items[0])
+	}
+
+	// 2. 上游恢复正常数据后调用 ResumeTask -> 必须从 0 重新发起 HTTP 请求并校验落盘成功
+	serveGood.Store(true)
+	if _, err := svc.ResumeTask(ctx, task.ID); err != nil {
+		t.Fatalf("ResumeTask after checksum mismatch failed: %v", err)
+	}
+	doneTask := waitForTaskStatus(t, svc, task.ID, TaskStatusCompleted)
+	if doneTask.CompletedFiles != 1 || doneTask.FailedFiles != 0 {
+		t.Fatalf("expected completed task after resume, got %+v", doneTask)
+	}
+	if httpReqs.Load() != 2 {
+		t.Fatalf("expected 2 HTTP download requests (initial corrupt + fresh resume), got %d", httpReqs.Load())
+	}
+	mu.Lock()
+	gotSecondRange := secondRange
+	mu.Unlock()
+	if gotSecondRange != "" {
+		t.Fatalf("expected fresh full download without Range header on resume, got Range=%q", gotSecondRange)
+	}
+	got, err := os.ReadFile(filepath.Join(dlDir, "verify-resume.bin"))
+	if err != nil || !bytes.Equal(got, goodBytes) {
+		t.Fatalf("final recovered file content mismatch (err=%v)", err)
+	}
+}
+
+func TestServiceRouterRiskCircuitSingleTripNoDoubleTrigger(t *testing.T) {
+	ctx := context.Background()
+	database := openTestDB(t)
+	seedTestAccount(t, database, "acc-router-risk")
+
+	bus := events.NewMemoryBus()
+	evCh, evCancel := bus.Subscribe(ctx, 64)
+	defer evCancel()
+
+	rg := risk.NewGuard(risk.Config{
+		RequestsPerSecond: 100,
+		Burst:             100,
+		FileInterval:      0,
+		FileJitter:        0,
+		BackoffLadder:     []time.Duration{1 * time.Minute, 5 * time.Minute},
+		EventBus:          bus,
+	})
+
+	// 构造返回 HTTP 429 的 CDN，用于同时验证场景 B（CDN 直接 429 仍触发单次熔断）
+	cdnSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer cdnSrv.Close()
+
+	var upstreamRateLimited atomic.Bool
+	upstreamRateLimited.Store(true)
+
+	openAPIStub := &stubCloudProvider{
+		urlFn: func(ctx context.Context, pickCode string) (*provider.DownloadURLResult, error) {
+			if upstreamRateLimited.Load() {
+				return nil, &provider.APIError{
+					Sentinel:   provider.ErrRateLimited,
+					Channel:    provider.ChannelOpenAPI,
+					Operation:  "downloadURL",
+					HTTPStatus: http.StatusTooManyRequests,
+					Message:    "upstream 429 rate limited",
+				}
+			}
+			return &provider.DownloadURLResult{
+				URL:         cdnSrv.URL + "/cdn-429",
+				ChannelUsed: provider.ChannelOpenAPI,
+			}, nil
+		},
+	}
+
+	router := provider.NewRouter(provider.RouterConfig{
+		AccountID:           "acc-router-risk",
+		RoutingMode:         provider.RoutingOpenAPIOnly,
+		AllowCookieFallback: false,
+		OpenAPI:             openAPIStub,
+		RiskGuard:           rg,
+		EventBus:            bus,
+	})
+
+	rt := &stubAccountRuntime{
+		providers: map[string]provider.CloudProvider{"acc-router-risk": router},
+		riskGuard: rg,
+	}
+
+	dlDir := t.TempDir()
+	zero := 0
+	svc := NewService(ServiceConfig{
+		DB:             database,
+		Accounts:       rt,
+		EventBus:       bus,
+		DownloadDir:    dlDir,
+		DataDir:        t.TempDir(),
+		HTTPClient:     cdnSrv.Client(),
+		CheckMountFunc: mockMountRW,
+	})
+
+	drainCircuitEvents := func() int {
+		count := 0
+		deadline := time.After(120 * time.Millisecond)
+		for {
+			select {
+			case ev := <-evCh:
+				if ev.Type == risk.EventCircuitOpened {
+					count++
+				}
+			case <-deadline:
+				return count
+			}
+		}
+	}
+
+	// 场景 A：真实 provider.Router.GetDownloadURL 返回一次 ErrRateLimited
+	// Router.handleRiskIfNeeded 已触发 1 次 TriggerCircuit，Service 绝不能二次触发（TripCount 必须为 1，事件仅 1 次）。
+	task, err := svc.CreateTask(ctx, CreateTaskInput{
+		AccountID:      "acc-router-risk",
+		SourceType:     SourceTypeFile,
+		PickCode:       "pc-router-429",
+		FileName:       "risk-router.bin",
+		ExpectedSize:   1024,
+		FileIntervalMS: &zero,
+		JitterMS:       &zero,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask (router 429) failed: %v", err)
+	}
+	waitForTaskStatus(t, svc, task.ID, TaskStatusPausedRisk)
+
+	stA := rg.State("acc-router-risk")
+	if !stA.Paused || stA.TripCount != 1 {
+		t.Fatalf("expected single circuit trip (Paused=true, TripCount=1), got %+v", stA)
+	}
+	if eventsA := drainCircuitEvents(); eventsA != 1 {
+		t.Fatalf("expected exactly 1 risk.circuit_opened event from Router, got %d", eventsA)
+	}
+
+	// 场景 B：解除风控后上游取链成功，但 CDN 直接返回 HTTP 429 -> Service 仍应单次触发熔断（TripCount == 1，事件仅 1 次）。
+	router.ResumeFromRisk()
+	upstreamRateLimited.Store(false)
+	_ = drainCircuitEvents()
+
+	if _, err := svc.ResumeTask(ctx, task.ID); err != nil {
+		t.Fatalf("ResumeTask (cdn 429) failed: %v", err)
+	}
+	waitForTaskStatus(t, svc, task.ID, TaskStatusPausedRisk)
+
+	stB := rg.State("acc-router-risk")
+	if !stB.Paused || stB.TripCount != 1 {
+		t.Fatalf("expected single circuit trip on CDN 429 (Paused=true, TripCount=1), got %+v", stB)
+	}
+	if eventsB := drainCircuitEvents(); eventsB != 1 {
+		t.Fatalf("expected exactly 1 risk.circuit_opened event on CDN 429, got %d", eventsB)
+	}
+}

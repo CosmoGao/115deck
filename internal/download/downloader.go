@@ -88,6 +88,7 @@ type Downloader struct {
 	progressBytes    int64
 	maxURLRefreshes  int
 	linkFunc         func(oldname, newname string) error
+	beforeOpenPart   func(partAbs string) // 仅用于包内单测确定性注入写前 TOCTOU 窗口
 }
 
 // NewDownloader 创建单文件断点下载器。
@@ -437,6 +438,10 @@ func (d *Downloader) Download(ctx context.Context, req DownloadRequest) (*Downlo
 		partExists = true
 
 		if streamErr != nil {
+			// 路径隔离违例（如写 .part 前检测到 TOCTOU 符号链接替换）必须立即终止并保留哨兵错误，绝不换链重试。
+			if errors.Is(streamErr, ErrPathIsolationViolation) {
+				return nil, streamErr
+			}
 			if ctx.Err() != nil {
 				return &DownloadResult{
 					ExpectedSize:    expectedSize,
@@ -518,13 +523,16 @@ func (d *Downloader) Download(ctx context.Context, req DownloadRequest) (*Downlo
 	}
 	verifiedSHA1 := strings.ToUpper(strings.TrimSpace(hashRes.FullSHA1))
 	if expectedSHA1 != "" && !strings.EqualFold(verifiedSHA1, expectedSHA1) {
+		// 完整 .115deck.part 全量 SHA-1 校验不通过，说明断点文件已损坏不可续传：
+		// 安全清理该 .part（拒绝跟随符号链接）并重置已下载偏移与 ETag，确保后续 ResumeTask 可从 0 重新下载，绝不落盘至最终目标文件。
+		_ = removeIfRegular(target.PartAbsPath)
 		return &DownloadResult{
 			ExpectedSize:    expectedSize,
 			ExpectedSHA1:    expectedSHA1,
-			DownloadedBytes: hashRes.Size,
+			DownloadedBytes: 0,
 			VerifiedSHA1:    verifiedSHA1,
 			PartRelPath:     target.PartRelPath,
-			ETag:            etag,
+			ETag:            "",
 			ChannelUsed:     channelUsed,
 			Resumed:         resumedAny,
 		}, fmt.Errorf("%w: expected %s, got %s", ErrChecksumMismatch, expectedSHA1, verifiedSHA1)
@@ -610,6 +618,9 @@ func (d *Downloader) writeStreamToPart(
 	rateLimiter *transfer.RateLimiter,
 	onProgress func(DownloadProgress),
 ) (int64, error) {
+	if d.beforeOpenPart != nil {
+		d.beforeOpenPart(partAbs)
+	}
 	// 打开前再次 Lstat 确认不是符号链接。
 	if info, err := os.Lstat(partAbs); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {

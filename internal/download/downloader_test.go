@@ -407,6 +407,7 @@ func TestDownloaderChecksumMismatchRefusesCommit(t *testing.T) {
 	wrongSHA1 := sha1HexUpper([]byte("expected-different-content"))
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"etag-bad"`)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(payload)
 	}))
@@ -429,8 +430,14 @@ func TestDownloaderChecksumMismatchRefusesCommit(t *testing.T) {
 	if res == nil || res.VerifiedSHA1 != sha1HexUpper(payload) {
 		t.Fatalf("expected actual computed sha1 in result, got %+v", res)
 	}
+	if res.DownloadedBytes != 0 || res.ETag != "" {
+		t.Fatalf("expected DownloadedBytes=0 and ETag='' after checksum mismatch cleanup, got %+v", res)
+	}
 	if _, statErr := os.Lstat(filepath.Join(dlDir, "integrity.bin")); !os.IsNotExist(statErr) {
 		t.Fatalf("final file must NOT be created on checksum mismatch, statErr=%v", statErr)
+	}
+	if _, partErr := os.Lstat(filepath.Join(dlDir, "integrity.bin"+PartFileSuffix)); !os.IsNotExist(partErr) {
+		t.Fatalf("corrupted .part must be removed on checksum mismatch, partErr=%v", partErr)
 	}
 }
 
@@ -649,5 +656,93 @@ func TestDownloaderTOCTOUSymlinkSwapBeforeCommitBlocked(t *testing.T) {
 	}
 	if _, statErr := os.Lstat(victimTarget); !os.IsNotExist(statErr) {
 		t.Fatalf("outside victim target must not be written! statErr=%v", statErr)
+	}
+}
+
+func TestDownloaderTOCTOUSymlinkBeforeOpenPartAbortsImmediately(t *testing.T) {
+	payload := []byte("must-never-follow-part-symlink-or-retry")
+	wantSHA1 := sha1HexUpper(payload)
+
+	cases := []struct {
+		name   string
+		inject func(partAbs, victimTarget string) error
+	}{
+		{
+			name: "part replaced with symlink to outside",
+			inject: func(partAbs, victimTarget string) error {
+				return os.Symlink(victimTarget, partAbs)
+			},
+		},
+		{
+			name: "part replaced with directory",
+			inject: func(partAbs, victimTarget string) error {
+				return os.Mkdir(partAbs, 0o755)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			outsideDir := filepath.Join(root, "outside")
+			dlDir := filepath.Join(root, "downloads")
+			for _, d := range []string{outsideDir, dlDir} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatalf("mkdir %s: %v", d, err)
+				}
+			}
+			victimTarget := filepath.Join(outsideDir, "victim.txt")
+
+			var (
+				fetchCalls atomic.Int32
+				cdnCalls   atomic.Int32
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				cdnCalls.Add(1)
+				w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(payload)
+			}))
+			defer srv.Close()
+
+			pg := NewPathGuard(PathGuardConfig{
+				DownloadDir:    dlDir,
+				DataDir:        filepath.Join(root, "data"),
+				ExtraForbidden: []string{outsideDir},
+				CheckMountFunc: mockMountRW,
+			})
+			dl := NewDownloader(DownloaderConfig{
+				PathGuard:       pg,
+				HTTPClient:      srv.Client(),
+				MaxURLRefreshes: 3,
+			})
+			injected := false
+			dl.beforeOpenPart = func(partAbs string) {
+				if !injected {
+					injected = true
+					_ = tc.inject(partAbs, victimTarget)
+				}
+			}
+
+			_, err := dl.Download(context.Background(), DownloadRequest{
+				PickCode:     "pc-toctou-open",
+				RelPath:      "part-swap.bin",
+				ExpectedSize: int64(len(payload)),
+				ExpectedSHA1: wantSHA1,
+				FetchURL: func(ctx context.Context, pickCode string) (*provider.DownloadURLResult, error) {
+					fetchCalls.Add(1)
+					return &provider.DownloadURLResult{URL: srv.URL + "/part-swap"}, nil
+				},
+			})
+			if !errors.Is(err, ErrPathIsolationViolation) {
+				t.Fatalf("expected ErrPathIsolationViolation preserved, got %v", err)
+			}
+			if fetchCalls.Load() != 1 || cdnCalls.Load() != 1 {
+				t.Fatalf("expected immediate abort without URL refresh retries (fetchCalls=1, cdnCalls=1), got fetch=%d cdn=%d", fetchCalls.Load(), cdnCalls.Load())
+			}
+			if _, statErr := os.Lstat(victimTarget); !os.IsNotExist(statErr) {
+				t.Fatalf("outside victim must never be written, statErr=%v", statErr)
+			}
+		})
 	}
 }

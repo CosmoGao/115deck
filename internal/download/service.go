@@ -1248,19 +1248,22 @@ func (s *Service) processItem(runCtx context.Context, handle *activeTaskHandle, 
 		safeErr := s.sanitizeError(err)
 
 		// 2. 风控熔断/限流/验证码：复位项为 pending（保留 .part 断点），触发任务转 paused_risk。
+		// 当底层 provider.Router 已触发风控熔断（Paused==true）时绝不二次调用 TriggerCircuit，
+		// 避免单次上游风控导致退避阶梯跳级与重复告警；同时保留 CDN 直接返回 HTTP 429/405 时的单次熔断能力。
 		if isRiskError(err) {
-			if rg := s.accounts.RiskGuard(); rg != nil && !errors.Is(err, risk.ErrCircuitOpen) {
-				trigger := risk.TriggerRateLimit
-				if provider.IsCaptchaRequired(err) {
-					trigger = risk.TriggerCaptcha
-				}
-				rg.TriggerCircuit(task.AccountID, trigger, safeErr)
-			}
 			s.requeueItem(item.ID, savedBytes, savedETag, safeErr)
 			if savedChannel != "" {
 				_, _ = s.db.ExecContext(bgCtx, `UPDATE download_tasks SET channel_used = ?, updated_at = ? WHERE id = ?`, savedChannel, nowStr, task.ID)
 			}
-			handle.triggerStop(stopKindRisk, safeErr)
+			if handle.triggerStop(stopKindRisk, safeErr) {
+				if rg := s.accounts.RiskGuard(); rg != nil && provider.IsRiskTrigger(err) && !rg.State(task.AccountID).Paused {
+					trigger := risk.TriggerRateLimit
+					if provider.IsCaptchaRequired(err) {
+						trigger = risk.TriggerCaptcha
+					}
+					rg.TriggerCircuit(task.AccountID, trigger, safeErr)
+				}
+			}
 			return
 		}
 
@@ -1277,6 +1280,9 @@ func (s *Service) processItem(runCtx context.Context, handle *activeTaskHandle, 
 		itemErrMsg := safeErr
 		if errors.Is(err, ErrChecksumMismatch) {
 			itemErrMsg = "checksum_mismatch: " + safeErr
+			// 损坏的 .part 已被清理，同步归零已下载字节与 ETag 以便后续 ResumeTask 从 0 干净重下。
+			savedBytes = 0
+			savedETag = ""
 		}
 		verified := ""
 		if res != nil {
