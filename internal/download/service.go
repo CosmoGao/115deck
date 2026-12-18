@@ -2053,6 +2053,8 @@ func (s *Service) withImmediateTx(ctx context.Context, fn func(conn *sql.Conn) e
 	defer func() { _ = conn.Close() }()
 
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		// 取消可能发生在 SQLite 已取得写锁、驱动返回结果之前。归还连接前释放可能已开启的事务。
+		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
 		return fmt.Errorf("begin immediate tx: %w", err)
 	}
 	if err := fn(conn); err != nil {

@@ -978,6 +978,22 @@ func TestServiceChecksumMismatchResumeRedownloadsFromZero(t *testing.T) {
 	}
 }
 
+func TestCancelledClaimReleasesSQLiteWriter(t *testing.T) {
+	database := openTestDB(t)
+	database.SetMaxOpenConns(1)
+	svc := NewService(ServiceConfig{DB: database})
+	// 模拟恢复后立即取消，下一次领取会复用同一个连接或由驱动替换的连接。
+	for i := 0; i < 64; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		go cancel()
+		_, _ = svc.claimNextItem(ctx, "cancelled")
+		<-ctx.Done()
+		if _, err := svc.claimNextItem(context.Background(), "next"); err != nil {
+			t.Fatalf("claim after cancellation %d: %v", i, err)
+		}
+	}
+}
+
 func TestServiceRouterRiskCircuitSingleTripNoDoubleTrigger(t *testing.T) {
 	ctx := context.Background()
 	database := openTestDB(t)
