@@ -47,6 +47,7 @@
 - `docs/protocol-spike-v0.2.md`：v0.2 目录树快照协议 Spike 核验报告（OpenAPI/Cookie 分页上限 `1150`、原生 `export_dir` 限制与双策略回退决策）
 - `docs/releases/v0.1.0.md`：`v0.1.0` 发布归档记录
 - `docs/releases/v0.2.0.md`：`v0.2.0` 发布归档记录
+- `docs/releases/v0.3.0.md`：`v0.3.0` 发布归档记录
 - `docs/frontend-standard/`：`Frontend Standard v1.0.0` 仓内固定副本（含 `MANIFEST.sha256`、`validate.py`）
 
 ### Go 后端模块（`internal/`）
