@@ -4,7 +4,7 @@
 
 ## 1. 核验背景与目标
 
-115Deck v0.3 引入「校验补全下载（`download`）」、「离线下载/转存编排（`offline`）」与「分级 API Key / 同二进制 CLI / MCP Server」三大能力域。在进入并行引擎实现之前，本报告完成四项前置 Spike 核验：
+115Deck v0.3 引入「校验补全下载（`download`）」、「离线下载/转存编排（`offline`）」与「分级 API Key / 同二进制 CLI / MCP Server」三大能力域。本报告记录四项协议选型与实现核验：
 
 1. **115 OpenAPI 通道（`proapi.115.com`）** 的直链获取与离线任务新增/查询/配额协议细节、返回体兼容形态与零云端删改约束；
 2. **115 独立端 Cookie 通道（`proapi.115.com` / `webapi.115.com` / `115.com`）** 的净室纯 Go M115 RSA/XOR 直链获取协议、`webapi` 兼容直链解析、`User-Agent` 签名绑定机制与离线任务签名/提交/列表协议；
@@ -24,7 +24,7 @@ OpenAPI 通道全部业务请求沿用 `internal/provider/openapi.Client` 的受
 | **端点与方法** | `POST https://proapi.115.com/open/ufile/downurl` |
 | **请求头与表单** | `Authorization: Bearer <access_token>`、一致的 `User-Agent`；`application/x-www-form-urlencoded` 表单字段 `pick_code=<pick_code>` |
 | **响应结构兼容** | 115 开放平台标准返回为 `data` 内以 `file_id` 为键的 map 嵌套结构：`{"<file_id>": {"file_name": "...", "file_size": 1024, "pick_code": "...", "sha1": "...", "url": {"url": "https://..."}}}`；适配器同时兼容 `url` 为纯字符串与扁平 `data: {"url": "...", "file_name": ...}` 形态 |
-| **CDN 时效解析** | 解析下载直链查询参数中的 Unix 秒级过期时间戳（如 `t` / `Expires` / `expires`）填充至 `DownloadURLResult.ExpiresAt`，便于下载引擎在长传或临近过期前触发自动换链 |
+| **CDN 时效解析** | 解析下载直链查询参数中的 Unix 秒级过期时间戳（如 `t` / `Expires` / `expires`）填充至 `DownloadURLResult.ExpiresAt`，下载器在发起请求前检查剩余有效期，临近过期（5 秒内）重新取链 |
 | **UA 强绑定与内存隔离** | **115 CDN 签名与取链 `User-Agent` 强绑定**（取链与后续 HTTP `GET`/`Range` 下载必须复用同一 `User-Agent`，否则上游返回 `403`）。适配器将请求所用 `User-Agent` 精确写入 `DownloadURLResult.Headers`；`Headers` 字段声明 `json:"-"`，**仅驻留内存、严禁落盘、入日志或序列化输出** |
 
 ### 2.2 离线下载（`AddOfflineTasks` / `ListOfflineTasks` / `OfflineQuota`）
@@ -114,6 +114,12 @@ Cookie 通道同样**严禁实现或调用 `ac=task_del`、`ac=task_clear` 或�
 **选型结论**：采用**纯 Go 标准库实现 MCP JSON-RPC 2.0 Server**（服务端 Streamable HTTP + 同二进制 `115deck mcp` `StdioBridge`），零外部依赖、最小攻击面、权限单真源。
 
 ---
+
+### 5.1 最终接入与可复现测试
+
+- CLI 的 `DECK_SERVER_URL` 默认指向 `http://127.0.0.1:8115`。`115deck mcp` 要求提供 API Key，按行桥接 JSON-RPC。HTTP 通知返回空体 `202`，stdio 不输出通知响应。已鉴权的 `read` 调用写工具在 HTTP `200` 的 JSON-RPC 错误中返回 `-32003` 和 `data.code=insufficient_scope`。工具清单见[接口契约](api.md)。
+- `go test ./internal/provider/... ./internal/download ./internal/offline` 覆盖双通道模拟响应、换链、Range、校验失败拒绝落盘和清理本地记录零上游调用。
+- `bash scripts/smoke-e2e.sh --image 115deck:smoke --mode upgrade-v02` 使用[本地构建的镜像](../AGENTS.md)及临时 TLS 证书，将测试容器的 `proapi.115.com` 解析到回环。模拟端只接受预设接口，从第 6 字节断点续传，核对完整文件哈希与远端任务列表。该测试验证真实客户端与服务端的衔接，不对生产 115 账号发起请求，无法证明实时上游可用性。
 
 ## 6. 依赖与许可证合规审计结论
 

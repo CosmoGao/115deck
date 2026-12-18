@@ -6,7 +6,7 @@
 
 **115Deck v0.3（双向与开放：校验补全下载、离线下载编排与 CLI / MCP Agent 化）** 在 `v0.1` 单容器双模同步底座与 `v0.2` 零流量盘库治理的基础上，安全补齐三项高频能力：
 
-1. **带 SHA-1 校验的断点续传批量补全下载（`DeckModule: download`）**：在用户显式挂载独立读写卷 `DECK_DOWNLOAD_DIR`（默认 `/downloads`）的前提下，支持单文件、云端目录递归以及直接联动 `v0.2` 离线比对「云端独有（`remote_only`）」条目批量补全下载；通过 `PathGuard` 双向物理隔离守卫、HTTP `Range` 断点续传、流式下行限速、直链过期自动换链、全量流式 SHA-1 校验与原子提交落盘，严守源盘 `:ro` 零写入与防静默覆盖红线。
+1. **带 SHA-1 校验的断点续传批量补全下载（`DeckModule: download`）**：在用户显式挂载独立读写卷 `DECK_DOWNLOAD_DIR`（建议挂载点 `/downloads`，默认禁用）的前提下，支持单文件、云端目录递归以及直接联动 `v0.2` 离线比对「云端独有（`remote_only`）」条目批量补全下载；通过 `PathGuard` 双向物理隔离守卫、HTTP `Range` 断点续传、流式下行限速、直链过期自动换链、全量流式 SHA-1 校验与原子提交落盘，严守源盘 `:ro` 零写入与防静默覆盖红线。
 2. **115 离线下载 / 转存任务编排（`DeckModule: offline`）**：支持磁力/ed2k/HTTP(S)/FTP/Thunder 链接校验脱敏与批量提交至指定 115 目录、低频风控保护远端状态同步、SSE 实时推送与去重脱敏通知，全程严守**云端零删改红线**。
 3. **分级 API Key、OpenAPI 3.1、同二进制 CLI 与纯 Go MCP Server**：激活 `001_init.sql` 预留的 `api_keys` 表，落地 `read`（默认最小权限）/ `operate`（显式授权受控触发）两级 API Key 与 Admin Session 三层权限硬隔离矩阵；归档与路由强一致校验的 `docs/openapi.yaml`；在同一 Go 二进制下提供结构化 CLI 子命令与纯 Go 零外部依赖 MCP Server（Streamable HTTP `POST /api/v1/mcp` + `115deck mcp` `stdio` 桥接）。
 
@@ -239,6 +239,7 @@ erDiagram
 
 1. **显式 opt-in 启用**：
    - `Config.DownloadDir` 仅由环境变量 `DECK_DOWNLOAD_DIR` 注入，未设置时默认为空字符串（禁用落盘），保证 `v0.1`/`v0.2` 存量容器无配置升级时绝不意外写入容器 overlayfs；
+   - 部署时必须确认宿主机卷来源互不重叠。容器内路径检查无法识别所有不同挂载点背后的目录别名。
    - `InspectStorage` 检查目录是否存在、是否为绝对路径、是否为目录，并复用只读 `/proc/self/mountinfo` 探测挂载态（严禁通过写探针文件探测），若为只读（`ro`）则标记禁用并拒绝创建任务。
 2. **双向路径重叠与符号链接逃逸防护**：
    - 动态收集系统禁区（`DataDir`、`/data`、`/sources`）及 SQLite 中全部已配置 `local_root`（`sync_jobs`、`compare_runs`、`naming_audit_runs`、`patrol_schedules`）；
@@ -279,10 +280,12 @@ sequenceDiagram
     end
 ```
 
+下载器始终计算完整文件的 `verified_sha1`。优先对照任务指定或目录元数据中的 `expected_sha1`，缺失时尝试使用取链接口的 `sha1`。若两者均缺失，仅能记录实际摘要，无法确认和云端内容一致。需要严格比对时，请在单文件任务中显式传入可信摘要。
+
 ### 4.3 三种任务来源与低风控调度
 
 - **任务来源**：`file`（单文件）、`dir`（云端目录递归，支持复用新鲜 `remote_tree_cache` 或受风控守卫分页列举）、`compare_remote_only`（直接导入 `v0.2` `compare_items` 中 `category='remote_only'` 条目批量补全）。
-- **低风控队列**：默认 `concurrency = 1`（合法上限 `4`）、`file_interval_ms = 2000`、`jitter_ms = 500`，按 `expected_size DESC, rel_path ASC` 大文件优先出队；支持运行中暂停/恢复/取消、重启自愈（保留 `.115deck.part` 断点）、节流 SSE 进度推送与完成/失败脱敏通知。
+- **低风控队列**：默认 `concurrency = 1`（合法上限 `4`）、`file_interval_ms = 2000`、`jitter_ms = 500`，按 `expected_size DESC, rel_path ASC` 大文件优先出队；支持运行中暂停/恢复/取消。重启将残留运行态转为 `interrupted`，保留 `.115deck.part` 等待恢复。支持节流 SSE 进度推送与完成/失败脱敏通知。
 
 ---
 
@@ -290,7 +293,7 @@ sequenceDiagram
 
 1. **链接校验与脱敏**：支持 `magnet:`、`ed2k://`、`http://`、`https://`、`ftp://`、`thunder://` 批量提交（单次上限 50 条），拒绝 `file://`/`javascript:` 等非法协议；持久化 `source_url_masked`（隐藏 HTTP 查询参数及磁力链接私有 tracker `passkey`/`token`）与 `source_url_hash = SHA256(rawURL)`，从磁力链接提取标准化 `info_hash` 便于远端对账。
 2. **低频风控轮询与去重通知**：
-   - 后台 Poller（默认周期 `60s` + 抖动）**仅在数据库存在活跃（`submitted`/`pending`/`downloading`）本地任务时**发起按账号受限页数（最多 5 页）的远端列表同步；无活跃任务时零上游请求，账号处于 `risk_paused`/`auth_expired` 时自动跳过；
+   - 后台 Poller（默认周期 `60s`，抖动窗口 `10s`）**仅在数据库存在活跃（`submitted`/`pending`/`downloading`）本地任务时**发起按账号受限页数（最多 5 页）的远端列表同步；无活跃任务时零上游请求，账号处于 `risk_paused`/`auth_expired` 时自动跳过；
    - 状态进入 `completed` 或 `failed` 且 `notify_sent == 0` 时原子置 `1` 并向 `events.Bus` 发布 `offline.task_completed` / `offline.task_failed` 脱敏摘要事件，杜绝重复告警。
 3. **云端零删改硬约束**：
    - 仅支持新增提交、本地历史查询、远端配额/任务只读查看与手动同步；
@@ -309,14 +312,15 @@ sequenceDiagram
 | 路由 / 能力层级 | 匿名 | `read` API Key（默认） | `operate` API Key | 管理员 Session |
 | --- | --- | --- | --- | --- |
 | 公开健康/认证（`/api/v1/health`、`/api/v1/auth/{status,setup,login}`） | 允许 | 允许 | 允许 | 允许 |
-| 只读查询与盘库审计（`/api/v1/capabilities`、`/api/v1/events`、`/api/v1/settings` GET、`/api/v1/diagnostics/export`、`/api/v1/accounts*` GET、`/api/v1/modules/*/GET`） | `401` | **允许**（`accounts` 擦除 `app_id`） | **允许**（`accounts` 擦除 `app_id`） | **允许** |
+| 只读查询与盘库审计（`/api/v1/capabilities`、`/api/v1/events`、`/api/v1/settings` GET、`/api/v1/diagnostics/export`、账号列表、账号详情与目录查询、`GET /api/v1/modules/*`） | `401` | **允许**（`accounts` 擦除 `app_id`） | **允许**（`accounts` 擦除 `app_id`） | **允许** |
+| `POST /api/v1/mcp` | `401` | 11 个只读工具 | 11 个只读和 6 个受控工具 | 同 `operate` |
 | 受控触发与任务编排（`POST /api/v1/accounts/{id}/probe`、`/api/v1/modules/{sync,insights,download,offline}/*` 写操作） | `401` | **`403 insufficient_scope`** | **允许** | **允许** |
-| 高敏管理（改密、系统设置写、账号增删改/路由/扫码/Cookie 导入/风控解除、通知渠道写/测、API Key CRUD/吊销） | `401` | **`403 admin_session_required`** | **`403 admin_session_required`** | **允许** |
+| 高敏管理（`GET /api/v1/auth/me`、登出、改密、系统设置写、账号增删改/路由/扫码/Cookie 导入/风控解除、通知渠道写/测、API Key CRUD/吊销） | `401` | **`403 admin_session_required`** | **`403 admin_session_required`** | **允许** |
 | 云端删改已有文件 / 删除云端离线文件 | **不存在** | **不存在** | **不存在** | **不存在** |
 
 ### 6.2 OpenAPI 3.1 契约与路由强一致校验
 
-- `docs/openapi.yaml` 以 `openapi: 3.1.0` 完整声明所有 `/api/v1/*` 路径、方法、请求/响应 Schema、`components.securitySchemes`（`sessionCookie` + `bearerApiKey`）及每端点 `x-required-scope`；
+- [`docs/openapi.yaml`](openapi.yaml) 以 `openapi: 3.1.0` 完整声明所有 `/api/v1/*` 路径、方法、请求/响应 Schema、`components.securitySchemes`（`sessionCookie` + `bearerApiKey`）及每端点 `x-required-scope`；
 - `internal/server/openapi_parity_test.go` 通过 `chi.Walk` 遍历真实路由并与 `docs/openapi.yaml` 做双向集合断言（纯 Go 解析，零新增外部 YAML 依赖），防止契约漂移。
 
 ### 6.3 同二进制结构化 CLI 与纯 Go MCP Server 双传输
@@ -369,3 +373,16 @@ sequenceDiagram
 | 外部 Agent 通过 MCP 或 API Key 越权触发写入/管理操作 | 高 | 全路由三层硬隔离；Bearer 失效不回退 Cookie；MCP `tools/list` 按 scope 裁剪、`tools/call` 服务端二次强检；彻底不注册任何高敏管理与云端删改工具 |
 | 同二进制 CLI / MCP 直连 SQLite 争抢主容器 `flock` | 中 | CLI 与 `115deck mcp` 一律通过 HTTP + Bearer API Key 通信，零本地数据库直连 |
 | `003_v03_tasks.sql` 升级破坏存量 `v0.1`/`v0.2` 数据库 | 中 | 严禁修改 `001`/`002`；单元测试覆盖全新库、`001 → 003` 与 `002 → 003` 无损升级及约束校验；Stage 5 配套双版本非 root 容器升级冒烟 |
+
+### 8.3 单容器集成验证
+
+从仓库根目录运行 [AGENTS.md](../AGENTS.md) 中的四种 `--image` 冒烟。所有模式都在一次性非 root 容器中检查管理会话、只读源、锁、分级密钥、CLI、HTTP / stdio MCP、诊断脱敏及优雅停机和重启。
+
+| 模式 | 专项断言 |
+| --- | --- |
+| `full` | 空库冷启动，未配置下载卷时拒绝下载，原有盘库与同步流程可用 |
+| `downloads` | 空库显式挂载独立卷，拒绝目标指向源盘、数据目录或包含穿越片段 |
+| `upgrade-v01` | 真实 001 旧库迁移至 schema 3，既有缓存可直接用于比对和体检 |
+| `upgrade-v02` | 001 + 002 旧库及快照、比对、命名、巡检历史保留，实际执行模拟上游下载和离线任务 |
+
+两条升级路径均在停机后比较主密钥及旧表原有列，检查 SQLite 完整性、外键与迁移序号。账号路由在启动时重写 `accounts.updated_at`，该列独立检查时间不回退。验证命令只使用合成数据，测试私钥和模拟服务不进入正式镜像。

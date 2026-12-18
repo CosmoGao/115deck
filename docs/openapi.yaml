@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: 115Deck API
-  version: 0.3.0
+  version: "0.3-dev"
   summary: 115Deck 单容器个人/家庭 NAS 115 网盘统一增值工作台 REST、SSE 与 MCP API 规范
   description: |
     115Deck v0.3 完整 HTTP API 规范（Apache-2.0）。
@@ -431,6 +431,10 @@ paths:
     post:
       tags: [MCP]
       summary: Streamable HTTP MCP JSON-RPC 2.0 端点（默认只读，写工具需 operate 二次校验）
+      description: |
+        仅 POST。read 可见 11 个只读工具，operate 或管理员会话增加 6 个受控触发工具。
+        tools/call 二次检查权限，越权在 HTTP 200 内返回 JSON-RPC -32003，data.code 为 insufficient_scope。
+        无 id 的通知返回空体 202。同二进制 115deck mcp 以 stdio 逐行桥接此端点。
       operationId: handleMCP
       x-required-scope: read
       security:
@@ -451,6 +455,12 @@ paths:
                 $ref: '#/components/schemas/MCPJsonRpcResponse'
         '202':
           description: 通知类消息（如 notifications/initialized）已接收，无响应体
+        '413':
+          description: 请求体超过 2 MiB
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPJsonRpcResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -2710,6 +2720,8 @@ paths:
           in: query
           schema:
             type: integer
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
       responses:
         '200':
           description: 下载任务列表
@@ -2729,6 +2741,9 @@ paths:
     post:
       tags: [Download]
       summary: 创建校验补全下载任务（受 /downloads 路径隔离约束，严禁覆盖，需 operate 权限）
+      description: |
+        未配置 DECK_DOWNLOAD_DIR 返回 409 download_dir_not_configured，只读或不可用分别返回 409 download_dir_read_only 或 download_dir_unavailable。
+        目标指向 /sources、/data、同步源或含路径穿越返回 400 path_isolation_violation。禁止覆盖。
       operationId: createDownloadTask
       x-required-scope: operate
       security:
@@ -2756,6 +2771,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/ForbiddenScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
         '409':
           $ref: '#/components/responses/Conflict'
         '429':
@@ -3033,7 +3050,13 @@ paths:
             type: string
             enum: [submitted, pending, downloading, completed, failed, unknown]
         - $ref: '#/components/parameters/Page'
-        - $ref: '#/components/parameters/PageSize'
+        - name: page_size
+          in: query
+          schema:
+            type: integer
+            default: 20
+            minimum: 1
+            maximum: 200
       responses:
         '200':
           description: 本地离线任务分页
@@ -3072,7 +3095,7 @@ paths:
               $ref: '#/components/schemas/SubmitOfflineTasksRequest'
       responses:
         '201':
-          description: 批量提交摘要
+          description: 批量提交摘要，逐条检查 tasks 和 failed_count 确认是否存在上游拒绝
           content:
             application/json:
               schema:
@@ -3428,6 +3451,8 @@ components:
 
     DownloadStorageStatus:
       type: object
+      description: 未配置时 configured 和 enabled 均为 false，isolated 为 true 仅表示无路径重叠。
+      required: [configured, enabled, isolated, mount_status]
       properties:
         configured:
           type: boolean
@@ -3437,6 +3462,7 @@ components:
           type: boolean
         mount_status:
           type: string
+          enum: ['', rw, ro, unknown]
         reason:
           type: string
 
@@ -3544,10 +3570,16 @@ components:
     CreateAPIKeyRequest:
       type: object
       required: [name]
+      description: 默认 read，operate 自动包含 read。过期时间和有效天数互斥，不传则不过期。
+      not:
+        required: [expires_at, expires_in_days]
       properties:
         name:
           type: string
+          minLength: 1
+          maxLength: 80
         scopes:
+          default: [read]
           type: array
           items:
             type: string
@@ -4195,6 +4227,7 @@ components:
           type: integer
         status:
           type: string
+          enum: [pending, running, paused, paused_risk, cancelled, completed, completed_with_issues, failed, interrupted]
         total_files:
           type: integer
         completed_files:
@@ -4213,10 +4246,46 @@ components:
           type: boolean
         resumable:
           type: boolean
+        remote_cid:
+          type: string
+        remote_path_display:
+          type: string
+        compare_run_id:
+          type: string
+        file_interval_ms:
+          type: integer
+        jitter_ms:
+          type: integer
+        channel_used:
+          type: string
+        error_message:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        started_at:
+          type: string
+          format: date-time
+        finished_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
 
     CreateDownloadTaskRequest:
       type: object
       required: [source_type]
+      oneOf:
+        - properties:
+            source_type: {const: file}
+          required: [account_id, pick_code, file_name]
+        - properties:
+            source_type: {const: dir}
+          required: [account_id, remote_cid]
+        - properties:
+            source_type: {const: compare_remote_only}
+          required: [compare_run_id]
       properties:
         account_id:
           type: string
@@ -4237,6 +4306,7 @@ components:
           type: integer
         expected_sha1:
           type: string
+          description: 单文件可指定 40 位十六进制摘要。若上游和输入均无摘要，则只计算实际 SHA-1。
         remote_cid:
           type: string
         remote_path_display:
@@ -4251,15 +4321,28 @@ components:
             type: integer
         dest_subdir:
           type: string
+          description: 只允许相对子目录，禁止绝对路径、点段和符号链接逃逸
         conflict_policy:
+          default: skip_and_record
           type: string
           enum: [skip_and_record, rename_with_suffix]
         concurrency:
           type: integer
           minimum: 1
           maximum: 4
+          default: 1
+        file_interval_ms:
+          type: integer
+          minimum: 0
+          default: 2000
+        jitter_ms:
+          type: integer
+          minimum: 0
+          default: 500
         rate_limit_kbps:
           type: integer
+          minimum: 0
+          default: 0
 
     DownloadItem:
       type: object
@@ -4288,8 +4371,30 @@ components:
           type: string
         status:
           type: string
+          enum: [pending, downloading, verifying, completed, skipped_verified, conflict, paused, cancelled, failed]
         conflict_reason:
           type: string
+        account_id:
+          type: string
+        remote_file_id:
+          type: string
+        remote_path:
+          type: string
+        etag:
+          type: string
+        attempts:
+          type: integer
+        last_error:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        completed_at:
+          type: string
+          format: date-time
 
     OfflineSummary:
       type: object
@@ -4312,6 +4417,9 @@ components:
           type: integer
         unknown_tasks:
           type: integer
+        last_synced_at:
+          type: string
+          format: date-time
 
     OfflineQuota:
       type: object
@@ -4354,14 +4462,43 @@ components:
           type: integer
         status:
           type: string
+          enum: [submitted, pending, downloading, completed, failed, unknown]
         progress_percent:
           type: number
         notify_sent:
           type: boolean
+        target_path_display:
+          type: string
+        remote_file_id:
+          type: string
+        remote_status_code:
+          type: integer
+        channel_used:
+          type: string
+        error_message:
+          type: string
+        submitted_at:
+          type: string
+          format: date-time
+        last_synced_at:
+          type: string
+          format: date-time
+        completed_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
 
     SubmitOfflineTasksRequest:
       type: object
       required: [account_id]
+      description: 每条链接最多 4096 字节，urls 为空时使用 url。仅新增云端任务。
+      anyOf:
+        - required: [url]
+        - required: [urls]
+          properties:
+            urls: {minItems: 1}
       properties:
         account_id:
           type: string
@@ -4369,6 +4506,7 @@ components:
           type: string
         urls:
           type: array
+          maxItems: 50
           items:
             type: string
         target_cid:
@@ -4414,7 +4552,37 @@ components:
         tasks:
           type: array
           items:
-            type: object
+            $ref: '#/components/schemas/OfflineRemoteTask'
+        channel_used:
+          type: string
+
+    OfflineRemoteTask:
+      type: object
+      properties:
+        info_hash:
+          type: string
+        name:
+          type: string
+        size:
+          type: integer
+        url_masked:
+          type: string
+        target_cid:
+          type: string
+        file_id:
+          type: string
+        status_code:
+          type: integer
+        status:
+          type: string
+        percent_done:
+          type: number
+        added_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
 
     OfflineSyncResult:
       type: object

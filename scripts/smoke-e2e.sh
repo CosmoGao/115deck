@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# End-to-end HTTP / WebUI / Auth / Sync :ro / Insights v0.2 / SSE / Redacted Diagnostics
-# & v0.1 -> v0.2 Upgrade Compatibility smoke test against a running 115Deck instance
-# (single container or embedded binary).
-#
+# 在仓库根目录执行。--image 自动创建临时单容器，包含停机、重启与库表对账。
+#   bash scripts/smoke-e2e.sh --image 115deck:ci --mode full|downloads|upgrade-v01|upgrade-v02
+# 也可对已启动的测试实例执行 HTTP 检查（跳过需容器的 CLI、stdio 与模拟上游）。
 # Usage:
 #   bash scripts/smoke-e2e.sh \
 #     --base-url http://127.0.0.1:18115 \
@@ -12,13 +11,14 @@ set -euo pipefail
 #     [--expect-mount-status ro|rw|any] \
 #     [--host-source-dir /path/to/verify/zero-writes] \
 #     [--expect-naming-issues 0] \
-#     [--mode full|post-restart|upgrade-v01|upgrade-v01-post-restart]
+#     [--mode full|downloads|post-restart|upgrade-v0{1,2}[-post-restart]]
 
 BASE_URL="http://127.0.0.1:8115"
 SOURCE_DIR="/sources/sample"
 EXPECT_MOUNT_STATUS="any"
 HOST_SOURCE_DIR=""
 EXPECT_NAMING_ISSUES="0"
+IMAGE=""
 MODE="full"
 ADMIN_USER=""
 ADMIN_PASS=""
@@ -45,6 +45,10 @@ while [[ $# -gt 0 ]]; do
       EXPECT_NAMING_ISSUES="$2"
       shift 2
       ;;
+    --image)
+      IMAGE="$2"
+      shift 2
+      ;;
     --mode)
       MODE="$2"
       shift 2
@@ -64,8 +68,153 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# --image 模式仅使用新建的匿名 /data 卷、随机回环端口和临时源目录。
+# CLI / stdio 通过 docker exec 调用正在接受验收的同一二进制。
+if [[ -n "$IMAGE" ]]; then
+  case "$MODE" in
+    full|downloads|upgrade-v01|upgrade-v02) ;;
+    *) echo "Unsupported container mode: $MODE" >&2; exit 2 ;;
+  esac
+  work="$(mktemp -d)"
+  cid=""
+  cleanup() {
+    if [[ -n "$cid" ]]; then docker rm -fv "$cid" >/dev/null; fi
+    rm -rf -- "$work"
+  }
+  trap cleanup EXIT
+  src="$work/source"
+  mkdir "$src"
+  printf 'hello 115deck\n' > "$src/sample.txt"
+  printf 'naming compatibility sample\n' > "$src/naming_warn_sample.txt "
+  chmod 755 "$src"
+  chmod 644 "$src"/*
+  source_digest() {
+    tar -cf - -C "$src" . | sha256sum
+  }
+  original="$(source_digest)"
+  args=(--user 10001:10001 --dns 127.0.0.1 --sysctl net.ipv4.ip_unprivileged_port_start=0 -p 127.0.0.1::8115 -e DECK_ALLOW_INSECURE_HTTP=true
+        -v "$src:/sources/sample:ro" --add-host proapi.115.com:127.0.0.1)
+  export SMOKE_DOWNLOADS=0
+  if [[ "$MODE" == downloads || "$MODE" == upgrade-v02 ]]; then
+    mkdir "$work/downloads"
+    chmod 777 "$work/downloads"
+    args+=(-v "$work/downloads:/downloads" -e DECK_DOWNLOAD_DIR=/downloads)
+    export SMOKE_DOWNLOADS=1
+  fi
+  if [[ "$MODE" == upgrade-* ]]; then
+    go run "scripts/seed_${MODE#upgrade-}_fixture.go" --data-dir "$work/seed" --host-source-dir "$src"
+    test "$(stat -c %a "$work/seed/.master.key")" = 600
+  fi
+  if [[ "$MODE" == upgrade-v02 ]]; then
+    # 仅此容器信任临时证书。模拟服务仅在容器回环监听，不发布上游端口。
+    mkdir "$work/fixture"
+    CGO_ENABLED=0 go build -o "$work/fixture/upstream" scripts/seed_v02_fixture.go
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
+      -subj '/CN=proapi.115.com' -addext 'subjectAltName=DNS:proapi.115.com' \
+      -keyout "$work/fixture/key.pem" -out "$work/fixture/cert.pem"
+    args+=(-e SSL_CERT_FILE=/fixture/cert.pem)
+  fi
+  cid="$(docker create "${args[@]}" "$IMAGE")"
+  if [[ "$MODE" == upgrade-* ]]; then
+    # 只在复制入容器时指定 UID/GID，保留原始数据库作逐列比对基准。
+    tar --owner=10001 --group=10001 -C "$work/seed" -cf - . | docker cp -a - "$cid:/data"
+  fi
+  if [[ "$MODE" == upgrade-v02 ]]; then
+    tar --owner=10001 --group=10001 -C "$work" -cf - fixture | docker cp -a - "$cid:/"
+  fi
+  export SMOKE_CONTAINER="$cid" SMOKE_STATE="$work/restart.json"
+  start_service() {
+    docker start "$cid" >/dev/null
+    local ready=0
+    for _ in {1..30}; do
+      if docker exec "$cid" /usr/local/bin/115deck healthcheck 2>/dev/null; then ready=1; break; fi
+      sleep 1
+    done
+    test "$ready" = 1
+    test "$(docker exec "$cid" id -u):$(docker exec "$cid" id -g)" = 10001:10001
+    test "$(docker exec "$cid" stat -c %a /data/.master.key)" = 600
+    BASE_URL="http://$(docker port "$cid" 8115/tcp)"
+  }
+  stop_service() {
+    docker stop --signal SIGTERM -t 20 "$cid" >/dev/null
+    test "$(docker inspect -f '{{.State.ExitCode}}' "$cid")" = 0
+    test "$(source_digest)" = "$original"
+    echo "[container:$MODE] SIGTERM exit=0, :ro source unchanged"
+    if [[ "$MODE" == upgrade-* ]]; then
+      docker cp "$cid:/data/115deck.db" "$work/current.db"
+      docker cp "$cid:/data/.master.key" "$work/current.key"
+      cmp -s "$work/seed/.master.key" "$work/current.key"
+      python3 -E - "$work" "${MODE#upgrade-v0}" <<'CHECKDB'
+import sqlite3
+import sys
+
+root, old_version = sys.argv[1:]
+db = sqlite3.connect(f"file:{root}/current.db?mode=ro", uri=True)
+db.execute("ATTACH DATABASE ? AS old", (f"file:{root}/seed/115deck.db?mode=ro",))
+assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+assert not db.execute("PRAGMA foreign_key_check").fetchall()
+assert db.execute("SELECT max(version) FROM old.schema_migrations").fetchone() == (int(old_version),)
+assert db.execute("SELECT version FROM main.schema_migrations ORDER BY version").fetchall() == [(1,), (2,), (3,)]
+count = 0
+for (table,) in db.execute("SELECT name FROM old.sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"):
+    names = [col[1] for col in db.execute(f'PRAGMA old.table_info("{table}")')]
+    if table == "accounts":
+        # Manager.RefreshRouter 每次启动都会刷新该时间戳，单独验证不回退，状态等其他列仍逐值核对。
+        assert not db.execute("SELECT 1 FROM old.accounts o JOIN main.accounts n USING(id) "
+                              "WHERE julianday(n.updated_at) IS NULL OR julianday(n.updated_at) < julianday(o.updated_at)").fetchone()
+        names.remove("updated_at")
+    columns = ",".join(f'"{name}"' for name in names)
+    missing = db.execute(f'SELECT {columns} FROM old."{table}" EXCEPT SELECT {columns} FROM main."{table}"').fetchone()
+    assert missing is None, f"changed/missing legacy row in {table}"
+    count += db.execute(f'SELECT count(*) FROM old."{table}"').fetchone()[0]
+print(f"[upgrade] all {count} legacy rows and original master key preserved")
+CHECKDB
+    fi
+  }
+  run_checks() {
+    bash "$0" --base-url "$BASE_URL" --host-source-dir "$src" --expect-mount-status ro \
+      --expect-naming-issues 1 --mode "$1"
+  }
+  start_service
+  if second="$(timeout 10 docker exec "$cid" /usr/local/bin/115deck 2>&1)"; then
+    echo "second instance unexpectedly started" >&2
+    exit 1
+  fi
+  grep -qi "already locked" <<<"$second"
+  echo "[container:$MODE] non-root, healthcheck, master key and flock OK"
+  if [[ "$MODE" == upgrade-v02 ]]; then
+    docker exec -d "$cid" /fixture/upstream --serve
+    for _ in {1..10}; do
+      if docker exec "$cid" wget -qO- https://proapi.115.com/audit >/dev/null; then break; fi
+      sleep 1
+    done
+    test "$(docker exec "$cid" wget -qO- https://proapi.115.com/audit)" = 0
+    docker exec "$cid" sh -ec '
+      printf "hello " > /downloads/sample.txt.115deck.part
+      printf "wrong " > /downloads/corrupt.txt.115deck.part
+    '
+  fi
+  if [[ "$SMOKE_DOWNLOADS" == 1 ]]; then
+    docker exec "$cid" ln -s /data /downloads/data-link
+    docker exec "$cid" ln -s /sources/sample /downloads/source-link
+  fi
+  run_checks "$MODE"
+  if [[ "$MODE" == upgrade-v02 ]]; then
+    test "$(docker exec "$cid" wget -qO- https://proapi.115.com/audit)" = 0
+    cmp "$work/downloads/sample.txt" "$src/sample.txt"
+    test ! -e "$work/downloads/sample.txt.115deck.part"
+    test ! -e "$work/downloads/corrupt.txt"
+    test ! -e "$work/downloads/corrupt.txt.115deck.part"
+  fi
+  stop_service
+  start_service
+  if [[ "$MODE" == upgrade-* ]]; then run_checks "$MODE-post-restart"; else run_checks post-restart; fi
+  stop_service
+  exit 0
+fi
+
 if [[ -z "$ADMIN_USER" ]]; then
-  if [[ "$MODE" == upgrade-v01* ]]; then
+  if [[ "$MODE" == upgrade-v0* ]]; then
     ADMIN_USER="v01admin"
   else
     ADMIN_USER="smokeadmin"
@@ -73,19 +222,20 @@ if [[ -z "$ADMIN_USER" ]]; then
 fi
 
 if [[ -z "$ADMIN_PASS" ]]; then
-  if [[ "$MODE" == upgrade-v01* ]]; then
+  if [[ "$MODE" == upgrade-v0* ]]; then
     ADMIN_PASS="UpgradePass123!"
   else
     ADMIN_PASS="SmokePass123!"
   fi
 fi
 
-python3 - "$BASE_URL" "$SOURCE_DIR" "$EXPECT_MOUNT_STATUS" "$HOST_SOURCE_DIR" "$EXPECT_NAMING_ISSUES" "$MODE" "$ADMIN_USER" "$ADMIN_PASS" <<'PYEOF'
+python3 -E - "$BASE_URL" "$SOURCE_DIR" "$EXPECT_MOUNT_STATUS" "$HOST_SOURCE_DIR" "$EXPECT_NAMING_ISSUES" "$MODE" "$ADMIN_USER" "$ADMIN_PASS" <<'PYEOF'
 import hashlib
 import http.cookiejar
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import urllib.error
@@ -109,9 +259,12 @@ cj = http.cookiejar.CookieJar()
 opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
 
 
-def req_raw(method: str, path: str, payload=None, use_cookies: bool = True):
+def req_raw(method: str, path: str, payload=None, use_cookies: bool = True, key=None):
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": "application/json"} if payload is not None else {}
+    if key is not None:
+        headers["Authorization"] = "Bearer " + key
+        use_cookies = False
     request = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method=method)
     client = opener if use_cookies else urllib.request.build_opener()
     try:
@@ -156,22 +309,22 @@ def snapshot_host_tree(root_dir: str):
     return snap
 
 
-def verify_health_and_webui(min_schema: int = 3):
-    # 1. Public health check: WAL mode + schema_version >= 3 + flock held
+def verify_health_and_webui():
+    # 1. Public health check: WAL mode + schema_version == 3 + flock held
     st, _, body = req_raw("GET", "/api/v1/health", use_cookies=False)
     assert st == 200, f"GET /api/v1/health expected 200, got {st}: {body!r}"
     health = json.loads(body.decode("utf-8"))
     assert health.get("status") == "ok", f"unexpected health status: {health}"
     db_info = health.get("db", {})
     assert db_info.get("journal_mode") == "wal", f"expected WAL mode: {health}"
-    assert int(db_info.get("schema_version", 0)) >= min_schema, f"expected schema_version >= {min_schema}: {health}"
+    assert int(db_info.get("schema_version", 0)) == 3, f"expected schema_version == 3: {health}"
     assert health.get("lock", {}).get("held") is True, f"expected flock held=true: {health}"
     print(
         f"[smoke:{mode}] health OK (version={health.get('version')}, "
         f"schema={db_info.get('schema_version')}, db=wal, lock=held)"
     )
 
-    # 2. Embedded WebUI root, hashed assets, brand icons, SPA fallback (incl. /insights) & 404 guards
+    # 2. Embedded WebUI root, hashed assets, brand icons, SPA fallback (incl. /insights & /tasks) & 404 guards
     st, _, html_bytes = req_raw("GET", "/", use_cookies=False)
     html = html_bytes.decode("utf-8")
     assert st == 200 and "<title>115Deck</title>" in html, f"unexpected root HTML: status={st}"
@@ -182,13 +335,13 @@ def verify_health_and_webui(min_schema: int = 3):
         assert ast == 200 and len(abody) > 0, f"asset {asset} failed: status={ast}"
         if asset.startswith("/assets/"):
             assert "immutable" in ahdrs.get("Cache-Control", ""), f"missing immutable cache header on {asset}"
-    for spa_route in ("/sync", "/insights", "/connections", "/settings"):
+    for spa_route in ("/sync", "/insights", "/tasks", "/connections", "/settings"):
         rst, _, rbody = req_raw("GET", spa_route, use_cookies=False)
         assert rst == 200 and "<title>115Deck</title>" in rbody.decode("utf-8"), f"SPA fallback failed for {spa_route}"
     for must_404 in ("/.gitkeep", "/assets/nonexistent.js", "/brand/nonexistent.svg", "/api/v1/nonexistent"):
         nst, _, _ = req_raw("GET", must_404, use_cookies=False)
         assert nst == 404, f"expected 404 for {must_404}, got {nst}"
-    print(f"[smoke:{mode}] embedded WebUI & SPA routes (incl. /insights) OK ({len(assets)} assets verified)")
+    print(f"[smoke:{mode}] embedded WebUI & SPA routes (incl. /insights & /tasks) OK ({len(assets)} assets verified)")
 
     # 3. Unauthenticated protected endpoints must return 401
     for unauth_path in ("/api/v1/capabilities", "/api/v1/modules/insights/summary"):
@@ -225,8 +378,254 @@ def verify_storage_endpoints(account_id: str):
     return results
 
 
+container = os.environ.get("SMOKE_CONTAINER")
+state_file = os.environ.get("SMOKE_STATE")
+downloads_enabled = mode == "downloads" or os.environ.get("SMOKE_DOWNLOADS") == "1"
+
+
+def api(path, method="GET", payload=None, key=None, expected=200, code=None):
+    status, _, body = req_raw(method, "/api/v1" + path, payload, key=key)
+    assert status == expected, f"{method} {path}: expected {expected}, got {status}"
+    data = json.loads(body) if body else None
+    if code:
+        assert data["error"]["code"] == code, f"{method} {path}: expected {code}"
+    return data
+
+
+def check_redaction(data, secrets):
+    text = json.dumps(data)
+    for field in ("app_id", "secret_key", "key_hash", "password_hash", "encrypted_payload",
+                  "access_token", "refresh_token", "encrypted_config", "webhook_url"):
+        assert f'"{field}"' not in text, f"unexpected sensitive field: {field}"
+    assert not re.search(r"dk_live_[A-Za-z0-9_-]{20,}", text)
+    for secret in secrets:
+        if secret:
+            assert secret not in text and hashlib.sha256(secret.encode()).hexdigest() not in text, "secret or digest leaked"
+
+
+def cli(key, *args, stdin=""):
+    # 仅传递环境变量名，密钥不出现在命令行、日志或失败断言中。
+    cmd = ["docker", "exec", "-i", "-e", "DECK_API_KEY", container, "/usr/local/bin/115deck", *args]
+    result = subprocess.run(cmd, input=stdin, text=True, capture_output=True,
+                            env=dict(os.environ, DECK_API_KEY=key), timeout=30, check=True)
+    assert key not in result.stdout and key not in result.stderr
+    return result.stdout
+
+
+READ_TOOLS = {
+    "deck_get_status", "deck_list_accounts", "deck_list_remote_dirs", "deck_get_sync_summary",
+    "deck_list_sync_issues", "deck_get_insights_summary", "deck_get_storage_insights",
+    "deck_get_compare_report", "deck_get_naming_audit", "deck_list_download_tasks", "deck_list_offline_tasks",
+}
+WRITE_TOOLS = {
+    "deck_trigger_sync", "deck_start_snapshot", "deck_start_compare", "deck_start_naming_audit",
+    "deck_create_download_task", "deck_submit_offline_task",
+}
+
+
+def verify_mcp(key, scopes):
+    read_only = "operate" not in scopes
+    frames = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+         "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "1"}}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "deck_get_status", "arguments": {}}},
+    ]
+    if read_only:
+        frames.append({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                       "params": {"name": "deck_submit_offline_task", "arguments": {}}})
+    http = []
+    for frame in frames:
+        reply = api("/mcp", "POST", frame, key, 200 if "id" in frame else 202)
+        if "id" in frame:
+            http.append(reply)
+        else:
+            assert reply is None
+    transports = {"HTTP": http}
+    if container:
+        output = cli(key, "mcp", stdin="".join(json.dumps(f) + "\n" for f in frames))
+        transports["stdio"] = [json.loads(line) for line in output.splitlines()]
+    for transport, replies in transports.items():
+        assert [r["id"] for r in replies] == [f["id"] for f in frames if "id" in f]
+        assert all(r["jsonrpc"] == "2.0" for r in replies)
+        assert replies[0]["result"]["protocolVersion"] == "2025-03-26"
+        tools = replies[1]["result"]["tools"]
+        expected = READ_TOOLS if read_only else READ_TOOLS | WRITE_TOOLS
+        assert sorted(t["name"] for t in tools) == sorted(expected)
+        for tool in tools:
+            assert tool["annotations"]["readOnlyHint"] == (tool["name"] in READ_TOOLS)
+            assert tool["annotations"]["destructiveHint"] is False
+        result = replies[2]["result"]
+        assert not result.get("isError")
+        status = json.loads(result["content"][0]["text"])
+        assert status["status"] == "ok" and status["db"]["schema_version"] == 3
+        assert status["auth"]["scopes"] == scopes and not status["auth"]["is_admin"]
+        if read_only:
+            denied = replies[3]["error"]
+            assert denied["code"] == -32003 and denied["data"]["code"] == "insufficient_scope"
+        print(f"[smoke:{mode}] MCP {transport} {scopes}: exact {len(tools)} tools, status and scope checks OK")
+
+
+def verify_transfers(account_id, read, operate):
+    path = "/modules/download/tasks"
+    storage = api("/modules/download/storage-status", key=read)
+    assert storage["configured"] is downloads_enabled and storage["enabled"] is downloads_enabled
+    task = {"source_type": "file", "account_id": account_id, "pick_code": "pc-v01-match", "file_name": "sample.txt"}
+    if not downloads_enabled:
+        assert storage["isolated"] is True and storage["mount_status"] == ""
+        api(path, "POST", task, operate, 409, "download_dir_not_configured")
+        print(f"[smoke:{mode}] downloads disabled by default OK")
+        return {}
+    assert storage["isolated"] is True and storage["mount_status"] == "rw"
+    forbidden = ["/sources", source_dir, "../escape", "sub/../../escape", "/data"]
+    if container:
+        forbidden.extend(["data-link", "source-link"])
+    for dest in forbidden:
+        api(path, "POST", dict(task, dest_subdir=dest), operate, 400, "path_isolation_violation")
+    assert api(path, key=read)["total"] == 0
+    print(f"[smoke:{mode}] /downloads isolated, /sources, traversal and /data rejected OK")
+    if mode != "upgrade-v02" or not container:
+        return {}
+
+    # 只有挂载回环模拟服务的 v0.2 夹具才发起有效上游请求。
+    task_id = api(path, "POST", task, operate, 201)["task"]["id"]
+
+    def completed_item(identifier):
+        def finished():
+            current = api(f"{path}/{identifier}", key=read)["task"]
+            return current["status"] not in ("pending", "running"), current["status"]
+
+        wait_until("Range download", finished)
+        return api(f"{path}/{identifier}/items", key=read)["items"][0]
+
+    item = completed_item(task_id)
+    assert item["status"] == "completed" and item["downloaded_bytes"] == 14
+    assert item["verified_sha1"].lower() == hashlib.sha1(b"hello 115deck\n").hexdigest()
+
+    # 两个断点只有前六个字节不同，证明校验包含续传前的旧数据。
+    bad_id = api(path, "POST", dict(task, file_name="corrupt.txt"), operate, 201)["task"]["id"]
+    bad = completed_item(bad_id)
+    assert bad["status"] == "failed" and "checksum_mismatch" in bad["last_error"]
+    assert bad["downloaded_bytes"] == 0
+
+    root = "/modules/offline"
+    urls = ["https://example.com/a?passkey=private-fixture", "https://example.com/b"]
+    batch = api(root + "/tasks", "POST", {"account_id": account_id, "urls": urls}, operate, 201)
+    assert batch["submitted_count"] == 2 and batch["failed_count"] == 0
+    check_redaction(batch, ["private-fixture"])
+    first, second = batch["tasks"]
+    api(root + "/sync-remote", "POST", {"account_id": account_id}, operate)
+    assert api(root + "/tasks/" + second["id"], key=read)["task"]["status"] == "completed"
+    remote = root + "/remote-tasks?account_id=" + account_id
+    before = api(remote, key=read)["tasks"]
+    assert len(before) == 2
+    local = root + "/tasks/" + first["id"]
+    assert api(local, "DELETE", key=operate) == {"ok": True, "local_only": True}
+    api(local, key=read, expected=404)
+    assert api(remote, key=read)["tasks"] == before
+    for method in ("DELETE", "PUT", "PATCH"):
+        status, _, _ = req_raw(method, "/api/v1" + remote, key=operate)
+        assert status in (404, 405)
+    print(f"[smoke:{mode}] Range 206 + full SHA-1 + corrupt prefix rejected, offline submit/sync/local delete, remote unchanged OK")
+    return {"download": task_id, "offline": second["id"]}
+
+
+def verify_v03(account_id):
+    keys = {}
+    for scope, scopes in (("read", ["read"]), ("operate", ["read", "operate"])):
+        payload = {"name": "Smoke " + scope}
+        if scope == "operate":
+            payload["scopes"] = ["operate"]
+        created = api("/api-keys", "POST", payload, expected=201)
+        view, key = created["api_key"], created["secret_key"]
+        assert key.startswith(view["key_prefix"]) and re.fullmatch(r"dk_live_[A-Za-z0-9_-]{20,}", key)
+        assert view["scopes"] == scopes and view["active"]
+        keys[scope] = (view["id"], key)
+        check_redaction(view, [key])
+        auth = api("/capabilities", key=key)["auth"]
+        assert auth["scopes"] == scopes and not auth["is_admin"]
+        accounts = api("/accounts", key=key)["items"]
+        assert any(a["id"] == account_id for a in accounts)
+        check_redaction(accounts, ["987654321", key])
+        for route in ("sync/jobs", "insights/summary", "download/tasks", "offline/tasks", "notify/channels"):
+            api("/modules/" + route, key=key)
+        for path in ("/settings/password", "/api-keys", "/accounts", "/modules/notify/channels"):
+            api(path, "POST", {}, key, 403, "admin_session_required")
+        api("/api-keys", key=key, expected=403, code="admin_session_required")
+        verify_mcp(key, scopes)
+    read_id, read = keys["read"]
+    operate_id, operate = keys["operate"]
+    for path in ("/modules/download/tasks", "/modules/offline/tasks", "/modules/sync/probe-source"):
+        api(path, "POST", {}, read, 403, "insufficient_scope")
+    probe = api("/modules/sync/probe-source", "POST", {"path": source_dir}, operate)
+    assert probe["exists"]
+    if container:
+        status = json.loads(cli(read, "status", "--json"))
+        assert status["health"]["status"] == "ok" and status["capabilities"]["auth"]["scopes"] == ["read"]
+        print(f"[smoke:{mode}] container CLI status --json OK")
+    tasks = verify_transfers(account_id, read, operate)
+    revoked = api("/api-keys/" + operate_id + "/revoke", "POST")
+    api("/capabilities", key=operate, expected=401)
+    assert not revoked["api_key"]["active"]
+    metadata = api("/api-keys")["items"]
+    assert {k["id"] for k in metadata} == {read_id, operate_id}
+    assert all(k.get("last_used_at") for k in metadata)
+    diag = api("/diagnostics/export", key=read)
+    assert diag["sanitized"] and diag["api_keys"]["active"] == 1 and diag["api_keys"]["revoked"] == 1
+    assert "offline" in diag and "download" in diag
+    check_redaction([metadata, revoked, diag], [
+        read, operate, source_dir, host_source_dir, admin_pass, "987654321", "private-fixture",
+        "/downloads/", "/data/", "v01-smoke-hook-secret", "cid_v01_fixture", "10086_A1_1",
+        "at-v01-fixture", "rt-v01-fixture", "seid_v01_fixture", "v01-hmac-signing-secret",
+    ])
+    if not state_file:
+        # 外部测试实例无需重启复验，立即回收本次签发的两个密钥。
+        for key_id in (read_id, operate_id):
+            api("/api-keys/" + key_id, "DELETE")
+    else:
+        with os.fdopen(os.open(state_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+            json.dump({"keys": keys, "tasks": tasks}, f)
+    print(f"[smoke:{mode}] read/operate/admin matrix, immediate revocation and diagnostics redaction OK")
+
+
+def verify_v03_restart():
+    if not state_file:
+        return
+    with open(state_file) as f:
+        state = json.load(f)
+    keys = state["keys"]
+    read_id, read = keys["read"]
+    operate_id, operate = keys["operate"]
+    assert api("/capabilities", key=read)["auth"]["scopes"] == ["read"]
+    api("/capabilities", key=operate, expected=401)
+    items = api("/api-keys")["items"]
+    assert {item["id"]: item["active"] for item in items} == {read_id: True, operate_id: False}
+    check_redaction(items, [read, operate])
+    for module, task_id in state["tasks"].items():
+        task = api(f"/modules/{module}/tasks/{task_id}", key=read)["task"]
+        assert task["id"] == task_id and task["status"] == "completed"
+    print(f"[smoke:{mode}] persisted keys, revocation and task states OK")
+
+
+def verify_v02_fixture():
+    root = "/modules/insights"
+    snap = api(root + "/snapshots/snap-v02")["snapshot"]
+    assert snap["status"] == "completed" and snap["files_scanned"] == 4
+    cmp = api(root + "/compares/cmp-v02")["run"]
+    assert cmp["snapshot_id"] == snap["id"] and cmp["matched_count"] == 1 and cmp["remote_only_count"] == 3
+    assert api(root + "/compares/cmp-v02/items?category=remote_only")["total"] == 3
+    audit = api(root + "/naming/audits/audit-v02")["run"]
+    assert audit["issue_count"] == 1 and audit["source_type"] == "remote_snapshot"
+    assert api(root + "/naming/audits/audit-v02/items")["total"] == 1
+    patrol = api(root + "/patrols/patrol-v02")["patrol"]
+    assert patrol["schedule_cron"] == "0 3 * * 1" and not patrol["enabled"]
+    assert api(root + "/patrols/runs")["items"][0]["id"] == "run-v02"
+    print(f"[smoke:{mode}] original v0.2 snapshot, comparison, naming issues and patrol history OK")
+
+
 before_tree = snapshot_host_tree(host_source_dir)
-verify_health_and_webui(min_schema=3)
+verify_health_and_webui()
 
 # ==============================================================================
 # MODE: post-restart (cold-start container restarted)
@@ -241,6 +640,7 @@ if mode == "post-restart":
     assert st == 200, f"login after restart failed: {st} {body!r}"
 
     verify_capabilities()
+    verify_v03_restart()
 
     st, _, body = req_raw("GET", "/api/v1/modules/sync/jobs")
     assert st == 200
@@ -278,9 +678,9 @@ if mode == "post-restart":
     sys.exit(0)
 
 # ==============================================================================
-# MODE: upgrade-v01 (real 001_init.sql v0.1 DB upgraded smoothly to v0.2)
+# MODE: upgrade-v01 / upgrade-v02 -> v0.3
 # ==============================================================================
-if mode == "upgrade-v01":
+if mode in ("upgrade-v01", "upgrade-v02"):
     st, _, body = req_raw("GET", "/api/v1/auth/status", use_cookies=False)
     assert st == 200
     auth_st = json.loads(body.decode("utf-8"))
@@ -341,6 +741,10 @@ if mode == "upgrade-v01":
     temp_by_key = {b["bucket"]: b["file_count"] for b in st_res["temperature"]["buckets"]}
     assert temp_by_key.get("archive_3y_plus", 0) >= 1, st_res["temperature"]
     print(f"[smoke:{mode}] v0.2 storage insights over migrated v0.1 remote_tree_cache OK (files=4, dup_groups=1, reclaimable=1MiB)")
+
+    if mode == "upgrade-v02":
+        verify_v02_fixture()
+    verify_v03("acc-v01")
 
     # Verify v0.2 remote_snapshot naming audit over migrated v0.1 remote_tree_cache
     st, _, body = req_raw("POST", "/api/v1/modules/insights/naming/audits", {
@@ -409,24 +813,27 @@ if mode == "upgrade-v01":
         "legacy trailing .txt",
     ):
         if secret:
-            assert secret not in diag_text, f"sensitive literal {secret!r} leaked into upgraded diagnostics!"
+            assert secret not in diag_text, "sensitive literal leaked into upgraded diagnostics!"
 
     if before_tree is not None:
         after_tree = snapshot_host_tree(host_source_dir)
-        assert before_tree == after_tree, "source directory mutated during upgrade-v01 smoke test"
+        assert before_tree == after_tree, "source directory mutated during upgrade smoke test"
 
-    print(f"[smoke:{mode}] ALL v0.1 -> v0.2 UPGRADE SMOKE ASSERTIONS PASSED.")
+    print(f"[smoke:{mode}] v0.3 UPGRADE SMOKE ASSERTIONS PASSED.")
     sys.exit(0)
 
 # ==============================================================================
 # MODE: upgrade-v01-post-restart (upgraded container restarted)
 # ==============================================================================
-if mode == "upgrade-v01-post-restart":
+if mode in ("upgrade-v01-post-restart", "upgrade-v02-post-restart"):
     st, _, body = req_raw("GET", "/api/v1/auth/status", use_cookies=False)
     assert st == 200 and json.loads(body.decode("utf-8")).get("initialized") is True
     st, _, body = req_raw("POST", "/api/v1/auth/login", {"username": admin_user, "password": admin_pass})
     assert st == 200, f"login after upgrade restart failed: {st} {body!r}"
     verify_capabilities()
+    verify_v03_restart()
+    if mode == "upgrade-v02-post-restart":
+        verify_v02_fixture()
 
     st_res = verify_storage_endpoints("acc-v01")
     assert st_res["overview"]["total_files"] == 4 and st_res["overview"]["duplicate_groups"] == 1, st_res["overview"]
@@ -437,15 +844,15 @@ if mode == "upgrade-v01-post-restart":
 
     if before_tree is not None:
         after_tree = snapshot_host_tree(host_source_dir)
-        assert before_tree == after_tree, "source directory mutated during upgrade-v01-post-restart"
+        assert before_tree == after_tree, "source directory mutated during upgrade-post-restart"
 
-    print(f"[smoke:{mode}] v0.1 -> v0.2 upgraded restart recovery OK.")
+    print(f"[smoke:{mode}] v0.3 upgraded restart recovery OK.")
     sys.exit(0)
 
 # ==============================================================================
-# MODE: full (fresh v0.2 cold-start end-to-end smoke)
+# MODE: full / downloads (fresh v0.3 cold-start end-to-end smoke)
 # ==============================================================================
-assert mode == "full", f"unsupported mode: {mode}"
+assert mode in ("full", "downloads"), f"unsupported mode: {mode}"
 
 # 4. First-time admin setup -> logout -> login
 st, _, body = req_raw("GET", "/api/v1/auth/status", use_cookies=False)
@@ -670,6 +1077,8 @@ with opener.open(sse_req, timeout=10) as sse_resp:
     assert ev_line == "event: connected" and '"connected"' in data_line, f"unexpected SSE handshake: {ev_line!r} {data_line!r}"
 print(f"[smoke:{mode}] SSE stream handshake OK ({ev_line})")
 
+verify_v03(account_id)
+
 # 14. Export redacted diagnostics bundle & verify zero leakage (sync + insights)
 st, hdrs, body = req_raw("GET", "/api/v1/diagnostics/export")
 assert st == 200, f"diagnostics export failed: {st}"
@@ -677,7 +1086,7 @@ assert "attachment" in hdrs.get("Content-Disposition", ""), f"missing attachment
 diag_text = body.decode("utf-8")
 diag = json.loads(diag_text)
 assert diag.get("sanitized") is True, "diagnostics must report sanitized=true"
-assert int(diag.get("db", {}).get("schema_version", 0)) >= 3, diag.get("db")
+assert int(diag.get("db", {}).get("schema_version", 0)) == 3, diag.get("db")
 insights_diag = diag.get("insights", {})
 assert len(insights_diag.get("patrol_schedules", [])) == 1, insights_diag
 assert len(insights_diag.get("recent_compare_runs", [])) >= 1, insights_diag

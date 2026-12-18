@@ -110,6 +110,10 @@ RULES = [
 # 检测非测试源码/文档中疑似真实凭据片段与真实 NAS 底层卷路径
 NON_TEST_RULES = [
     (
+        "hardcoded-115deck-api-key",
+        re.compile(r"dk_live_[A-Za-z0-9_-]{20,}"),
+    ),
+    (
         "hardcoded-115-cookie-fragment",
         re.compile(r"\b(?:SEID|CID)=[0-9a-fA-F]{32,}\b"),
     ),
@@ -193,7 +197,8 @@ for path in list_candidate_files():
         if check_non_test:
             for rule_name, pattern in NON_TEST_RULES:
                 for match in pattern.finditer(line):
-                    violations.append(f"{rel}:{lineno}: [{rule_name}] matched {match.group(0)!r}")
+                    # 失败日志仅报告位置和规则，避免 CI 二次泄露凭据。
+                    violations.append(f"{rel}:{lineno}: [{rule_name}]")
         if check_appid:
             for match in HARDCODED_APPID_PATTERN.finditer(line):
                 violations.append(f"{rel}:{lineno}: [hardcoded-appid-literal] matched {match.group(0)!r}")
