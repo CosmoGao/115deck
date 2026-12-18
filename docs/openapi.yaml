@@ -2958,7 +2958,7 @@ paths:
         - $ref: '#/components/parameters/ResourceID'
       responses:
         '200':
-          description: 任务已取消
+          description: 任务和待取消文件项已在同一事务中持久化，任务状态为 cancelled，running 为 false
           content:
             application/json:
               schema:
@@ -2974,6 +2974,12 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           $ref: '#/components/responses/Conflict'
+        '500':
+          description: 取消状态写入失败，错误码为 internal_error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /api/v1/modules/offline/summary:
     get:

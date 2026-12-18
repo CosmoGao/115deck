@@ -302,7 +302,7 @@
 | `GET /api/v1/modules/download/tasks/{id}/items` | `read` | 分页查询单任务文件断点与 SHA-1 校验明细 | `?status=&search=&page=1&page_size=50` | `200`: `{ "items": [Item], "total", "page", "page_size" }` |
 | `POST /api/v1/modules/download/tasks/{id}/pause` | `operate` | 暂停运行中的下载任务（保留 `.115deck.part`） | 无 | `200`: `{ "task": Task }` |
 | `POST /api/v1/modules/download/tasks/{id}/resume` | `operate` | 从断点恢复暂停/中断/失败的下载任务 | 无 | `200`: `{ "task": Task }` |
-| `POST /api/v1/modules/download/tasks/{id}/cancel` | `operate` | 取消下载任务 | 无 | `200`: `{ "task": Task }` |
+| `POST /api/v1/modules/download/tasks/{id}/cancel` | `operate` | 原子提交任务与待取消文件项的状态，保留已完成文件 | 无 | `200` 返回 `task.status=cancelled`、`task.running=false`。任务已结束返回 `409 task_not_cancellable`，数据库写入失败返回 `500 internal_error`。 |
 | `DELETE /api/v1/modules/download/tasks/{id}` | `operate` | 删除非运行态本地任务记录（不删已落盘文件与云端文件） | `?cleanup_part=false` | `200`: `{ "ok": true, "local_only": true, "cleaned_part_files": 0 }` |
 
 ### 创建下载任务的参数
