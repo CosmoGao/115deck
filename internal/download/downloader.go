@@ -41,6 +41,8 @@ type DownloadProgress struct {
 
 // DownloadRequest 定义单文件 Range 断点下载与 SHA-1 校验落盘请求。
 type DownloadRequest struct {
+	itemID         string
+	partRelPath    string
 	PickCode       string
 	DestSubdir     string
 	RelPath        string
@@ -81,6 +83,7 @@ type DownloaderConfig struct {
 
 // Downloader 实现流式 HTTP Range 断点续传、直链过期自动换链、下行限速、全量流式 SHA-1 校验与防静默覆盖原子落盘。
 type Downloader struct {
+	targets          keyedLocks
 	pathGuard        *PathGuard
 	baseClient       *http.Client
 	now              func() time.Time
@@ -148,7 +151,20 @@ func (d *Downloader) Download(ctx context.Context, req DownloadRequest) (*Downlo
 	}
 
 	// 1. 写入前首次 PathGuard 强校验。
-	target, err := d.pathGuard.ResolveTarget(ctx, req.DestSubdir, req.RelPath)
+	initial, err := resolveDestination(ctx, d.pathGuard, req.DestSubdir, req.RelPath)
+	if err != nil {
+		return nil, err
+	}
+	unlock, err := d.targets.acquire(ctx, strings.ToLower(initial.FinalAbsPath))
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	recheck := func() (*ResolvedTarget, error) {
+		return d.recheckTarget(ctx, req, initial.FinalAbsPath)
+	}
+	target, err := recheck()
 	if err != nil {
 		return nil, err
 	}
@@ -425,7 +441,7 @@ func (d *Downloader) Download(ctx context.Context, req DownloadRequest) (*Downlo
 		}
 
 		// 4. 写 .115deck.part 前执行二次 PathGuard 复检并安全建父目录（防御 TOCTOU）。
-		target, err = d.pathGuard.ResolveTarget(ctx, req.DestSubdir, req.RelPath)
+		target, err = recheck()
 		if err != nil {
 			_ = resp.Body.Close()
 			return nil, err
@@ -504,7 +520,7 @@ func (d *Downloader) Download(ctx context.Context, req DownloadRequest) (*Downlo
 	})
 
 	// 校验前确认 .part 未被替换为符号链接。
-	target, err = d.pathGuard.ResolveTarget(ctx, req.DestSubdir, req.RelPath)
+	target, err = recheck()
 	if err != nil {
 		return nil, err
 	}
@@ -551,7 +567,7 @@ func (d *Downloader) Download(ctx context.Context, req DownloadRequest) (*Downlo
 		Resumed:         resumedAny,
 	})
 
-	res, err := d.commitVerifiedPart(ctx, req.DestSubdir, req.RelPath, policy, target, verifiedSHA1, hashRes.Size, expectedSize, expectedSHA1, etag, channelUsed, resumedAny)
+	res, err := d.commitVerifiedPart(ctx, req.DestSubdir, req.RelPath, policy, recheck, verifiedSHA1, hashRes.Size, expectedSize, expectedSHA1, etag, channelUsed, resumedAny)
 	if err != nil {
 		return nil, err
 	}
@@ -636,20 +652,18 @@ func (d *Downloader) writeStreamToPart(
 		return startOffset, fmt.Errorf("lstat part file: %w", err)
 	}
 
-	flags := os.O_CREATE | os.O_WRONLY
-	if startOffset == 0 {
-		flags |= os.O_TRUNC
-	}
-	f, err := os.OpenFile(partAbs, flags, 0o644)
+	f, err := openWritablePart(partAbs, os.O_CREATE)
 	if err != nil {
-		return startOffset, fmt.Errorf("open part file: %w", err)
+		return startOffset, err
 	}
 	defer func() { _ = f.Close() }()
 
-	if startOffset > 0 {
-		if _, err := f.Seek(startOffset, io.SeekStart); err != nil {
-			return startOffset, fmt.Errorf("seek part file to %d: %w", startOffset, err)
+	if startOffset == 0 {
+		if err := f.Truncate(0); err != nil {
+			return startOffset, fmt.Errorf("truncate part file: %w", err)
 		}
+	} else if _, err := f.Seek(startOffset, io.SeekStart); err != nil {
+		return startOffset, fmt.Errorf("seek part file to %d: %w", startOffset, err)
 	}
 
 	limited := transfer.NewRateLimitedReader(ctx, body, rateLimiter)
@@ -712,7 +726,7 @@ func (d *Downloader) commitVerifiedPart(
 	destSubdir string,
 	relPath string,
 	policy string,
-	initialTarget *ResolvedTarget,
+	recheck func() (*ResolvedTarget, error),
 	verifiedSHA1 string,
 	fileSize int64,
 	expectedSize int64,
@@ -727,7 +741,7 @@ func (d *Downloader) commitVerifiedPart(
 
 	for attempt := 0; attempt < 5; attempt++ {
 		// 落盘前执行二次 PathGuard 复检，防御 TOCTOU 符号链接替换攻击。
-		target, err := d.pathGuard.ResolveTarget(ctx, destSubdir, relPath)
+		target, err := recheck()
 		if err != nil {
 			return nil, err
 		}
@@ -839,9 +853,12 @@ func (d *Downloader) commitWithConflictSuffix(
 ) (*ResolvedTarget, error) {
 	for seq := 1; seq <= maxConflictAttempts; seq++ {
 		candidateRel := buildConflictSuffixRelPath(relPath, verifiedSHA1, seq)
-		candTarget, err := d.pathGuard.ResolveTarget(ctx, destSubdir, candidateRel)
+		candTarget, err := resolveDestination(ctx, d.pathGuard, destSubdir, candidateRel)
 		if err != nil {
 			return nil, err
+		}
+		if filepath.Dir(candTarget.FinalAbsPath) != filepath.Dir(partAbs) {
+			return nil, ErrPathIsolationViolation
 		}
 		if _, lerr := os.Lstat(candTarget.FinalAbsPath); lerr == nil {
 			continue
@@ -875,14 +892,9 @@ func (d *Downloader) atomicCommitNoOverwrite(partAbs, finalAbs string) error {
 		return fmt.Errorf("atomic link part to target: %w", err)
 	}
 
-	// 2. 不支持硬链接的文件系统安全回退：先 Lstat 确认目标不存在，再 os.Rename。
-	if _, lerr := os.Lstat(finalAbs); lerr == nil {
-		return os.ErrExist
-	} else if !os.IsNotExist(lerr) {
-		return fmt.Errorf("lstat target before rename fallback: %w", lerr)
-	}
-	if err := os.Rename(partAbs, finalAbs); err != nil {
-		return fmt.Errorf("atomic rename fallback: %w", err)
+	// 2. 不支持硬链接时只允许内核原子排他重命名。若也不支持则保留分片，绝不先检查再覆盖。
+	if err := renameNoReplace(partAbs, finalAbs); err != nil {
+		return fmt.Errorf("atomic no-replace rename: %w", err)
 	}
 	syncParentDir(finalAbs)
 	return nil
@@ -1034,15 +1046,32 @@ func inspectPartFile(partAbs string) (int64, bool, error) {
 	return info.Size(), true, nil
 }
 
+// 若进程在硬链接提交和删除分片之间退出，旧分片可能仍是成品的另一个名字。
+// 必须检查实际打开的描述符后才能截断或写入，不能用 O_TRUNC。
+func openWritablePart(partAbs string, flags int) (*os.File, error) {
+	f, err := os.OpenFile(partAbs, flags|os.O_WRONLY|syscall.O_NOFOLLOW, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("open part file: %w", err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); !ok || !info.Mode().IsRegular() || st.Nlink != 1 {
+		_ = f.Close()
+		return nil, fmt.Errorf("%w: part file is not an exclusive regular file", ErrPathIsolationViolation)
+	}
+	return f, nil
+}
+
 func truncatePartFile(partAbs string) error {
-	info, err := os.Lstat(partAbs)
+	f, err := openWritablePart(partAbs, 0)
 	if err != nil {
 		return err
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("%w: refusing to truncate symlink part file", ErrPathIsolationViolation)
-	}
-	return os.Truncate(partAbs, 0)
+	defer f.Close()
+	return f.Truncate(0)
 }
 
 func removeIfRegular(p string) error {
