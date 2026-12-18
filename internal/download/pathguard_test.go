@@ -249,6 +249,33 @@ func TestPathGuardForbiddenOverlaps(t *testing.T) {
 	}
 }
 
+func TestPathGuardRechecksForbiddenDirectoryIdentity(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	newGuard := func() *PathGuard {
+		source := filepath.Join(t.TempDir(), "private-source")
+		return NewPathGuard(PathGuardConfig{
+			DownloadDir:    dir,
+			ExtraForbidden: []string{source},
+			CheckMountFunc: func(p string) syncmod.MountCheckResult {
+				// 路径预检后让尚不存在的禁区指向下载根，模拟两个不同路径指向同一目录。
+				if err := os.Symlink(dir, source); err != nil {
+					t.Fatal(err)
+				}
+				return mockMountRW(p)
+			},
+		})
+	}
+
+	st := newGuard().InspectStorage(ctx)
+	if st.Enabled || st.Isolated || st.Reason == "" || strings.Contains(st.Reason, "private-source") || strings.Contains(st.Reason, dir) {
+		t.Fatalf("unexpected alias status: %+v", st)
+	}
+	if _, err := newGuard().ResolveTarget(ctx, "", "sample.txt"); !errors.Is(err, ErrPathIsolationViolation) {
+		t.Fatalf("expected isolation violation, got %v", err)
+	}
+}
+
 func TestPathGuardTraversalAndSymlinkEscape(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()

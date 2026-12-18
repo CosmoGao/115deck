@@ -111,6 +111,25 @@ func (g *PathGuard) inspectBase(ctx context.Context) (string, StorageStatus, err
 	if overlapped, label := checkOverlapWithForbidden(raw, realBase, forbidden); overlapped {
 		return "", st, fmt.Errorf("%w: download directory overlaps with %s", ErrPathIsolationViolation, label)
 	}
+
+	// 同一目录可被分别绑定为只读源和可写下载卷，路径和挂载点均不同。
+	// 以目录身份判等，保留同一文件系统上的不同目录。
+	baseInfo, err := os.Stat(realBase)
+	if err != nil || !baseInfo.IsDir() {
+		return "", st, ErrDownloadDirUnavailable
+	}
+	for _, root := range forbidden {
+		info, err := os.Stat(root.clean)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return "", st, fmt.Errorf("%w: cannot verify protected directory identity", ErrDownloadDirUnavailable)
+		}
+		if os.SameFile(baseInfo, info) {
+			return "", st, fmt.Errorf("%w: download volume aliases a protected directory", ErrPathIsolationViolation)
+		}
+	}
 	st.Isolated = true
 
 	status := normalizeMountStatus(mount.Status)

@@ -223,17 +223,25 @@ CHECKDB
   if [[ "$MODE" == upgrade-* ]]; then run_checks "$MODE-post-restart"; else run_checks post-restart; fi
   stop_service
   if [[ "$MODE" == upgrade-v02 ]]; then
-    # 使用同一停机快照中的可恢复任务，检查漏挂卷、系统挂载、只读卷及运行用户无写权限。
+    # 使用同一停机快照中的可恢复任务，检查不可用的挂载及同步源重复绑定。
     docker cp -a "$cid:/data/." - > "$work/recovery.tar"
     mkdir "$work/empty" "$work/volume-check"
     chmod 555 "$work/empty"
-    for scenario in unmounted system readonly denied; do
+    for scenario in unmounted system readonly denied alias; do
       docker rm -fv "$cid" >/dev/null
       volume_args=(-e DECK_DOWNLOAD_DIR=/tmp/volume-check)
       case "$scenario" in
         system) volume_args=(-e DECK_DOWNLOAD_DIR=/dev/shm) ;;
         readonly) volume_args+=(-v "$work/empty:/tmp/volume-check:ro") ;;
         denied) volume_args+=(-v "$work/empty:/tmp/volume-check:rw") ;;
+        alias)
+          # 同一目录挂到 /sources/sample:ro 和 /downloads:rw。分片可续写，确保权限不会掩盖隔离缺陷。
+          chmod 777 "$src"
+          printf 'hello ' > "$src/review.txt.115deck.part"
+          chmod 666 "$src/review.txt.115deck.part"
+          original="$(source_digest)"
+          volume_args=(-e DECK_DOWNLOAD_DIR=/downloads -v "$src:/downloads:rw")
+          ;;
       esac
       cid="$(docker create "${args[@]}" "${volume_args[@]}" "$IMAGE")"
       docker cp -a - "$cid:/data" < "$work/recovery.tar"
@@ -245,9 +253,14 @@ CHECKDB
       start_fixture
       SMOKE_CONTAINER="$cid" SMOKE_DOWNLOADS=0 run_checks "upgrade-v02-$scenario"
       test "$(docker exec "$cid" wget -qO- https://proapi.115.com/requests)" = 0
-      docker exec "$cid" sh -ec 'files=$(ls -A "$DECK_DOWNLOAD_DIR"); test -z "$files"'
+      if [[ "$scenario" == alias ]]; then
+        printf 'hello ' | cmp - "$src/review.txt.115deck.part"
+        test ! -e "$src/review.txt"
+      else
+        docker exec "$cid" sh -ec 'files=$(ls -A "$DECK_DOWNLOAD_DIR"); test -z "$files"'
+      fi
       stop_service
-      echo "[container:$scenario] no upstream requests, no partial or final files"
+      echo "[container:$scenario] no upstream requests, no partial or final file changes"
     done
   fi
   exit 0
@@ -686,22 +699,28 @@ def verify_v02_fixture():
 before_tree = snapshot_host_tree(host_source_dir)
 verify_health_and_webui()
 
-if mode in ("upgrade-v02-unmounted", "upgrade-v02-system", "upgrade-v02-readonly", "upgrade-v02-denied"):
+if mode in ("upgrade-v02-unmounted", "upgrade-v02-system", "upgrade-v02-readonly", "upgrade-v02-denied", "upgrade-v02-alias"):
     api("/auth/login", "POST", {"username": admin_user, "password": admin_pass})
     storage = api("/modules/download/storage-status")
     assert storage == verify_capabilities()["download_storage"] == api("/modules/download/summary")["storage"]
     assert storage["configured"] and not storage["enabled"] and storage["reason"]
-    readonly = mode == "upgrade-v02-readonly"
-    assert storage["mount_status"] == ("ro" if readonly else "unknown")
-    code = "download_dir_read_only" if readonly else "download_dir_unavailable"
+    assert storage["mount_status"] == ("ro" if mode == "upgrade-v02-readonly" else "unknown")
+    status, code = 409, "download_dir_unavailable"
+    if mode == "upgrade-v02-readonly":
+        code = "download_dir_read_only"
+    elif mode == "upgrade-v02-alias":
+        assert not storage["isolated"]
+        assert api("/modules/sync/jobs")["items"][0]["source_mount"]["status"] == "ro"
+        status, code = 400, "path_isolation_violation"
     path = "/modules/download/tasks"
     before = api(path)
     task_id = next(t["id"] for t in before["items"] if t["resumable"])
-    task = {"source_type": "file", "account_id": "acc-v01", "pick_code": "pc-v01-match", "file_name": "sample.txt"}
-    create = api(path, "POST", task, expected=409, code=code)
-    resume = api(f"{path}/{task_id}/resume", "POST", expected=409, code=code)
-    check_redaction([storage, create, resume], ["volume-check", "/dev/shm", host_source_dir])
+    task = {"source_type": "file", "account_id": "acc-v01", "pick_code": "pc-v01-match", "file_name": "review.txt"}
+    create = api(path, "POST", task, expected=status, code=code)
+    resume = api(f"{path}/{task_id}/resume", "POST", expected=status, code=code)
+    check_redaction([storage, create, resume], ["volume-check", "/dev/shm", "/downloads", source_dir, host_source_dir])
     assert api(path) == before
+    assert snapshot_host_tree(host_source_dir) == before_tree
     print(f"[smoke:{mode}] disabled with redacted reason, create and resume rejected, queue unchanged")
     sys.exit(0)
 
