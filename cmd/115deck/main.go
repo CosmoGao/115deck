@@ -19,16 +19,21 @@ import (
 	"github.com/CosmoGao/115deck/internal/config"
 	"github.com/CosmoGao/115deck/internal/crypto"
 	"github.com/CosmoGao/115deck/internal/db"
+	"github.com/CosmoGao/115deck/internal/download"
 	"github.com/CosmoGao/115deck/internal/events"
 	"github.com/CosmoGao/115deck/internal/insights/compare"
 	"github.com/CosmoGao/115deck/internal/insights/naming"
 	"github.com/CosmoGao/115deck/internal/insights/snapshot"
 	"github.com/CosmoGao/115deck/internal/insights/storage"
 	"github.com/CosmoGao/115deck/internal/lock"
+	"github.com/CosmoGao/115deck/internal/mcp"
 	"github.com/CosmoGao/115deck/internal/module"
+	downloadmod "github.com/CosmoGao/115deck/internal/modules/download"
 	insightsmod "github.com/CosmoGao/115deck/internal/modules/insights"
 	"github.com/CosmoGao/115deck/internal/modules/notify"
+	offlinemod "github.com/CosmoGao/115deck/internal/modules/offline"
 	syncmod "github.com/CosmoGao/115deck/internal/modules/sync"
+	"github.com/CosmoGao/115deck/internal/offline"
 	"github.com/CosmoGao/115deck/internal/provider/cookie"
 	"github.com/CosmoGao/115deck/internal/provider/openapi"
 	"github.com/CosmoGao/115deck/internal/risk"
@@ -277,9 +282,76 @@ func runServer() error {
 		return fmt.Errorf("register insights module: %w", err)
 	}
 
+	downloadSvc := download.NewService(download.ServiceConfig{
+		DB:          database,
+		Accounts:    accountMgr,
+		EventBus:    eventBus,
+		DownloadDir: cfg.DownloadDir,
+		DataDir:     cfg.DataDir,
+	})
+	downloadMod := downloadmod.NewModule(downloadSvc)
+	dlRecovery, err := downloadMod.Start(appCtx)
+	if err != nil {
+		insightsModule.Stop(context.Background())
+		scheduler.Stop(context.Background())
+		return fmt.Errorf("start download module: %w", err)
+	}
+	if dlRecovery != nil && (dlRecovery.RecoveredTasks > 0 || dlRecovery.ResetItems > 0) {
+		logger.Warn("download startup recovery completed",
+			"recovered_tasks", dlRecovery.RecoveredTasks,
+			"reset_items", dlRecovery.ResetItems,
+		)
+	}
+	if err := registry.Register(downloadMod); err != nil {
+		downloadMod.Stop(context.Background())
+		insightsModule.Stop(context.Background())
+		scheduler.Stop(context.Background())
+		return fmt.Errorf("register download module: %w", err)
+	}
+
+	offlineSvc := offline.NewService(offline.ServiceConfig{
+		DB:       database,
+		Accounts: accountMgr,
+		EventBus: eventBus,
+	})
+	offlineMod := offlinemod.NewModule(offlineSvc)
+	if err := offlineMod.Start(appCtx); err != nil {
+		downloadMod.Stop(context.Background())
+		insightsModule.Stop(context.Background())
+		scheduler.Stop(context.Background())
+		return fmt.Errorf("start offline module: %w", err)
+	}
+	if err := registry.Register(offlineMod); err != nil {
+		offlineMod.Stop(context.Background())
+		downloadMod.Stop(context.Background())
+		insightsModule.Stop(context.Background())
+		scheduler.Stop(context.Background())
+		return fmt.Errorf("register offline module: %w", err)
+	}
+
+	mcpServer := mcp.NewServer(mcp.Dependencies{
+		Config:    cfg,
+		DB:        database,
+		Lock:      fileLock,
+		Registry:  registry,
+		Accounts:  accountMgr,
+		Sync:      scheduler,
+		Insights:  insightsModule.Patrol(),
+		Snapshots: snapshotSvc,
+		Compares:  compareSvc,
+		Naming:    namingSvc,
+		Storage:   storageSvc,
+		Download:  downloadSvc,
+		Offline:   offlineSvc,
+	})
+
 	// 8. 装配内嵌前端静态资源与 HTTP 服务。
 	staticFS, err := web.DistFS()
 	if err != nil {
+		downloadMod.Stop(context.Background())
+		offlineMod.Stop(context.Background())
+		insightsModule.Stop(context.Background())
+		scheduler.Stop(context.Background())
 		return fmt.Errorf("load embedded frontend fs: %w", err)
 	}
 
@@ -292,6 +364,9 @@ func runServer() error {
 		RiskGuard:          riskGuard,
 		Registry:           registry,
 		Events:             eventBus,
+		Download:           downloadSvc,
+		Offline:            offlineSvc,
+		MCP:                mcpServer,
 		StaticFS:           staticFS,
 		Logger:             logger,
 		ShutdownCtx:        appCtx,
@@ -327,6 +402,8 @@ func runServer() error {
 	select {
 	case serveErr := <-errCh:
 		cancelApp()
+		downloadMod.Stop(context.Background())
+		offlineMod.Stop(context.Background())
 		insightsModule.Stop(context.Background())
 		scheduler.Stop(context.Background())
 		return serveErr
@@ -335,6 +412,8 @@ func runServer() error {
 		cancelApp()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 		defer cancel()
+		downloadMod.Stop(shutdownCtx)
+		offlineMod.Stop(shutdownCtx)
 		insightsModule.Stop(shutdownCtx)
 		scheduler.Stop(shutdownCtx)
 		if shutdownErr := httpServer.Shutdown(shutdownCtx); shutdownErr != nil {

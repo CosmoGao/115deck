@@ -128,12 +128,28 @@ func TestHealthCapabilitiesAPINotFoundAndSPAFallback(t *testing.T) {
 		Version      string              `json:"version"`
 		Modules      []module.ModuleMeta `json:"modules"`
 		Capabilities []module.Capability `json:"capabilities"`
+		Auth         struct {
+			Kind    string   `json:"kind"`
+			Scopes  []string `json:"scopes"`
+			IsAdmin bool     `json:"is_admin"`
+		} `json:"auth"`
+		DownloadStorage struct {
+			Configured bool `json:"configured"`
+			Enabled    bool `json:"enabled"`
+			Isolated   bool `json:"isolated"`
+		} `json:"download_storage"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &caps); err != nil {
 		t.Fatalf("unmarshal capabilities failed: %v", err)
 	}
 	if len(caps.Modules) != 1 || caps.Modules[0].ID != "demo" || len(caps.Capabilities) != 1 || caps.Capabilities[0] != module.CapUpload {
 		t.Fatalf("unexpected capabilities payload: %+v", caps)
+	}
+	if caps.Auth.Kind != "session" || !caps.Auth.IsAdmin || len(caps.Auth.Scopes) != 2 {
+		t.Fatalf("unexpected capabilities auth payload: %+v", caps.Auth)
+	}
+	if caps.DownloadStorage.Configured || caps.DownloadStorage.Enabled {
+		t.Fatalf("expected disabled download_storage when unconfigured, got %+v", caps.DownloadStorage)
 	}
 
 	// 4. 未命中的 /api/* 路由必须返回 JSON 404，不回落 index.html。

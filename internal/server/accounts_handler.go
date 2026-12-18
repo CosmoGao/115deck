@@ -12,6 +12,7 @@ import (
 
 	"github.com/CosmoGao/115deck/internal/accounts"
 	"github.com/CosmoGao/115deck/internal/auth"
+	"github.com/CosmoGao/115deck/internal/authweb"
 	"github.com/CosmoGao/115deck/internal/provider"
 	"github.com/CosmoGao/115deck/internal/redact"
 	"github.com/CosmoGao/115deck/internal/risk"
@@ -22,25 +23,45 @@ func (s *Server) mountAccountRoutes(r chi.Router) {
 		return
 	}
 	r.Route("/accounts", func(ar chi.Router) {
-		ar.Get("/", s.handleListAccounts)
-		ar.Post("/", s.handleCreateAccount)
-		ar.Get("/{id}", s.handleGetAccount)
-		ar.Put("/{id}", s.handleUpdateAccount)
-		ar.Patch("/{id}", s.handleUpdateAccount)
-		ar.Delete("/{id}", s.handleDeleteAccount)
+		// 只读账号摘要与目录浏览（ScopeRead；非 Admin Session 强制擦除 app_id）。
+		ar.Group(func(rr chi.Router) {
+			if s.opts.Auth != nil {
+				rr.Use(s.opts.Auth.RequireScope(authweb.ScopeRead))
+			}
+			rr.Get("/", s.handleListAccounts)
+			rr.Get("/{id}", s.handleGetAccount)
+			rr.Get("/{id}/dirs", s.handleListAccountDirs)
+		})
 
-		ar.Put("/{id}/routing", s.handleUpdateAccountRouting)
-		ar.Post("/{id}/openapi/qr/start", s.handleStartOpenAPIQR)
-		ar.Get("/{id}/openapi/qr/status", s.handlePollOpenAPIQR)
-		ar.Delete("/{id}/openapi/qr", s.handleCancelOpenAPIQR)
+		// 受控探活（ScopeOperate；非 Admin Session 返回中同样擦除 app_id）。
+		ar.Group(func(or chi.Router) {
+			if s.opts.Auth != nil {
+				or.Use(s.opts.Auth.RequireScope(authweb.ScopeOperate))
+			}
+			or.Post("/{id}/probe", s.handleProbeAccount)
+		})
 
-		ar.Post("/{id}/cookie/qr/start", s.handleStartCookieQR)
-		ar.Get("/{id}/cookie/qr/status", s.handlePollCookieQR)
-		ar.Post("/{id}/cookie/import", s.handleImportCookie)
+		// 账号凭据与路由高敏管理（Admin Session 独占；任何 API Key 均返 403 admin_session_required）。
+		ar.Group(func(adminR chi.Router) {
+			if s.opts.Auth != nil {
+				adminR.Use(s.opts.Auth.RequireAdminSession)
+			}
+			adminR.Post("/", s.handleCreateAccount)
+			adminR.Put("/{id}", s.handleUpdateAccount)
+			adminR.Patch("/{id}", s.handleUpdateAccount)
+			adminR.Delete("/{id}", s.handleDeleteAccount)
 
-		ar.Post("/{id}/probe", s.handleProbeAccount)
-		ar.Post("/{id}/resume-risk", s.handleResumeAccountRisk)
-		ar.Get("/{id}/dirs", s.handleListAccountDirs)
+			adminR.Put("/{id}/routing", s.handleUpdateAccountRouting)
+			adminR.Post("/{id}/openapi/qr/start", s.handleStartOpenAPIQR)
+			adminR.Get("/{id}/openapi/qr/status", s.handlePollOpenAPIQR)
+			adminR.Delete("/{id}/openapi/qr", s.handleCancelOpenAPIQR)
+
+			adminR.Post("/{id}/cookie/qr/start", s.handleStartCookieQR)
+			adminR.Get("/{id}/cookie/qr/status", s.handlePollCookieQR)
+			adminR.Post("/{id}/cookie/import", s.handleImportCookie)
+
+			adminR.Post("/{id}/resume-risk", s.handleResumeAccountRisk)
+		})
 	})
 }
 
@@ -49,6 +70,9 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "internal_error", "failed to list accounts")
 		return
+	}
+	for i := range items {
+		items[i] = sanitizeAccountViewForRequest(r, items[i])
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
@@ -74,7 +98,8 @@ func (s *Server) handleGetAccount(w http.ResponseWriter, r *http.Request) {
 		writeAccountError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"account": view})
+	sanitized := sanitizeAccountViewForRequest(r, *view)
+	writeJSON(w, http.StatusOK, map[string]any{"account": sanitized})
 }
 
 func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
@@ -228,10 +253,20 @@ func (s *Server) handleProbeAccount(w http.ResponseWriter, r *http.Request) {
 		writeAccountError(w, err)
 		return
 	}
+	sanitized := sanitizeAccountViewForRequest(r, *view)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"account":   view,
+		"account":   sanitized,
 		"user_info": info,
 	})
+}
+
+func sanitizeAccountViewForRequest(r *http.Request, view accounts.AccountView) accounts.AccountView {
+	if p, ok := authweb.PrincipalFromContext(r.Context()); !ok || !p.IsAdminSession() {
+		// 关键安全边界：禁止 API Key 读取 115 AppID。
+		view.AppID = ""
+		view.OpenAPI.AppID = ""
+	}
+	return view
 }
 
 func (s *Server) handleResumeAccountRisk(w http.ResponseWriter, r *http.Request) {

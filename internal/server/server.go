@@ -8,17 +8,24 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+
 	"github.com/CosmoGao/115deck/internal/accounts"
 	"github.com/CosmoGao/115deck/internal/authweb"
 	"github.com/CosmoGao/115deck/internal/buildinfo"
 	"github.com/CosmoGao/115deck/internal/config"
 	"github.com/CosmoGao/115deck/internal/db"
+	"github.com/CosmoGao/115deck/internal/download"
 	"github.com/CosmoGao/115deck/internal/events"
 	"github.com/CosmoGao/115deck/internal/lock"
+	"github.com/CosmoGao/115deck/internal/mcp"
 	"github.com/CosmoGao/115deck/internal/module"
+	insightsmod "github.com/CosmoGao/115deck/internal/modules/insights"
+	syncmod "github.com/CosmoGao/115deck/internal/modules/sync"
+	"github.com/CosmoGao/115deck/internal/offline"
+	"github.com/CosmoGao/115deck/internal/redact"
 	"github.com/CosmoGao/115deck/internal/risk"
-	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/chi/v5/middleware"
 )
 
 // Options 聚合 HTTP 服务构造所需的核心组件。
@@ -31,6 +38,9 @@ type Options struct {
 	RiskGuard            *risk.Guard
 	Registry             *module.Registry
 	Events               events.Bus
+	Download             *download.Service
+	Offline              *offline.Service
+	MCP                  *mcp.Server
 	StaticFS             fs.FS
 	Logger               *slog.Logger
 	SSEHeartbeatInterval time.Duration
@@ -40,11 +50,28 @@ type Options struct {
 
 // Server 封装 115Deck 的 chi 路由器与核心接口处理器。
 type Server struct {
-	opts   Options
-	router *chi.Mux
+	opts      Options
+	router    *chi.Mux
+	mcpServer *mcp.Server
 }
 
-// New 组装 API 与内嵌前端静态路由。
+type downloadServiceProvider interface {
+	Service() *download.Service
+}
+
+type offlineServiceProvider interface {
+	Service() *offline.Service
+}
+
+type syncSchedulerProvider interface {
+	Scheduler() *syncmod.Scheduler
+}
+
+type insightsPatrolProvider interface {
+	Patrol() *insightsmod.PatrolService
+}
+
+// New 组装 API、全路由三层最小权限矩阵、Streamable HTTP MCP 端点与内嵌前端静态路由。
 func New(opts Options) *Server {
 	if opts.Registry == nil {
 		opts.Registry = module.NewRegistry()
@@ -53,9 +80,51 @@ func New(opts Options) *Server {
 		opts.Logger = slog.Default()
 	}
 
+	// 若未显式传入 Download / Offline 服务，尝试从已注册模块中自动发现。
+	var syncSched *syncmod.Scheduler
+	var insightsPatrol *insightsmod.PatrolService
+	for _, m := range opts.Registry.Modules() {
+		if opts.Download == nil {
+			if p, ok := m.(downloadServiceProvider); ok {
+				opts.Download = p.Service()
+			}
+		}
+		if opts.Offline == nil {
+			if p, ok := m.(offlineServiceProvider); ok {
+				opts.Offline = p.Service()
+			}
+		}
+		if syncSched == nil {
+			if p, ok := m.(syncSchedulerProvider); ok {
+				syncSched = p.Scheduler()
+			}
+		}
+		if insightsPatrol == nil {
+			if p, ok := m.(insightsPatrolProvider); ok {
+				insightsPatrol = p.Patrol()
+			}
+		}
+	}
+
+	mcpSrv := opts.MCP
+	if mcpSrv == nil {
+		mcpSrv = mcp.NewServer(mcp.Dependencies{
+			Config:   opts.Config,
+			DB:       opts.DB,
+			Lock:     opts.Lock,
+			Registry: opts.Registry,
+			Accounts: opts.Accounts,
+			Sync:     syncSched,
+			Insights: insightsPatrol,
+			Download: opts.Download,
+			Offline:  opts.Offline,
+		})
+	}
+
 	s := &Server{
-		opts:   opts,
-		router: chi.NewRouter(),
+		opts:      opts,
+		router:    chi.NewRouter(),
+		mcpServer: mcpSrv,
 	}
 
 	s.router.Use(middleware.RequestID)
@@ -74,16 +143,34 @@ func New(opts Options) *Server {
 			if opts.Auth != nil {
 				pr.Use(opts.Auth.RequireAuth)
 			}
-			pr.Get("/capabilities", s.handleCapabilities)
-			pr.Get("/events", s.handleEvents)
-			pr.Get("/settings", s.handleGetSettings)
-			pr.Put("/settings", s.handleUpdateSettings)
-			pr.Patch("/settings", s.handleUpdateSettings)
-			pr.Post("/settings/password", s.handleChangePassword)
-			pr.Get("/diagnostics/export", s.handleExportDiagnostics)
 
+			// 1. 只读权限（ScopeRead）端点：Session、read Key、operate Key 均可访问。
+			pr.Group(func(rr chi.Router) {
+				if opts.Auth != nil {
+					rr.Use(opts.Auth.RequireScope(authweb.ScopeRead))
+				}
+				rr.Get("/capabilities", s.handleCapabilities)
+				rr.Get("/events", s.handleEvents)
+				rr.Get("/settings", s.handleGetSettings)
+				rr.Get("/diagnostics/export", s.handleExportDiagnostics)
+				// Streamable HTTP MCP 入口：外层要求至少 ScopeRead，工具级 read/operate 权限由 MCP 内核二次强检。
+				rr.Post("/mcp", s.mcpServer.HandleHTTP)
+			})
+
+			// 2. 高敏管理独占（RequireAdminSession）端点：任何 API Key 均返 403 admin_session_required。
+			pr.Group(func(adminR chi.Router) {
+				if opts.Auth != nil {
+					adminR.Use(opts.Auth.RequireAdminSession)
+				}
+				adminR.Put("/settings", s.handleUpdateSettings)
+				adminR.Patch("/settings", s.handleUpdateSettings)
+				adminR.Post("/settings/password", s.handleChangePassword)
+				s.mountAPIKeyRoutes(adminR)
+			})
+
+			// 3. 账号与各 DeckModule 路由均严格按三层最小权限矩阵挂载。
 			s.mountAccountRoutes(pr)
-			opts.Registry.MountRoutes(pr)
+			s.mountModuleRoutes(pr)
 		})
 
 		r.NotFound(apiNotFound)
@@ -98,6 +185,27 @@ func New(opts Options) *Server {
 	s.router.NotFound(newSPAHandler(opts.StaticFS).ServeHTTP)
 
 	return s
+}
+
+func (s *Server) mountModuleRoutes(r chi.Router) {
+	for _, m := range s.opts.Registry.Modules() {
+		meta := m.Meta()
+		if !meta.Enabled {
+			continue
+		}
+		r.Route("/modules/"+meta.ID, func(mr chi.Router) {
+			if s.opts.Auth != nil {
+				if meta.ID == "notify" {
+					// 通知渠道配置修改与测试发送属于高敏管理操作，仅限管理员 Session。
+					mr.Use(s.opts.Auth.MethodAdminWriteMiddleware(authweb.ScopeRead))
+				} else {
+					// sync / insights / download / offline 模块：GET 需 read，写操作需 operate。
+					mr.Use(s.opts.Auth.MethodScopeMiddleware(authweb.ScopeRead, authweb.ScopeOperate))
+				}
+			}
+			m.RegisterRoutes(mr)
+		})
+	}
 }
 
 // Handler 返回标准 http.Handler。
@@ -161,12 +269,47 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 			accountCaps = list
 		}
 	}
+
+	authInfo := map[string]any{
+		"kind":     "",
+		"scopes":   []authweb.Scope{},
+		"is_admin": false,
+	}
+	if principal, ok := authweb.PrincipalFromContext(r.Context()); ok {
+		authInfo = map[string]any{
+			"kind":     principal.Kind,
+			"scopes":   principal.EffectiveScopes(),
+			"is_admin": principal.IsAdminSession(),
+		}
+	}
+
+	dlStorage := s.inspectDownloadStorage(r.Context())
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":      info.Version,
-		"modules":      s.opts.Registry.ListMeta(),
-		"capabilities": s.opts.Registry.EnabledCapabilities(),
-		"accounts":     accountCaps,
+		"version":          info.Version,
+		"modules":          s.opts.Registry.ListMeta(),
+		"capabilities":     s.opts.Registry.EnabledCapabilities(),
+		"accounts":         accountCaps,
+		"auth":             authInfo,
+		"download_storage": dlStorage,
 	})
+}
+
+func (s *Server) inspectDownloadStorage(ctx context.Context) download.StorageStatus {
+	if s.opts.Download != nil {
+		st := s.opts.Download.InspectStorage(ctx)
+		if st.Reason != "" {
+			st.Reason = redact.SanitizeHostPaths(st.Reason, s.opts.Config.DownloadDir, s.opts.Config.DataDir)
+		}
+		return st
+	}
+	return download.StorageStatus{
+		Configured:  false,
+		Enabled:     false,
+		Isolated:    false,
+		MountStatus: "",
+		Reason:      "download module is not initialized",
+	}
 }
 
 func securityHeaders(next http.Handler) http.Handler {

@@ -201,9 +201,9 @@ def verify_capabilities():
     assert st == 200, f"GET /api/v1/capabilities failed: {st} {body!r}"
     caps = json.loads(body.decode("utf-8"))
     mod_ids = sorted(m["id"] for m in caps.get("modules", []))
-    assert mod_ids == ["insights", "notify", "sync"], f"unexpected modules: {caps}"
+    assert mod_ids == ["download", "insights", "notify", "offline", "sync"], f"unexpected modules: {caps}"
     cap_set = set(caps.get("capabilities", []))
-    required_caps = {"insights", "export_dir", "notify", "upload"}
+    required_caps = {"download_url", "export_dir", "insights", "notify", "offline_task", "upload"}
     assert required_caps.issubset(cap_set), f"missing required capabilities {required_caps - cap_set}: {caps}"
     return caps
 
