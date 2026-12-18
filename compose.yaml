@@ -1,6 +1,6 @@
 services:
   115deck:
-    # 生产部署推荐固定发布版本标签（如 ghcr.io/cosmogao/115deck:v0.1.0）；本地从源码构建可取消注释 build: .
+    # 生产部署推荐固定发布版本标签（如 ghcr.io/cosmogao/115deck:v0.2.0）；本地从源码构建可取消注释 build: .
     image: ghcr.io/cosmogao/115deck:latest
     # build: .
     container_name: 115deck

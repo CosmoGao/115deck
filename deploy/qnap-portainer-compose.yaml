@@ -1,4 +1,4 @@
-# 115Deck — QNAP Portainer Stack Compose Template (v0.1.0)
+# 115Deck — QNAP Portainer Stack Compose Template (v0.2.0)
 #
 # 使用说明（Portainer -> Stacks -> Add stack -> Web editor）：
 # 1. 在 QNAP NAS 提前创建持久化数据目录，例如 /share/Container/115deck/data，并赋予运行 UID:GID 读写权限：
@@ -15,7 +15,7 @@
 
 services:
   115deck:
-    # 生产环境建议固定发布版本标签（如 ghcr.io/cosmogao/115deck:v0.1.0）
+    # 生产环境建议固定发布版本标签（如 ghcr.io/cosmogao/115deck:v0.2.0）
     image: ghcr.io/cosmogao/115deck:latest
     container_name: 115deck
     restart: unless-stopped
