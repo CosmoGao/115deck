@@ -181,8 +181,14 @@ export function focusInvalidField(id: string): void {
   const focusAndScroll = (block: ScrollLogicalPosition) => {
     const el = document.getElementById(id);
     if (!(el instanceof HTMLElement)) return;
-    const container = el.closest(".deck-field") ?? el;
-    container.scrollIntoView({ block });
+    const container = el.closest<HTMLElement>(".deck-field") ?? el;
+    const scrollArea = el.closest<HTMLElement>(".deck-overlay-content");
+    // 短视口放不下整个字段时，优先露出输入框和紧随其后的错误提示。
+    if (scrollArea?.clientHeight && container.offsetHeight > scrollArea.clientHeight) {
+      el.scrollIntoView({ block: "start" });
+    } else {
+      container.scrollIntoView({ block });
+    }
     el.focus({ preventScroll: true });
   };
   focusAndScroll("center");

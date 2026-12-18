@@ -1082,6 +1082,10 @@ body {
   border-right: var(--border-width) solid var(--color-border);
 }
 
+.deck-overlay-content {
+  display: contents;
+}
+
 .deck-overlay-header {
   display: flex;
   align-items: flex-start;
@@ -1108,6 +1112,37 @@ body {
   padding: var(--space-3) var(--space-5) calc(var(--space-3) + env(safe-area-inset-bottom));
   border-top: var(--border-width) solid var(--color-border);
   background-color: var(--color-surface);
+}
+
+/* 短视口下标题和说明随正文滚动，底栏单独占一行，给键盘焦点环留出间距。 */
+@media (max-height: 480px) {
+  .deck-drawer,
+  .deck-dialog {
+    grid-template-rows: minmax(0, 1fr) auto;
+  }
+  .deck-overlay-content {
+    display: block;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scroll-padding-block: var(--space-2);
+  }
+  .deck-overlay-body {
+    overflow: visible;
+    padding-top: var(--space-3);
+  }
+  .deck-overlay-header {
+    padding-block: var(--space-2);
+  }
+  .deck-overlay-footer {
+    padding-block: var(--space-2) calc(var(--space-2) + env(safe-area-inset-bottom));
+  }
+  .deck-overlay-content .deck-textarea {
+    max-height: max(96px, 50dvh);
+  }
+  .deck-overlay-content .deck-field > .deck-help-text {
+    /* 短视口优先将错误提示紧贴输入框。 */
+    order: 1;
+  }
 }
 
 /* 表单容器（上限 800px，底部非滚动操作条） */

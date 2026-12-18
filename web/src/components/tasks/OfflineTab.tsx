@@ -58,10 +58,10 @@ function parseOfflineURLInput(raw: string): { urls: string[]; error: string | nu
     .map((line) => line.trim())
     .filter(Boolean);
   if (lines.length === 0) {
-    return { urls: [], error: "请输入至少一条离线下载链接（支持 magnet: / ed2k:// / http(s):// / ftp:// / thunder://）。" };
+    return { urls: [], error: "请输入至少一条离线下载链接。" };
   }
   if (lines.length > 50) {
-    return { urls: [], error: `单次最多提交 50 条链接，当前输入了 ${lines.length} 条。` };
+    return { urls: [], error: `已输入 ${lines.length} 条，最多 50 条。` };
   }
   for (let i = 0; i < lines.length; i++) {
     const lower = lines[i].toLowerCase();
@@ -69,7 +69,7 @@ function parseOfflineURLInput(raw: string): { urls: string[]; error: string | nu
     if (!ok) {
       return {
         urls: [],
-        error: `第 ${i + 1} 行链接协议不受支持，仅允许 magnet:、ed2k://、http://、https://、ftp:// 或 thunder://。`,
+        error: `第 ${i + 1} 行链接协议不受支持。`,
       };
     }
   }
@@ -826,9 +826,9 @@ export function OfflineTab({
 
           <Field
             id="offline-urls"
-            label={`离线下载链接（每行一条，当前 ${nonEmptyLineCount} / 50 条）`}
+            label={`离线下载链接（${nonEmptyLineCount} / 50 条）`}
             required
-            help="支持 magnet:、ed2k://、http://、https://、ftp://、thunder://；持久化与界面展示时将自动脱敏隐藏查询参数与 passkey。"
+            help="每行一条，支持 magnet:、ed2k://、http://、https://、ftp://、thunder://。保存和展示时会隐藏查询参数与 passkey。"
             error={formErrors.urls}
           >
             <textarea

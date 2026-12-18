@@ -128,6 +128,54 @@ function useOverlayFocusManagement({
   }, [open, containerRef, initialFocusRef]);
 }
 
+function OverlayContent({
+  titleId,
+  title,
+  descId,
+  description,
+  closeLabel,
+  onClose,
+  children,
+}: {
+  titleId: string;
+  title: string;
+  descId: string;
+  description?: string;
+  closeLabel: string;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <div
+      className="deck-overlay-content"
+      onFocus={(event) => {
+        // 短视口中浏览器可能只滚动到插入点，确保多行输入的整个焦点环可见。
+        if (event.target instanceof HTMLTextAreaElement && event.currentTarget.clientHeight) {
+          event.target.scrollIntoView({ block: "nearest" });
+        }
+      }}
+    >
+      <div className="deck-overlay-header">
+        <div className="min-w-0">
+          <h2 id={titleId} className="deck-section-title">
+            {title}
+          </h2>
+          {description ? (
+            <p id={descId} className="mt-1 mb-0 deck-text-muted">
+              {description}
+            </p>
+          ) : null}
+        </div>
+        <Button variant="ghost" iconOnly onClick={onClose} aria-label={closeLabel}>
+          <IconClose size={20} />
+        </Button>
+      </div>
+
+      <div className="deck-overlay-body">{children}</div>
+    </div>
+  );
+}
+
 export function Modal({
   open,
   title,
@@ -173,24 +221,16 @@ export function Modal({
         aria-describedby={description ? descId : undefined}
         tabIndex={-1}
       >
-        <div className="deck-overlay-header">
-          <div className="min-w-0">
-            <h2 id={titleId} className="deck-section-title">
-              {title}
-            </h2>
-            {description ? (
-              <p id={descId} className="mt-1 mb-0 deck-text-muted">
-                {description}
-              </p>
-            ) : null}
-          </div>
-          <Button variant="ghost" iconOnly onClick={onClose} aria-label="关闭弹窗">
-            <IconClose size={20} />
-          </Button>
-        </div>
-
-        <div className="deck-overlay-body">{children}</div>
-
+        <OverlayContent
+          titleId={titleId}
+          title={title}
+          descId={descId}
+          description={description}
+          closeLabel="关闭弹窗"
+          onClose={onClose}
+        >
+          {children}
+        </OverlayContent>
         {footer ? <div className="deck-overlay-footer">{footer}</div> : null}
       </div>
     </div>,
@@ -303,24 +343,16 @@ export function Drawer({
         aria-describedby={description ? descId : undefined}
         tabIndex={-1}
       >
-        <div className="deck-overlay-header">
-          <div className="min-w-0">
-            <h2 id={titleId} className="deck-section-title">
-              {title}
-            </h2>
-            {description ? (
-              <p id={descId} className="mt-1 mb-0 deck-text-muted">
-                {description}
-              </p>
-            ) : null}
-          </div>
-          <Button variant="ghost" iconOnly onClick={onClose} aria-label="关闭抽屉">
-            <IconClose size={20} />
-          </Button>
-        </div>
-
-        <div className="deck-overlay-body">{children}</div>
-
+        <OverlayContent
+          titleId={titleId}
+          title={title}
+          descId={descId}
+          description={description}
+          closeLabel="关闭抽屉"
+          onClose={onClose}
+        >
+          {children}
+        </OverlayContent>
         {footer ? <div className="deck-overlay-footer">{footer}</div> : null}
       </div>
     </div>,
