@@ -98,7 +98,7 @@ func TestDownloaderFreshDownloadAndAtomicFallback(t *testing.T) {
 		t.Fatalf("expected .part cleaned after atomic commit, err=%v", err)
 	}
 
-	// 2. 模拟不支持硬链接（EPERM）时安全回退 Lstat + os.Rename
+	// 2. 模拟不支持硬链接（EPERM）时安全回退到排他重命名
 	dlDir2 := t.TempDir()
 	pg2 := NewPathGuard(PathGuardConfig{
 		DownloadDir:    dlDir2,

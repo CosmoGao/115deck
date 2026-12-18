@@ -97,6 +97,7 @@ type Service struct {
 	now            func() time.Time
 	sleep          func(ctx context.Context, d time.Duration) error
 
+	taskOps     keyedLocks // 同一任务的暂停、恢复、取消和删除互斥。
 	mu          sync.Mutex
 	activeTasks map[string]*activeTaskHandle
 }
@@ -295,7 +296,8 @@ func (s *Service) CreateTask(ctx context.Context, in CreateTaskInput) (*Task, er
 	}
 
 	// 1. 强制独立下载卷配置、可写与物理隔离前置校验。
-	if _, err := s.pathGuard.ValidateBase(ctx); err != nil {
+	base, err := s.pathGuard.ValidateBase(ctx)
+	if err != nil {
 		return nil, err
 	}
 	destSubdir, err := ValidateDestSubdir(in.DestSubdir)
@@ -461,7 +463,7 @@ func (s *Service) CreateTask(ctx context.Context, in CreateTaskInput) (*Task, er
 	validatedItems := make([]plannedDownloadItem, 0, len(plannedItems))
 	var totalBytes int64
 	for _, it := range plannedItems {
-		resolved, resErr := s.pathGuard.ResolveTarget(ctx, destSubdir, it.RelPath)
+		resolved, resErr := resolveDestination(ctx, s.pathGuard, destSubdir, it.RelPath)
 		if resErr != nil {
 			return nil, resErr
 		}
@@ -469,10 +471,10 @@ func (s *Service) CreateTask(ctx context.Context, in CreateTaskInput) (*Task, er
 		if err != nil {
 			return nil, err
 		}
-		if _, dup := seenRel[normRel]; dup {
+		if _, dup := seenRel[resolved.FinalAbsPath]; dup {
 			continue
 		}
-		seenRel[normRel] = struct{}{}
+		seenRel[resolved.FinalAbsPath] = struct{}{}
 		it.RelPath = normRel
 		if it.FileName == "" {
 			it.FileName = path.Base(normRel)
@@ -547,7 +549,7 @@ func (s *Service) CreateTask(ctx context.Context, in CreateTaskInput) (*Task, er
 				return fmt.Errorf("insert download_item %q: %w", it.RelPath, execErr)
 			}
 		}
-		return nil
+		return separateSharedParts(ctx, conn, base, taskID)
 	})
 	if err != nil {
 		s.removeHandle(taskID)
@@ -765,6 +767,12 @@ func (s *Service) PauseTask(ctx context.Context, taskID string) (*Task, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	unlock, err := s.taskOps.acquire(ctx, strings.TrimSpace(taskID))
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	task, err := s.GetTask(ctx, taskID)
 	if err != nil {
 		return nil, err
@@ -820,9 +828,16 @@ func (s *Service) ResumeTask(ctx context.Context, taskID string) (*Task, error) 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if _, err := s.pathGuard.ValidateBase(ctx); err != nil {
+	base, err := s.pathGuard.ValidateBase(ctx)
+	if err != nil {
 		return nil, err
 	}
+
+	unlock, err := s.taskOps.acquire(ctx, strings.TrimSpace(taskID))
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
 	task, err := s.GetTask(ctx, taskID)
 	if err != nil {
@@ -880,6 +895,9 @@ func (s *Service) ResumeTask(ctx context.Context, taskID string) (*Task, error) 
 		); txErr != nil {
 			return fmt.Errorf("reset resumable items to pending: %w", txErr)
 		}
+		if err := separateSharedParts(ctx, conn, base, task.ID); err != nil {
+			return fmt.Errorf("separate shared checkpoints: %w", err)
+		}
 		if _, txErr := conn.ExecContext(ctx, `
 			UPDATE download_tasks
 			SET status = ?, error_message = '', finished_at = NULL,
@@ -917,6 +935,12 @@ func (s *Service) CancelTask(ctx context.Context, taskID string) (*Task, error) 
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	unlock, err := s.taskOps.acquire(ctx, strings.TrimSpace(taskID))
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	task, err := s.GetTask(ctx, taskID)
 	if err != nil {
 		return nil, err
@@ -996,6 +1020,12 @@ func (s *Service) DeleteTask(ctx context.Context, taskID string, cleanupPart boo
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	unlock, err := s.taskOps.acquire(ctx, strings.TrimSpace(taskID))
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	task, err := s.GetTask(ctx, taskID)
 	if err != nil {
 		return nil, err
@@ -1006,36 +1036,25 @@ func (s *Service) DeleteTask(ctx context.Context, taskID string, cleanupPart boo
 
 	var cleanedParts int64
 	if cleanupPart {
-		rows, qErr := s.db.QueryContext(ctx, `
-			SELECT part_rel_path
-			FROM download_items
-			WHERE task_id = ?
-			  AND status NOT IN (?, ?)
-			  AND TRIM(part_rel_path) <> ''`,
-			task.ID, ItemStatusCompleted, ItemStatusSkippedVerified,
-		)
-		if qErr != nil {
-			return nil, fmt.Errorf("query part files for cleanup: %w", qErr)
-		}
-		var partRels []string
-		for rows.Next() {
-			var p string
-			if scanErr := rows.Scan(&p); scanErr != nil {
-				_ = rows.Close()
-				return nil, scanErr
+		base, baseErr := s.pathGuard.ValidateBase(ctx)
+		if baseErr == nil {
+			claims, err := partClaims(ctx, s.db, base, task.ID)
+			if err != nil {
+				return nil, fmt.Errorf("check part ownership for cleanup: %w", err)
 			}
-			partRels = append(partRels, p)
-		}
-		_ = rows.Close()
-
-		for _, partRel := range partRels {
-			partAbs, resErr := s.pathGuard.ResolveExistingPartForCleanup(ctx, partRel)
-			if resErr != nil {
-				// 隔离区未配置/只读或路径违例时绝不强行删除。
-				continue
-			}
-			if rmErr := removeIfRegular(partAbs); rmErr == nil {
-				cleanedParts++
+			for _, part := range claims {
+				// 历史记录无法原样校验时只删记录，保留磁盘上的分片。
+				if part.pathErr != nil || part.shared {
+					continue
+				}
+				partAbs, resErr := s.pathGuard.ResolveExistingPartForCleanup(ctx, part.rel)
+				if resErr != nil {
+					// 隔离区未配置/只读或路径违例时绝不强行删除。
+					continue
+				}
+				if rmErr := removeIfRegular(partAbs); rmErr == nil {
+					cleanedParts++
+				}
 			}
 		}
 	}
@@ -1214,6 +1233,8 @@ func (s *Service) processItem(runCtx context.Context, handle *activeTaskHandle, 
 	}
 
 	res, err := s.downloader.Download(runCtx, DownloadRequest{
+		itemID:         item.ID,
+		partRelPath:    item.PartRelPath,
 		PickCode:       item.RemotePickCode,
 		DestSubdir:     task.DestSubdir,
 		RelPath:        item.RelPath,
