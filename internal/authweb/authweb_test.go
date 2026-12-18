@@ -222,3 +222,65 @@ func TestFixedWidthTimestampOrderingAndExpiredCleanup(t *testing.T) {
 		t.Fatalf("expected active session to remain valid: %v", err)
 	}
 }
+
+func TestAuthStatusIgnoresBearerAPIKeyAndMountRoutesEnforceAdminSession(t *testing.T) {
+	svc, r := newTestAuthService(t, true)
+	ctx := context.Background()
+
+	if _, err := svc.SetupAdmin(ctx, "admin", "strong-password-123"); err != nil {
+		t.Fatalf("SetupAdmin failed: %v", err)
+	}
+	_, opKey, err := svc.CreateAPIKey(ctx, CreateAPIKeyInput{
+		Name:   "status-check-key",
+		Scopes: []Scope{ScopeOperate},
+	})
+	if err != nil {
+		t.Fatalf("CreateAPIKey failed: %v", err)
+	}
+
+	// /auth/status 仅反映浏览器管理员会话态，携带 Bearer API Key 时 authenticated 仍应为 false。
+	reqStatus := httptest.NewRequest(http.MethodGet, "/auth/status", nil)
+	reqStatus.Header.Set("Authorization", "Bearer "+opKey)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, reqStatus)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /auth/status, got %d", rec.Code)
+	}
+	var st map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+		t.Fatalf("unmarshal /auth/status: %v", err)
+	}
+	if st["initialized"] != true || st["authenticated"] != false || st["user"] != nil {
+		t.Fatalf("expected initialized=true, authenticated=false, user=nil for Bearer key, got %+v", st)
+	}
+
+	// /protected 仅挂载 RequireAuth 时支持 Bearer API Key 访问。
+	reqProtected := httptest.NewRequest(http.MethodGet, "/protected", nil)
+	reqProtected.Header.Set("Authorization", "Bearer "+opKey)
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, reqProtected)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /protected with Bearer key, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// /auth/me 与 /auth/logout 严格仅限 Admin Session，API Key 返回 403 admin_session_required。
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/auth/me"},
+		{http.MethodPost, "/auth/logout"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req.Header.Set("Authorization", "Bearer "+opKey)
+		rec = httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s %s with API key = %d, want 403: %s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+		var errBody apiErrorBody
+		if err := json.Unmarshal(rec.Body.Bytes(), &errBody); err != nil {
+			t.Fatalf("unmarshal error body: %v", err)
+		}
+		if errBody.Error.Code != "admin_session_required" {
+			t.Fatalf("%s %s error.code = %q, want admin_session_required", tc.method, tc.path, errBody.Error.Code)
+		}
+	}
+}

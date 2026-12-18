@@ -324,7 +324,17 @@ func (s *Service) BuildClearCookie() *http.Cookie {
 }
 
 // UserFromContext 从请求上下文读取已认证的管理员对象。
+// 对 API Key 认证的请求严格返回 false，避免误触发仅限管理员会话的逻辑。
 func UserFromContext(ctx context.Context) (User, bool) {
+	if ctx == nil {
+		return User{}, false
+	}
+	if p, ok := PrincipalFromContext(ctx); ok {
+		if p.IsAdminSession() {
+			return *p.User, true
+		}
+		return User{}, false
+	}
 	u, ok := ctx.Value(ctxKey{}).(User)
 	return u, ok
 }
