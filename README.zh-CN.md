@@ -56,8 +56,13 @@
 - **WebUI「盘库与治理（Insights）」全功能页面**：
   - 通过 `/api/v1/capabilities` 动态发现，新增一级导航 `/insights`（快照 / 离线比对 / 命名体检 / 查重空间 / 定时巡检 5 大子视图）、总览盘库摘要卡与设置页巡检通知开关；v0.2 全程**零新增 Go/npm 依赖**，严格通过 `Frontend Standard v1.0.0` 静态与多视口浅深主题验收。
 
-### 后续演进路线
-- **v0.3（双向与开放接口）**：带 SHA-1 校验的断点补全下载（独立 `/downloads` 卷，与 `/sources` 隔离）、离线下载编排、同二进制 CLI / 分级 API Key / MCP Server。
+### v0.3 双向与开放（尚未发布）
+
+- **校验补全下载**。在 `/tasks` 选择单文件、远端目录，或从盘库比对结果导入「云端独有」项。队列默认并发 1、大文件优先，支持限速、暂停、断点续传与逐文件 SHA-1 复核。
+- **离线下载编排**。在 `/tasks?tab=offline` 选择账号与云端目录，逐行粘贴链接，提交后查看配额和远端进度。清理本地历史不会取消云端任务或删除文件。
+- **自动化接入**。在 `/settings?tab=api-keys` 创建分级 API Key。CLI 和 MCP 复用同一个 `115deck` 程序，通过 HTTP 连接运行中的服务。
+
+下方 `latest` 用于已发布版本。体验本节能力时，先在仓库根目录执行 `docker build --build-arg VERSION=dev -t 115deck:dev .`，再将 Compose 的 `image` 改为 `115deck:dev`。已有数据请先按下文升级指南冷备份。
 
 ---
 
@@ -85,6 +90,7 @@ services:
     environment:
       TZ: "Asia/Shanghai"
       DECK_DATA_DIR: "/data"
+      # DECK_DOWNLOAD_DIR: "/downloads"
       DECK_LISTEN_ADDR: ":8115"
       DECK_ALLOW_INSECURE_HTTP: "false"
       DECK_SHUTDOWN_TIMEOUT: "15s"
@@ -92,6 +98,7 @@ services:
     volumes:
       - ./data:/data
       - ./sources/example:/sources/example:ro
+      # - ./downloads:/downloads:rw
     healthcheck:
       test: ["CMD", "/usr/local/bin/115deck", "healthcheck"]
       interval: 30s
@@ -116,6 +123,7 @@ docker compose ps
 | 环境变量 | 默认值 | 必填 | 说明 |
 | --- | --- | --- | --- |
 | `DECK_DATA_DIR` | `/data` | 否 | 读写持久化目录，存放 `115deck.db`（WAL）、`115deck.lock`、`.master.key` 与 `auth_state.*.enc`。严禁被多个活跃实例同时挂载。 |
+| `DECK_DOWNLOAD_DIR` | *（空）* | 否 | 仅启用校验补全下载时配置为独立读写挂载点 `/downloads`。 |
 | `DECK_LISTEN_ADDR` | `:8115` | 否 | 容器内 HTTP 监听地址（内置 `115deck healthcheck` 同步读取此配置）。 |
 | `DECK_MASTER_KEY` | *（自动生成）* | 否 | 可选 32 字节 AES-256-GCM 主密钥（64 位十六进制或 Base64）。未提供时，首次启动会在 `/data/.master.key` 原子生成并设权限 `0600`。 |
 | `DECK_ALLOW_INSECURE_HTTP` | `false` | 否 | 为 `false` 时，管理员会话 Cookie 强制 `Secure=true`（须经 HTTPS 反向代理访问）。**仅限**在受信任局域网通过明文 HTTP 直接访问时显式设为 `true`。 |
@@ -190,9 +198,64 @@ chown -R 10001:10001 /share/Container/115deck/data
 
 ---
 
-## 数据库前向迁移契约与升级/回退冷备份指南
+## 校验补全下载与离线任务快速上手
 
-115Deck 采用 **编号前向迁移契约**（`schema_migrations`，从 `v0.1` 的 `001_init.sql` 平滑演进至 `v0.2` 的 `002_insights.sql`），强制开启 `WAL`、`foreign_keys = ON`、`busy_timeout = 5000` 与 `synchronous = FULL`。从 `v0.1` 升级至 `v0.2` 时，容器启动自动完成无损迁移，既有管理员账号、115 账号与加密凭据、同步任务、`local_file_index`、`remote_tree_cache`、通知渠道与全局配置 100% 完整保留，新版「盘库与治理」可直接读取迁移后的 `remote_tree_cache` 输出空间洞察与命名体检。为保证数据一致性，数据库不执行破坏性降级脚本；版本回退遵循标准的 **停服冷备份 `/data`** 流程。
+1. **按需开启本地落盘**。先创建空目录 `./downloads` 并给运行用户（默认 `10001:10001`）读写权限。在标准或 [QNAP 模板](deploy/qnap-portainer-compose.yaml) 中同时取消 `DECK_DOWNLOAD_DIR: "/downloads"` 与 `:/downloads:rw` 卷的注释。始终保持 `/sources/*:ro`。宿主机和容器内都禁止与 `/data`、`/sources` 或任何同步源重叠、互相嵌套或通过别名指向同一目录。容器无法识别宿主机把同一目录重复绑定到两个不同位置的所有情况。
+2. 执行 `docker compose config -q && docker compose up -d`。在「下载与离线」确认卷已启用且隔离。目标子目录只填相对路径，禁止绝对路径、`..` 与逃逸符号链接。未配置时创建任务返回 `409 download_dir_not_configured`，隔离违规返回 `400 path_isolation_violation`。
+3. 先用一个文件验证。下载通过 HTTP Range 从 `.115deck.part` 续传，只有完整文件的 SHA-1 与任务或上游提供的预期值一致时才原子提交。无法取得有效摘要时，文件项在请求 CDN 前以 `checksum_unavailable` 失败，保留已有断点。可等上游提供摘要后恢复任务，或带可信的 `--expected-sha1` 新建单文件任务。摘要不匹配时报告 `checksum_mismatch` 并清理损坏断点，重试从零开始。同名异哈希默认跳过并记录冲突，可改为带后缀保留副本。重启后可恢复中断任务。订阅 `download_task` 和 `offline_task` 可接收脱敏通知。
+4. 只使用云端离线下载时无需启用本地卷。一次最多提交 50 条 `magnet:`、`ed2k://`、`http(s)://`、`ftp://` 或 `thunder://` 链接。服务仅在有活跃任务时低频查询远端进度，也可手动同步。
+
+### 分级 API Key 与同二进制 CLI
+
+在「设置 → API Key 与 CLI / MCP」签发默认 `read` 密钥，选好有效期并立即将一次性明文存入密钥管理器。每个调用方使用独立密钥，丢失时吊销并重新签发。通过密钥管理器将 `DECK_API_KEY` 注入当前客户端进程。以下命令可使用本机二进制，或在命令前加 `docker compose exec -T -e DECK_API_KEY 115deck` 并将程序名换为 `/usr/local/bin/115deck`。
+
+```bash
+export DECK_SERVER_URL=http://127.0.0.1:8115
+115deck status --json
+115deck accounts list --json
+115deck download storage-status --json
+115deck offline list --json
+```
+
+仅在受信任的自动化进程中换用显式授权的 `operate` 密钥。下列命令会创建任务，先将 `ACCOUNT_ID`、`PICK_CODE` 和 `LINK` 替换为自己的输入。`EXPECTED_SHA1` 应取自可信的原文件摘要，格式为 40 位十六进制。
+
+```bash
+115deck download create --account "$ACCOUNT_ID" --source file --pick-code "$PICK_CODE" --file-name sample.txt --expected-sha1 "$EXPECTED_SHA1" --dest-subdir restore
+115deck offline submit --account "$ACCOUNT_ID" --cid 0 --url "$LINK"
+```
+
+### MCP Server
+
+推荐默认使用 `read`。下例是支持 `mcpServers` 的客户端 stdio 配置，程序需在 `PATH` 中。占位符由客户端的安全配置替换，勿将真实密钥提交到仓库。
+
+```json
+{
+  "mcpServers": {
+    "deck-read": {
+      "command": "115deck",
+      "args": ["mcp", "--server", "http://127.0.0.1:8115"],
+      "env": { "DECK_API_KEY": "<READ_KEY>" }
+    }
+  }
+}
+```
+
+Streamable HTTP 客户端可直接配置下列地址与请求头。跨主机请使用 HTTPS。默认接入填 `Bearer <READ_KEY>`。仅当确需受控触发时，给独立客户端配置如下 `operate` 示例。
+
+```json
+{
+  "url": "http://127.0.0.1:8115/api/v1/mcp",
+  "headers": { "Authorization": "Bearer <OPERATE_KEY>" }
+}
+```
+
+两种传输共用权限检查。`initialize` 后用 `tools/list` 检查工具范围。`read` 可见 11 个只读工具，包括 `deck_get_status`，直接调用写工具返回 `-32003 insufficient_scope`。`operate` 增加 6 个触发工具，包括 `deck_submit_offline_task`。两级均不能改密、管理凭据、通知配置或 API Key，均无云端删改工具。吊销后下一次请求即返回 HTTP 401。
+
+---
+
+## v0.1 / v0.2 → v0.3 停服冷备份升级与回退
+
+启动时按序执行缺失的 `001_init.sql`、`002_insights.sql`、`003_v03_tasks.sql`，迁移至 schema 3。保留管理员、账号、加密凭据、同步任务、本地索引、远端缓存、通知和设置，以及 v0.2 快照、比对、命名体检和巡检记录。数据库仅支持前向迁移。
 
 ### `/data` 目录关键文件清单
 - `115deck.db`、`115deck.db-wal`、`115deck.db-shm`：SQLite 主库与 WAL 日志/共享内存文件。
@@ -200,33 +263,46 @@ chown -R 10001:10001 /share/Container/115deck/data
 - `auth_state.<account_id>.enc`：OpenAPI 滚动令牌应急密文双写备份。
 - `115deck.lock`：单实例 `flock` 锁文件（重启时自动重建）。
 
-### 标准升级步骤
-1. **先优雅停服**，确保 SQLite WAL 落盘、正在进行的传输保存分片断点并释放 `flock`：
-   ```bash
-   docker compose stop 115deck
-   ```
-2. **停服状态下完整冷备份整个 `/data` 目录**（包含 `115deck.db`、`-wal`、`-shm`、`.master.key` 与 `auth_state.*.enc`）：
-   ```bash
-   tar -cpzf "115deck-data-backup-$(date +%Y%m%d-%H%M%S).tar.gz" -C ./data .
-   ```
-3. **拉取新版本镜像并启动验证**：
-   ```bash
-   docker compose pull 115deck
-   docker compose up -d 115deck
-   docker compose exec 115deck /usr/local/bin/115deck healthcheck
-   ```
+### 升级
 
-### 确定性回退步骤
-如需回退至升级前的历史版本：
-1. 停止容器：`docker compose stop 115deck`
-2. 完整恢复升级前的 `/data` 冷备份（保留权限与属主，特别是 `.master.key` 的 `0600` 权限）：
-   ```bash
-   rm -rf ./data/* ./data/.master.key
-   tar -xpzf 115deck-data-backup-<时间戳>.tar.gz -C ./data
-   chown -R 10001:10001 ./data
-   chmod 0600 ./data/.master.key 2>/dev/null || true
-   ```
-3. 将 `compose.yaml` 中的镜像标签改回旧版本，执行 `docker compose up -d 115deck`。
+先暂停传输并保存原 Compose、镜像摘要与外部 `DECK_MASTER_KEY`（如有）。以下示例适用于 `./data` 绑定挂载，需使用可保留属主的账号。将备份存放到仓库外受保护的位置。停服后完整备份整个目录，包括隐藏文件和仍存在的 WAL/SHM。
+
+```bash
+set -e
+umask 077
+backup="../115deck-data-$(date +%Y%m%d-%H%M%S).tar.gz"
+docker compose stop 115deck
+tar -cpzf "$backup" -C ./data .
+tar -tzf "$backup" >/dev/null
+```
+
+在 Compose 中指定已验证的新镜像，若使用远程镜像先执行 `docker compose pull 115deck`。执行下列检查，确认 `db.schema_version=3`、`journal_mode=wal`、`lock.held=true`，登录检查账号、任务、快照和巡检记录再恢复调度。
+
+```bash
+docker compose config -q
+docker compose up -d --wait 115deck
+docker compose exec -T 115deck /usr/local/bin/115deck healthcheck
+curl -fsS http://127.0.0.1:8115/api/v1/health
+```
+
+### 确定性回退
+
+恢复到备份时点会失去之后的数据库变更。先停服，保留升级后的完整目录，恢复原 Compose、旧镜像摘要与同一个主密钥。`backup` 指向刚才的归档。禁止用旧程序直接打开新库或在新目录上覆盖解压。
+
+```bash
+set -e
+docker compose stop 115deck
+tar -tzf "${backup:?}" >/dev/null
+saved="../data-after-upgrade-$(date +%Y%m%d-%H%M%S)"
+test ! -e "$saved"
+mv ./data "$saved"
+mkdir ./data
+tar --numeric-owner -xpzf "$backup" -C ./data
+docker compose up -d --wait 115deck
+docker compose exec -T 115deck /usr/local/bin/115deck healthcheck
+```
+
+核对属主、`.master.key` 权限（自动生成时为 `0600`）、原 schema 和历史任务。单独保留 `/downloads` 卷，回退不会撤销已经提交的云端任务。如升级后滚动令牌已刷新，需重新授权对应账号。
 
 ---
 
@@ -266,13 +342,13 @@ docker compose -f deploy/qnap-portainer-compose.yaml config -q
 docker buildx build --platform linux/amd64,linux/arm64 .
 ```
 
-如需对运行中的单容器或本地二进制执行端到端冷启动冒烟验收：
+在 Linux 上使用临时容器验证冷启动、卷隔离、CLI、MCP、升级及重启。需要 Python 3、GNU tar 和 OpenSSL。测试使用模拟上游和独立数据卷，禁止指向在用实例。
 
 ```bash
-bash scripts/smoke-e2e.sh \
-  --base-url http://127.0.0.1:8115 \
-  --source-dir /sources/sample \
-  --expect-mount-status ro
+docker build --build-arg VERSION=dev -t 115deck:smoke .
+for mode in full downloads upgrade-v01 upgrade-v02; do
+  bash scripts/smoke-e2e.sh --image 115deck:smoke --mode "$mode" || exit 1
+done
 ```
 
 ---
@@ -281,11 +357,12 @@ bash scripts/smoke-e2e.sh \
 
 - [技术架构设计方案](docs/design.md) — 已确认的 D1–D5 架构基线、六层架构与 SQLite 数据模型。
 - [v0.2 盘库治理技术架构设计](docs/design-v0.2.md) — `002_insights.sql` 数据模型、双策略快照、五分类离线比对、命名深度体检与安全脚本、查重空间洞察与定时巡检设计。
-- [REST API 与 SSE 契约](docs/api.md) — 完整 `/api/v1` 接口（含 `/api/v1/modules/insights/*`）、错误码边界与 SSE 事件流定义。
+- [v0.3 技术架构](docs/design-v0.3.md) · [下载与离线协议核验](docs/protocol-spike-v0.3.md) · [OpenAPI 3.1](docs/openapi.yaml)
+- [REST API、MCP 与 SSE 契约](docs/api.md) — 完整 `/api/v1` 接口（含 `/api/v1/modules/insights/*`）、错误码边界与 SSE 事件流定义。
 - [现网协议 Spike 核验报告（v0.1）](docs/protocol-spike.md) — 115 OpenAPI 与独立端 Cookie 协议细节与选型结论。
 - [目录树快照协议 Spike 核验报告（v0.2）](docs/protocol-spike-v0.2.md) — `ListDir` 单页上限（`<= 1150`）、原生 `export_dir` 限制与双策略回退决策。
 - [变更日志](CHANGELOG.md) — `v0.1.0`、`v0.2.0` 正式发布记录与后续变更汇总。
-- [第三方开源许可清单](THIRD_PARTY_NOTICES.md) — 基于 `go.mod` 与 `web/package-lock.json` 的全量依赖 SPDX 清单（v0.2 零新增依赖）。
+- [第三方开源许可清单](THIRD_PARTY_NOTICES.md) — 基于 `go.mod` 与 `web/package-lock.json` 的全量依赖 SPDX 清单（v0.3 零新增依赖）。
 - [Agent 与贡献者维护约定](AGENTS.md) — 仓库索引、安全红线与 Frontend Standard 约束。
 
 ---

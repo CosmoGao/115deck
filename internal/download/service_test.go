@@ -978,6 +978,35 @@ func TestServiceChecksumMismatchResumeRedownloadsFromZero(t *testing.T) {
 	}
 }
 
+func TestCancelledClaimReleasesSQLiteWriter(t *testing.T) {
+	database := openTestDB(t)
+	seedTestAccount(t, database, "acc-claim")
+	if _, err := database.Exec(`
+		INSERT INTO download_tasks (id, account_id, name, source_type, status, created_at, updated_at)
+		VALUES ('queue', 'acc-claim', '待领取', 'file', 'running', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+		INSERT INTO download_items (id, task_id, account_id, remote_pick_code, file_name, rel_path, created_at, updated_at)
+		VALUES ('item', 'queue', 'acc-claim', 'pc', 'sample.bin', 'sample.bin', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(ServiceConfig{DB: database})
+	// 取消与实际领取竞争。若取消先发生，原文件必须仍能领取。每轮都实际写入以验证写锁已释放。
+	for i := 0; i < 64; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		go cancel()
+		item, err := svc.claimNextItem(ctx, "queue")
+		<-ctx.Done()
+		if errors.Is(err, context.Canceled) {
+			item, err = svc.claimNextItem(context.Background(), "queue")
+		}
+		if err != nil || item == nil || item.ID != "item" || item.Status != ItemStatusDownloading {
+			t.Fatalf("claim after cancellation %d: item=%+v err=%v", i, item, err)
+		}
+		if _, err := database.Exec("UPDATE download_items SET status = 'pending' WHERE id = 'item'"); err != nil {
+			t.Fatalf("write after cancellation %d: %v", i, err)
+		}
+	}
+}
+
 func TestServiceRouterRiskCircuitSingleTripNoDoubleTrigger(t *testing.T) {
 	ctx := context.Background()
 	database := openTestDB(t)
@@ -1018,6 +1047,7 @@ func TestServiceRouterRiskCircuitSingleTripNoDoubleTrigger(t *testing.T) {
 			}
 			return &provider.DownloadURLResult{
 				URL:         cdnSrv.URL + "/cdn-429",
+				SHA1:        sha1HexUpper(make([]byte, 1024)),
 				ChannelUsed: provider.ChannelOpenAPI,
 			}, nil
 		},

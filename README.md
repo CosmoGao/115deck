@@ -56,8 +56,13 @@
 - **WebUI `Insights` (`/insights`)**:
   - Dynamically discovered via `/api/v1/capabilities`, adding a top-level **Insights** section (Snapshots / Offline Compare / Naming Audit / Deduplication & Storage / Scheduled Patrols), a Dashboard governance summary card, and Settings patrol alert toggles — built with zero new Go or npm dependencies and 100% compliant with `Frontend Standard v1.0.0`.
 
-### Roadmap
-- **v0.3 (Bidirectional & Open Interfaces)**: SHA-1 verified resumable batch downloads (isolated `/downloads` volume), offline download orchestration, and unified single-binary CLI / scoped API Key / MCP server.
+### v0.3 downloads and automation (unreleased)
+
+- **Verified downloads**. Start a file or directory download from `/tasks`, or import cloud-only entries from an Insights comparison. The queue prioritizes large files, defaults to one worker and supports throttling, pause, resume and per-file SHA-1 verification.
+- **Offline jobs**. Open `/tasks?tab=offline`, choose an account and cloud folder, then submit one link per line. Track quota and remote progress. Clearing local history leaves remote jobs and files intact.
+- **Automation**. Create a scoped key at `/settings?tab=api-keys`. The CLI and MCP bridge use the same `115deck` binary and connect to the running service over HTTP.
+
+The `latest` image below tracks published releases. To try these features from source, run `docker build --build-arg VERSION=dev -t 115deck:dev .` in the repository root and set the Compose `image` to `115deck:dev`. Back up any existing installation offline before upgrading.
 
 ---
 
@@ -85,6 +90,7 @@ services:
     environment:
       TZ: "Asia/Shanghai"
       DECK_DATA_DIR: "/data"
+      # DECK_DOWNLOAD_DIR: "/downloads"
       DECK_LISTEN_ADDR: ":8115"
       DECK_ALLOW_INSECURE_HTTP: "false"
       DECK_SHUTDOWN_TIMEOUT: "15s"
@@ -92,6 +98,7 @@ services:
     volumes:
       - ./data:/data
       - ./sources/example:/sources/example:ro
+      # - ./downloads:/downloads:rw
     healthcheck:
       test: ["CMD", "/usr/local/bin/115deck", "healthcheck"]
       interval: 30s
@@ -116,6 +123,7 @@ docker compose ps
 | Variable | Default | Required | Description |
 | --- | --- | --- | --- |
 | `DECK_DATA_DIR` | `/data` | No | Persistent read-write directory for `115deck.db` (WAL), `115deck.lock`, `.master.key`, and `auth_state.*.enc`. Must never be shared by two running instances. |
+| `DECK_DOWNLOAD_DIR` | *(empty)* | No | Set to the separate writable mount `/downloads` to enable verified downloads. |
 | `DECK_LISTEN_ADDR` | `:8115` | No | HTTP listen address inside the container (also used by `115deck healthcheck`). |
 | `DECK_MASTER_KEY` | *(auto-generated)* | No | Optional 32-byte AES-256-GCM master key (64 hex chars or Base64). When unset, 115Deck atomically generates `/data/.master.key` with `0600` permissions on first start. |
 | `DECK_ALLOW_INSECURE_HTTP` | `false` | No | When `false`, admin session cookies enforce `Secure=true` (requires HTTPS reverse proxy). Set to `true` **only** when accessing directly over plain HTTP on a trusted LAN. |
@@ -190,9 +198,64 @@ After logging in to the WebUI, open **Connections (连接与凭证)** and click 
 
 ---
 
-## Database Migrations, Upgrades & Cold-Backup Rollback
+## Getting started with downloads and offline jobs
 
-115Deck enforces a **forward-only numbered SQLite migration contract** (`schema_migrations`, starting at `001_init.sql` in `v0.1` and advancing losslessly to `002_insights.sql` in `v0.2`) with `journal_mode = WAL`, `foreign_keys = ON`, `busy_timeout = 5000`, and `synchronous = FULL`. Upgrading from `v0.1` to `v0.2` preserves 100% of existing admin accounts, 115 accounts, encrypted credentials, sync jobs, `local_file_index`, `remote_tree_cache`, notification channels, and settings; `Insights` can immediately read migrated `remote_tree_cache` entries on first boot. Down-migrations are intentionally unsupported; deterministic rollback relies on an offline cold backup of `/data`.
+1. **Opt in to local writes**. Create an empty `./downloads` directory writable by the container user (default `10001:10001`). Uncomment both `DECK_DOWNLOAD_DIR: "/downloads"` and the `:/downloads:rw` volume in the standard or [QNAP template](deploy/qnap-portainer-compose.yaml). Keep every `/sources/*:ro` mount read-only. On both host and container, keep downloads separate from `/data`, `/sources` and all sync roots. Avoid nested directories and aliases. The container cannot reliably detect two bind mounts backed by the same host directory.
+2. Run `docker compose config -q && docker compose up -d`. Check that Tasks reports storage enabled and isolated. Use only relative destination subdirectories. Absolute paths, `..` and symlink escapes are rejected. Creation returns `409 download_dir_not_configured` when disabled and `400 path_isolation_violation` on isolation failures.
+3. Try one file first. Downloads resume from the byte offset in `.115deck.part` via HTTP Range. The worker commits a file only when its full SHA-1 matches the expected digest from the task or provider. With no usable digest, the item fails with `checksum_unavailable` before the CDN request and keeps any existing partial file. Retry when the provider supplies the digest or create a new single-file task with a trusted `--expected-sha1`. A mismatch (`checksum_mismatch`) discards the damaged partial file so a retry starts from zero. Conflicting files are skipped and recorded by default, with an option to keep a suffixed copy. Resume interrupted jobs after restart. Subscribe to `download_task` and `offline_task` for redacted notifications.
+4. Cloud offline jobs work without the downloads volume. Submit up to 50 `magnet:`, `ed2k://`, `http(s)://`, `ftp://` or `thunder://` links at a time. The service polls only for active jobs. You can also refresh remote progress manually.
+
+### Scoped API keys and the single-binary CLI
+
+In Settings → API Key & CLI / MCP, issue a default `read` key, pick an expiry and save the one-time secret immediately in a secret manager. Use one key per client. Revoke and replace lost keys. Inject `DECK_API_KEY` into the client process from the secret manager. Run these examples with a local binary, or replace `115deck` with `docker compose exec -T -e DECK_API_KEY 115deck /usr/local/bin/115deck` to use the container.
+
+```bash
+export DECK_SERVER_URL=http://127.0.0.1:8115
+115deck status --json
+115deck accounts list --json
+115deck download storage-status --json
+115deck offline list --json
+```
+
+Use a separate, explicitly authorized `operate` key only in trusted automation. The following commands create jobs. Set `ACCOUNT_ID`, `PICK_CODE` and `LINK` to your own inputs. Set `EXPECTED_SHA1` to the trusted 40-digit hexadecimal SHA-1 of the original file.
+
+```bash
+115deck download create --account "$ACCOUNT_ID" --source file --pick-code "$PICK_CODE" --file-name sample.txt --expected-sha1 "$EXPECTED_SHA1" --dest-subdir restore
+115deck offline submit --account "$ACCOUNT_ID" --cid 0 --url "$LINK"
+```
+
+### MCP server
+
+Start with `read`. This stdio example assumes a client with `mcpServers` support and the binary on `PATH`. Supply placeholders through your client's secret settings. Keep real keys out of source control.
+
+```json
+{
+  "mcpServers": {
+    "deck-read": {
+      "command": "115deck",
+      "args": ["mcp", "--server", "http://127.0.0.1:8115"],
+      "env": { "DECK_API_KEY": "<READ_KEY>" }
+    }
+  }
+}
+```
+
+For Streamable HTTP, use the URL and headers below in your client. Use HTTPS across hosts. Set `Bearer <READ_KEY>` for normal access. Configure a separate client as shown only when it needs to trigger operations.
+
+```json
+{
+  "url": "http://127.0.0.1:8115/api/v1/mcp",
+  "headers": { "Authorization": "Bearer <OPERATE_KEY>" }
+}
+```
+
+Both transports enforce the same policy. After `initialize`, check `tools/list`. A `read` key exposes 11 query tools including `deck_get_status`. A direct write call returns `-32003 insufficient_scope`. An `operate` key adds six triggers including `deck_submit_offline_task`. Neither tier can change passwords or manage credentials, notification settings or keys. No tool deletes or modifies existing cloud files. Revocation takes effect on the next request (HTTP 401).
+
+---
+
+## v0.1 / v0.2 → v0.3 offline backup, upgrade and rollback
+
+At startup, missing migrations run in sequence from `001_init.sql` through `002_insights.sql` and `003_v03_tasks.sql` to schema 3. Admins, accounts, encrypted credentials, sync jobs, local indexes, remote cache, notifications and settings are retained, along with v0.2 snapshots, comparisons, naming audits and patrol history. Migrations are forward-only.
 
 ### Critical Files Inside `/data`
 - `115deck.db`, `115deck.db-wal`, `115deck.db-shm` — SQLite database and active WAL/SHM files.
@@ -200,33 +263,46 @@ After logging in to the WebUI, open **Connections (连接与凭证)** and click 
 - `auth_state.<account_id>.enc` — Encrypted dual-write recovery snapshots for rolling OpenAPI tokens.
 - `115deck.lock` — Process-level `flock` file (recreated automatically on startup).
 
-### Safe Upgrade Procedure
-1. **Stop the container cleanly** so SQLite flushes WAL frames and releases `flock`:
-   ```bash
-   docker compose stop 115deck
-   ```
-2. **Cold-backup the entire `/data` directory** (always copy `115deck.db`, `-wal`, `-shm`, `.master.key`, and `auth_state.*.enc` together while stopped):
-   ```bash
-   tar -cpzf "115deck-data-backup-$(date +%Y%m%d-%H%M%S).tar.gz" -C ./data .
-   ```
-3. **Pull the new image tag and start**:
-   ```bash
-   docker compose pull 115deck
-   docker compose up -d 115deck
-   docker compose exec 115deck /usr/local/bin/115deck healthcheck
-   ```
+### Upgrade
 
-### Deterministic Rollback Procedure
-If you need to revert to an earlier version after an upgrade:
-1. Stop the container: `docker compose stop 115deck`
-2. Restore the pre-upgrade `/data` cold backup archive (preserving permissions, especially `0600` on `.master.key` and `10001:10001` ownership):
-   ```bash
-   rm -rf ./data/* ./data/.master.key
-   tar -xpzf 115deck-data-backup-<timestamp>.tar.gz -C ./data
-   chown -R 10001:10001 ./data
-   chmod 0600 ./data/.master.key 2>/dev/null || true
-   ```
-3. Pin the previous image tag in `compose.yaml` and run `docker compose up -d 115deck`.
+Pause transfers and save the original Compose configuration, image digest and any external `DECK_MASTER_KEY` securely. These commands assume a `./data` bind mount and an operator who can preserve ownership. Use protected backup storage outside the repository. Stop the service before archiving the entire directory, including hidden files and any WAL/SHM files.
+
+```bash
+set -e
+umask 077
+backup="../115deck-data-$(date +%Y%m%d-%H%M%S).tar.gz"
+docker compose stop 115deck
+tar -cpzf "$backup" -C ./data .
+tar -tzf "$backup" >/dev/null
+```
+
+Pin the tested new image in Compose. For registry images run `docker compose pull 115deck` first. Check for `db.schema_version=3`, `journal_mode=wal` and `lock.held=true`, then sign in and check accounts, jobs, snapshots and patrols before resuming schedules.
+
+```bash
+docker compose config -q
+docker compose up -d --wait 115deck
+docker compose exec -T 115deck /usr/local/bin/115deck healthcheck
+curl -fsS http://127.0.0.1:8115/api/v1/health
+```
+
+### Deterministic rollback
+
+Restoring the snapshot discards subsequent database changes. Stop first, preserve the upgraded directory and restore the original Compose configuration, previous image digest and matching master key. Set `backup` to the archive above. Never run the old binary against schema 3 or extract over the upgraded directory.
+
+```bash
+set -e
+docker compose stop 115deck
+tar -tzf "${backup:?}" >/dev/null
+saved="../data-after-upgrade-$(date +%Y%m%d-%H%M%S)"
+test ! -e "$saved"
+mv ./data "$saved"
+mkdir ./data
+tar --numeric-owner -xpzf "$backup" -C ./data
+docker compose up -d --wait 115deck
+docker compose exec -T 115deck /usr/local/bin/115deck healthcheck
+```
+
+Verify ownership, the generated `.master.key` mode (`0600`), original schema and job history. Keep `/downloads` separate. Rolling back cannot undo remote submissions. If tokens rotated after the backup, reauthorize affected accounts.
 
 ---
 
@@ -266,13 +342,13 @@ docker compose -f deploy/qnap-portainer-compose.yaml config -q
 docker buildx build --platform linux/amd64,linux/arm64 .
 ```
 
-You can also run the end-to-end cold-start smoke test script against any running local/container instance:
+On Linux, test cold starts, isolated storage, CLI, MCP, upgrades and restarts with disposable containers. This requires Python 3, GNU tar and OpenSSL. The tests use synthetic upstream responses and private test volumes. Keep them away from live instances.
 
 ```bash
-bash scripts/smoke-e2e.sh \
-  --base-url http://127.0.0.1:8115 \
-  --source-dir /sources/sample \
-  --expect-mount-status ro
+docker build --build-arg VERSION=dev -t 115deck:smoke .
+for mode in full downloads upgrade-v01 upgrade-v02; do
+  bash scripts/smoke-e2e.sh --image 115deck:smoke --mode "$mode" || exit 1
+done
 ```
 
 ---
@@ -281,11 +357,12 @@ bash scripts/smoke-e2e.sh \
 
 - [Architecture Design (ZH)](docs/design.md) — Confirmed D1–D5 architecture baseline, six-layer design, and SQLite schema.
 - [v0.2 Library Governance Architecture (ZH)](docs/design-v0.2.md) — `002_insights.sql` schema, dual-strategy snapshots, 5-way offline diff, naming audit & POSIX fix scripts, storage analytics, and scheduled patrols.
-- [REST API & SSE Contract (ZH)](docs/api.md) — Complete `/api/v1` endpoints (including `/api/v1/modules/insights/*`), error semantics, and SSE event schemas.
+- [v0.3 architecture](docs/design-v0.3.md) · [Download and offline protocols](docs/protocol-spike-v0.3.md) · [OpenAPI 3.1](docs/openapi.yaml)
+- [REST API, MCP & SSE Contract (ZH)](docs/api.md) — Complete `/api/v1` endpoints (including `/api/v1/modules/insights/*`), error semantics, and SSE event schemas.
 - [Protocol Spike Report — v0.1 (ZH)](docs/protocol-spike.md) — 115 OpenAPI vs. independent Cookie protocol verification and dependency rationale.
 - [Protocol Spike Report — v0.2 Tree Snapshot (ZH)](docs/protocol-spike-v0.2.md) — `ListDir` pagination limits (`<= 1150`), native `export_dir` constraints, and dual-strategy fallback design.
 - [Changelog](CHANGELOG.md) — Release history (`v0.1.0`, `v0.2.0`, and upcoming changes).
-- [Third-Party Notices](THIRD_PARTY_NOTICES.md) — Full direct and transitive dependency license inventory (zero added dependencies in v0.2).
+- [Third-Party Notices](THIRD_PARTY_NOTICES.md) — Full direct and transitive dependency license inventory (zero added dependencies in v0.3).
 - [Agent & Contributor Guidelines (ZH)](AGENTS.md) — Repository index, engineering guardrails, and Frontend Standard rules.
 
 ---

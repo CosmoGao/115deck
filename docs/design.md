@@ -1,6 +1,8 @@
 # 115Deck 技术架构设计方案
 
-> 状态：**已确认基线**（开源协议：`Apache-2.0` · 当前已落地 `v0.1` MVP 与 `v0.2` 盘库治理；v0.2 详细架构见 [`docs/design-v0.2.md`](design-v0.2.md)，v0.2 协议核验见 [`docs/protocol-spike-v0.2.md`](protocol-spike-v0.2.md)）
+> 状态：**已确认基线**（开源协议：`Apache-2.0` · `v0.1` MVP 与 `v0.2` 盘库治理已发布，`v0.3` 双向与开放已实现，尚未发布。v0.2 详细架构见 [`docs/design-v0.2.md`](design-v0.2.md)，v0.2 协议核验见 [`docs/protocol-spike-v0.2.md`](protocol-spike-v0.2.md)）
+
+v0.3 索引包括[架构与数据模型](design-v0.3.md)、[双模协议与 MCP 核验](protocol-spike-v0.3.md)、[REST / SSE / MCP 契约](api.md)和 [OpenAPI 3.1](openapi.yaml)。
 
 ## 摘要与已确认架构决策（D1–D5）
 
@@ -40,7 +42,7 @@
 - **单二进制与零许可争议**：Go 1.24 静态构建（`CGO_ENABLED=0`）并内嵌 `web/dist` 前端静态资源，全链路依赖采用 `Apache-2.0` / `MIT` / `BSD` / `ISC` 宽松许可组件（如 `github.com/go-chi/chi/v5`、`modernc.org/sqlite`、`golang.org/x/crypto`、`github.com/robfig/cron/v3`、`filippo.io/nistec`、`alibabacloud-oss-go-sdk-v2` 等；协议层采用自研纯 Go 适配器，零外部 115 SDK 许可风险，且 v0.2 全程零新增第三方依赖）。
 - **天然适配家庭 NAS**：容器镜像精简轻量、常驻内存低，流式 SHA-1 计算、字节区间校验与限速 OSS 分片上传具备极低 CPU/内存开销。
 - **单进程令牌并发安全**：单二进制单进程配合进程级 `flock` 与账号级 `sync.Mutex`，从根本上杜绝多 worker 并发刷新导致一次性 `refresh_token` 作废。
-- **未来演进统一**：同一 Go 二进制天然支持在 `v0.3` 扩展为 Server + CLI + MCP Server 一体化交付形态。
+- **同二进制入口**。无参数或 `serve` 启动服务端，CLI 与 `mcp` 经 HTTP 连接服务端，不另开数据库。
 
 ### 2.2 协议适配解耦策略
 
@@ -60,7 +62,7 @@ flowchart TB
         WebUI["WebUI (React 19 + TS + Frontend Standard / Go embed)"]
         REST["HTTP REST + SSE 实时事件流 (/api/v1)"]
         AuthWeb["内网轻量鉴权 (管理员 Session + v0.3 分级 API Key)"]
-        AgentEntry["后续扩展入口 (v0.3 同二进制 CLI / MCP Server)"]
+        AgentEntry["自动化入口 (v0.3 同二进制 CLI / MCP Server)"]
     end
 
     subgraph L2["2. 增值模块层 (DeckModule 可扩展能力)"]
@@ -94,7 +96,7 @@ flowchart TB
     subgraph L6["6. 本地数据与挂载边界 (Storage & Mounts)"]
         SQLite["SQLite WAL (/data/115deck.db + flock 单实例锁)"]
         SourceRO["本地同步源目录 (/sources/* 强制 :ro 只读挂载)"]
-        DownloadRW["独立下载目录 (/downloads 仅 v0.3 启用)"]
+        DownloadRW["独立下载目录 (/downloads 显式启用)"]
     end
 
     WebUI --> REST
@@ -122,8 +124,8 @@ flowchart TB
 ### 增值模块扩展点（`DeckModule` 契约）
 
 系统不引入高运维复杂度的动态 `.so` 或外部进程插件，而是在 Go 内部采用 **强类型模块注册契约**（`internal/module`）：
-- 每个功能域独立成包（已落地 `internal/modules/sync`、`notify`、`insights`，`v0.3` 规划 `download`、`offline`），实现统一接口：
-  - `Meta() ModuleMeta`：声明模块 ID、名称、版本、启用状态，以及所需/提供的能力集（如 `upload`、`notify`、`insights`、`export_dir`，以及 `v0.3` 预留的 `download_url`、`offline_task`）。
+- 每个功能域独立成包（已落地 `internal/modules/sync`、`notify`、`insights`、`download`、`offline`），实现统一接口：
+  - `Meta() ModuleMeta`：声明模块 ID、名称、版本、启用状态，以及所需/提供的能力集（如 `upload`、`notify`、`insights`、`export_dir`，以及 `v0.3` 提供的 `download_url`、`offline_task`）。
   - `RegisterRoutes(r chi.Router)`：挂载独立命名空间 `/api/v1/modules/<id>/*`。
 - 前端按后端 `GET /api/v1/capabilities` 返回的已启用模块与能力清单动态渲染导航与功能入口，不出现空壳或死菜单。
 
@@ -194,8 +196,8 @@ stateDiagram-v2
 | 上传初始化（秒传 + `>= 1 MiB` 二次区间 SHA-1 校验） | 支持（`/open/upload/init`） | 支持（`uplb/4.0/initupload.php`） | v0.1 |
 | 获取上传 STS 凭证与断点续传凭证 | 支持（`/open/upload/get_token`、`/resume`） | 支持（初始化返回 OSS STS + Callback） | v0.1 |
 | 目录树批量导出（`export_dir` 离线树快照） | 不支持（`Capabilities.ExportDir=false`） | 支持 `DirTreeExporter` 原生导出；因原生导出缺 SHA-1/体积且会在云端写临时 `.txt`，快照引擎默认走低风控持久化队列分页 BFS（云端零写入），显式 `export_dir` 缺元数据时自动回退（详见 `docs/protocol-spike-v0.2.md`） | v0.2（已落地） |
-| 获取文件直链下载 URL | 支持（`/open/ufile/downurl`） | 支持（`proapi` ECDH 直链） | v0.3 |
-| 离线下载任务提交与查询 | 支持（`/open/offline/*`） | 支持 | v0.3 |
+| 获取文件直链下载 URL | 支持（`/open/ufile/downurl`） | 支持（`proapi` M115 RSA/XOR 直链，兼容 `webapi`） | v0.3 |
+| 离线下载任务提交与查询 | 支持（`/open/offline/*`） | 支持 `space` 签名与 `web/lixian` 提交和查询 | v0.3 |
 
 #### 原生 SHA-1 秒传 + 二次范围校验 + OSS 分片续传流程
 
@@ -369,9 +371,13 @@ erDiagram
 - `auth_credentials`：`UNIQUE(account_id, auth_type)`，凭据载荷经 AES-256-GCM 加密存储。
 - `local_file_index`：`UNIQUE(job_id, rel_path)` 支撑增量扫描 O(1) 匹配；`INDEX(job_id, sync_state, size DESC)` 支撑大文件优先出队；`INDEX(job_id, full_sha1)` 复用支撑 `v0.2` 离线 SHA-1 精检。
 - `remote_tree_cache`：`INDEX(account_id, parent_cid, name)`、`INDEX(account_id, sha1)`、`INDEX(account_id, parent_cid)` 贯通 `v0.1` 冲突检查与 `v0.2` 离线比对/云端查重。
-- 辅助基础表：`notification_channels`、`audit_events`、`admin_users`、`sessions`、`api_keys`（v0.3 预留）、`app_settings`、`schema_migrations`。
+- 辅助基础表：`notification_channels`、`audit_events`、`admin_users`、`sessions`、`api_keys`（v0.3 启用）、`app_settings`、`schema_migrations`。
 
 ---
+
+### v0.3 数据库扩展
+
+`003_v03_tasks.sql` 在 `api_keys` 上增补索引，新建 `download_tasks`、`download_items`、`offline_tasks`。从 schema 1 或 2 启动时依次运行缺失迁移。回退时恢复原镜像、原主密钥与停服冷备份，详见[升级与回退指南](../README.zh-CN.md)。
 
 ### 4.5 WebUI 信息架构与 Frontend Standard 对齐
 
@@ -384,9 +390,9 @@ erDiagram
 | **总览（Dashboard）** | `v0.1` | 双模连接状态卡、风控熔断状态条、SSE 实时速率与传输进度、秒传率与待处理冲突/命名异常快捷入口 |
 | **同步备份（Sync）** | `v0.1` | 任务列表与新建/编辑抽屉（`:ro` 状态检测、115 目标目录选择器、Cron、并发/间隔/限速/排除规则）、批次历史与实时队列、冲突与命名异常面板（无覆盖远端操作） |
 | **连接与凭证（Connections）** | `v0.1` | 115 账号管理、OpenAPI 自配 `AppID` + PKCE 扫码授权弹窗、独立端 Cookie 扫码弹窗与应急导入、双模路由与降级开关 |
-| **通知与设置（Settings）** | `v0.1` | 飞书/通用 Webhook 渠道配置与测试发送、全局风控阈值、管理员密码与主题持久化、脱敏诊断日志导出 |
+| **通知与设置（Settings）** | `v0.1` | 飞书/通用 Webhook 渠道配置与测试发送、全局风控阈值、管理员密码与主题持久化、脱敏诊断日志导出，v0.3 增加 `/settings?tab=api-keys` 密钥管理与 CLI / MCP 接入示例 |
 | **盘库与治理（Insights）** | `v0.2`（已落地） | 五大子视图：云端元数据快照（断点续扫与 SSE 实时进度）、本地 vs 云端离线树比对与脱敏 JSON/CSV 导出、115 命名深度体检与安全 POSIX 修复脚本预览/下载、云端 SHA-1 查重与目录/类型/冷热洞察、定时巡检计划与执行历史（详见 `docs/design-v0.2.md`） |
-| **下载与离线（Tasks）** | `v0.3` | SHA-1 校验断点下载队列、115 离线下载编排、CLI / MCP API Key 配置 |
+| **下载与离线（Tasks）** | `v0.3` | SHA-1 校验断点下载队列、115 离线下载编排及进度查询 |
 
 ---
 
@@ -396,7 +402,7 @@ erDiagram
 - **目录与挂载边界**：
   - `/data`（读写卷）：`115deck.db`（WAL）、`115deck.lock`、`.master.key`（权限 `0600`）、`auth_state.*.enc`。
   - `/sources/<name>`（强制推荐 `:ro` 只读挂载）：待同步源目录。
-  - `/downloads`（仅 `v0.3` 下载功能启用，与 `/sources` 彻底隔离）。
+  - `/downloads`（可选独立读写卷）。仅在显式设置 `DECK_DOWNLOAD_DIR` 时开启，禁止与 `/data`、`/sources` 或已配置源目录重叠。
 - **网络安全与会话 Cookie**：默认绑定宿主机 `127.0.0.1:8115:8115` 经 HTTPS 反代访问（Session Cookie 默认 `HttpOnly + SameSite=Lax + Secure=true`）；仅纯局域网无 HTTPS 反代环境可显式开启 `DECK_ALLOW_INSECURE_HTTP=true`。
 - **升级与冷备份契约**：数据库仅前向迁移；升级前停服冷备份整个 `/data` 目录（含 `115deck.db`、`-wal`、`-shm`、`.master.key`、`auth_state.*.enc`）即可实现确定性回退。
 
@@ -409,8 +415,8 @@ erDiagram
 | 版本 | 核心主题 | 交付范围 | 明确边界 |
 | --- | --- | --- | --- |
 | **v0.1（MVP）** | 稳固底座 + 低风控同步闭环 | Go+SQLite+React 单容器底座；双模认证守护；原生 SHA-1 秒传 + OSS v2 分片续传；单向只读同步、冲突记录与命名预检；飞书/Webhook 告警；合规 WebUI（**已落地发布 `v0.1.0`**） | 不做离线全量比对与查重；不做下载与离线任务；不做云端删改覆盖；不做 CLI/MCP；不做 WebDAV/FUSE |
-| **v0.2（盘库治理）** | 零流量元数据审计与空间洞察 | `002_insights.sql` 无损前向迁移、`remote_tree_cache` 断点续扫快照、本地 vs 云端五分类离线比对与脱敏 JSON/CSV 导出、5 大类命名深度体检与默认 `--dry-run` POSIX 修复脚本、云端 SHA-1 查重与目录/类别/冷热洞察、Cron 定时巡检与脱敏通知、`Insights` WebUI 全功能页面（**已在 `main` 落地，详见 [`docs/design-v0.2.md`](design-v0.2.md) 与 [`docs/protocol-spike-v0.2.md`](protocol-spike-v0.2.md)**） | 坚持云端只读审计与源盘 `:ro` 零写入，绝不删除/移动/覆盖云端文件；不进入 v0.3 范围 |
-| **v0.3（双向与开放）** | 校验补全下载、离线编排与 Agent 化 | SHA-1 校验断点下载（独立 `/downloads` 卷）、离线下载编排、同二进制 CLI / 分级 API Key / MCP Server（规划中） | 不做公网 SaaS 多租户运营 |
+| **v0.2（盘库治理）** | 零流量元数据审计与空间洞察 | `002_insights.sql` 无损前向迁移、`remote_tree_cache` 断点续扫快照、本地 vs 云端五分类离线比对与脱敏 JSON/CSV 导出、5 大类命名深度体检与默认 `--dry-run` POSIX 修复脚本、云端 SHA-1 查重与目录/类别/冷热洞察、Cron 定时巡检与脱敏通知、`Insights` WebUI 全功能页面（**已发布 `v0.2.0`，详见 [`docs/design-v0.2.md`](design-v0.2.md) 与 [`docs/protocol-spike-v0.2.md`](protocol-spike-v0.2.md)**） | 坚持云端只读审计与源盘 `:ro` 零写入，绝不删除/移动/覆盖云端文件；不进入 v0.3 范围 |
+| **v0.3（双向与开放）** | 校验补全下载、离线编排与 Agent 化 | SHA-1 校验断点下载（独立 `/downloads` 卷）、离线下载编排、同二进制 CLI / 分级 API Key / MCP Server、Tasks 及设置页面（已实现，待发布） | 不做公网 SaaS 多租户运营 |
 
 ### 5.2 MVP（v0.1）分阶段实施路径
 
@@ -434,6 +440,14 @@ v0.2 详细技术架构与协议核验结论分别归档于 [`docs/design-v0.2.m
 | **命名体检与空间洞察** | `internal/insights/naming`、`internal/insights/storage` | 5 大类命名深度体检 + 本地默认 `--dry-run` POSIX 修复脚本；纯离线 SHA-1 查重、目录 Top-N 下钻、7 大类别与 6 档冷热分布 |
 | **模块装配与定时巡检** | `internal/modules/insights`、`/api/v1/modules/insights/*`、脱敏诊断扩展 | `insights` `DeckModule` 注册、Cron 定时五步巡检与重启自愈、飞书/Webhook 脱敏摘要告警、`docs/api.md` 契约 |
 | **WebUI 与升级验收** | `web/src/pages/InsightsPage.tsx`、`web/src/components/insights/*`、`scripts/smoke-e2e.sh` | 遵循 `Frontend Standard v1.0.0` 的盘库与治理 5 子视图 + `v0.1 → v0.2` 数据库升级兼容单容器冒烟与全仓合规审计 |
+
+---
+
+### 5.4 v0.3 实现与验证
+
+- 五个模块由 `/api/v1/capabilities` 统一发现。新增的 `download_url` 和 `offline_task` 表示协议能力，实际下载还要检查 `download_storage.enabled`。
+- 离线编排仅在云端新增任务并查询进度，删除记录只影响本地。API Key 默认 `read`，显式 `operate` 才能触发任务。高敏管理保留给管理员会话，两种 MCP 传输共用工具级校验。
+- 单容器冒烟用真实 001、002 SQL 生成旧库，迁移后及二次启动后检查旧行、密钥、只读源与完整性。回环模拟上游覆盖 Range 续传、SHA-1 和离线任务生命周期。
 
 ---
 

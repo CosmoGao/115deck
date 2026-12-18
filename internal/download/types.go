@@ -85,6 +85,8 @@ var (
 	ErrDownloadDirUnavailable = errors.New("download directory is unavailable")
 	// ErrPathIsolationViolation 表示目标路径或下载目录违反物理隔离红线（与 /sources、/data、DataDir 或已配置 local_root 重叠，或存在路径穿越/符号链接逃逸）。
 	ErrPathIsolationViolation = errors.New("download path violates isolation boundary")
+	// ErrChecksumUnavailable 表示没有可用于校验的预期 SHA-1，保留已有断点。
+	ErrChecksumUnavailable = errors.New("cannot verify download without a valid expected SHA-1")
 	// ErrChecksumMismatch 表示下载完成后的全量流式 SHA-1 校验未通过，拒绝落盘。
 	ErrChecksumMismatch = errors.New("downloaded file SHA-1 checksum mismatch")
 	// ErrSizeMismatch 表示下载完成后的文件体积与预期不符，拒绝落盘。

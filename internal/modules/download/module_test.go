@@ -409,13 +409,13 @@ func TestDownloadModuleErrorStatusMappings(t *testing.T) {
 	}
 }
 
-func TestDownloadModulePauseResumeCancelRoutes(t *testing.T) {
+func setupPausedDownload(t *testing.T) (*db.DB, http.Handler, string) {
+	t.Helper()
 	database := setupModuleTestDB(t)
 	payload := bytes.Repeat([]byte("CONTROL-ROUTE-TEST-"), 2048)
 	sum := sha1.Sum(payload)
 	wantSHA1 := strings.ToUpper(hex.EncodeToString(sum[:]))
 
-	blockCh := make(chan struct{})
 	startedCh := make(chan struct{}, 2)
 	cdnSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -427,13 +427,9 @@ func TestDownloadModulePauseResumeCancelRoutes(t *testing.T) {
 		case startedCh <- struct{}{}:
 		default:
 		}
-		select {
-		case <-blockCh:
-			_, _ = w.Write(payload[1024:])
-		case <-r.Context().Done():
-		}
+		<-r.Context().Done()
 	}))
-	defer cdnSrv.Close()
+	t.Cleanup(cdnSrv.Close)
 
 	dlDir := t.TempDir()
 	svc := download.NewService(download.ServiceConfig{
@@ -445,7 +441,7 @@ func TestDownloadModulePauseResumeCancelRoutes(t *testing.T) {
 		CheckMountFunc: mockRW,
 	})
 	mod := NewModule(svc)
-	defer mod.Stop(context.Background())
+	t.Cleanup(func() { mod.Stop(context.Background()) })
 
 	r := chi.NewRouter()
 	mod.RegisterRoutes(r)
@@ -488,6 +484,11 @@ func TestDownloadModulePauseResumeCancelRoutes(t *testing.T) {
 	if pausedResp.Task.Status != download.TaskStatusPaused {
 		t.Fatalf("expected paused status, got %s", pausedResp.Task.Status)
 	}
+	return database, r, taskID
+}
+
+func TestDownloadModulePauseResumeCancelRoutes(t *testing.T) {
+	database, r, taskID := setupPausedDownload(t)
 
 	// POST /tasks/{id}/resume
 	resumeRec := doJSONReq(t, r, http.MethodPost, "/tasks/"+taskID+"/resume", nil)
@@ -507,5 +508,66 @@ func TestDownloadModulePauseResumeCancelRoutes(t *testing.T) {
 	if cancelResp.Task.Status != download.TaskStatusCancelled {
 		t.Fatalf("expected cancelled status, got %s", cancelResp.Task.Status)
 	}
-	close(blockCh)
+	if cancelResp.Task.Running || cancelResp.Task.FinishedAt == nil {
+		t.Fatalf("cancel response did not reflect termination: %+v", cancelResp.Task)
+	}
+	checkCancelledDownload(t, database, taskID)
+}
+
+func checkCancelledDownload(t *testing.T, database *db.DB, taskID string) {
+	t.Helper()
+	var taskState, itemState string
+	if err := database.QueryRow(`SELECT t.status, i.status FROM download_tasks t
+		JOIN download_items i ON i.task_id = t.id WHERE t.id = ? AND t.finished_at IS NOT NULL`, taskID).
+		Scan(&taskState, &itemState); err != nil {
+		t.Fatal(err)
+	}
+	if taskState != download.TaskStatusCancelled || itemState != download.ItemStatusCancelled {
+		t.Fatalf("persisted task=%s, item=%s", taskState, itemState)
+	}
+	// 读操作在 WAL 模式下不能证明写锁已释放，必须实际提交下一次写入。
+	if _, err := database.Exec("UPDATE download_tasks SET name = 'after cancel' WHERE id = ?", taskID); err != nil {
+		t.Fatalf("write after cancel: %v", err)
+	}
+}
+
+func TestDownloadModuleCancelPersistenceFailure(t *testing.T) {
+	for _, tc := range []struct{ table, action string }{
+		{"download_items", "ABORT"},
+		{"download_tasks", "ABORT"},
+		{"download_tasks", "ROLLBACK"}, // SQLite 已回滚，显式回滚也会报错，连接不得再入池。
+	} {
+		t.Run(tc.table+"_"+tc.action, func(t *testing.T) {
+			database, r, taskID := setupPausedDownload(t)
+			if _, err := database.Exec(`CREATE TRIGGER reject_cancel BEFORE UPDATE OF status ON ` + tc.table + `
+				WHEN NEW.status = 'cancelled' BEGIN SELECT RAISE(` + tc.action + `, 'reject cancellation'); END`); err != nil {
+				t.Fatal(err)
+			}
+			path := "/tasks/" + taskID
+			if rec := doJSONReq(t, r, http.MethodPost, path+"/resume", nil); rec.Code != http.StatusOK {
+				t.Fatalf("resume = %d %s", rec.Code, rec.Body.String())
+			}
+			rec := doJSONReq(t, r, http.MethodPost, path+"/cancel", nil)
+			if rec.Code != http.StatusInternalServerError || decodeErrCode(t, rec) != "internal_error" {
+				t.Fatalf("cancel must report write failure, got %d %s", rec.Code, rec.Body.String())
+			}
+			var taskState, itemState string
+			if err := database.QueryRow(`SELECT t.status, i.status FROM download_tasks t
+				JOIN download_items i ON i.task_id = t.id WHERE t.id = ?`, taskID).
+				Scan(&taskState, &itemState); err != nil {
+				t.Fatal(err)
+			}
+			if taskState == download.TaskStatusCancelled || itemState == download.ItemStatusCancelled {
+				t.Fatalf("partial cancellation: task=%s item=%s", taskState, itemState)
+			}
+			// 移除故障后，再次取消已退出工作协程的任务。
+			if _, err := database.Exec("DROP TRIGGER reject_cancel"); err != nil {
+				t.Fatal(err)
+			}
+			if rec := doJSONReq(t, r, http.MethodPost, path+"/cancel", nil); rec.Code != http.StatusOK {
+				t.Fatalf("retry cancel = %d %s", rec.Code, rec.Body.String())
+			}
+			checkCancelledDownload(t, database, taskID)
+		})
+	}
 }

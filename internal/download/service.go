@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -42,6 +43,7 @@ type activeTaskHandle struct {
 	stopKind    atomic.Int32
 	rateLimiter *transfer.RateLimiter
 	done        chan struct{}
+	cancelErr   error // 仅由收尾协程写入，调用方在 done 关闭后读取。
 
 	reasonMu   sync.Mutex
 	stopReason string
@@ -928,41 +930,64 @@ func (s *Service) CancelTask(ctx context.Context, taskID string) (*Task, error) 
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-		return s.GetTask(ctx, task.ID)
-	}
-
-	if task.Status == TaskStatusCompleted || task.Status == TaskStatusCompletedWithIssues || task.Status == TaskStatusCancelled {
-		return nil, fmt.Errorf("%w: task status is %q", ErrTaskNotCancellable, task.Status)
-	}
-
-	nowStr := s.now().UTC().Format(utcTimestampLayout)
-	if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		if _, txErr := conn.ExecContext(ctx, `
-			UPDATE download_items
-			SET status = ?, updated_at = ?
-			WHERE task_id = ? AND status IN (?, ?, ?, ?)`,
-			ItemStatusCancelled, nowStr, task.ID,
-			ItemStatusPending, ItemStatusPaused, ItemStatusDownloading, ItemStatusVerifying,
-		); txErr != nil {
-			return txErr
+		if handle.cancelErr != nil {
+			return nil, handle.cancelErr
 		}
-		_, txErr := conn.ExecContext(ctx, `
-			UPDATE download_tasks
-			SET status = ?, finished_at = ?, updated_at = ?
-			WHERE id = ?`,
-			TaskStatusCancelled, nowStr, nowStr, task.ID,
-		)
-		return txErr
-	}); err != nil {
-		return nil, fmt.Errorf("cancel download task: %w", err)
+	} else if err := s.persistCancellation(ctx, task.ID); err != nil {
+		return nil, err
 	}
 
 	updated, err := s.GetTask(ctx, task.ID)
 	if err != nil {
 		return nil, err
 	}
-	s.emitTaskUpdated(*updated)
+	// 完成、暂停等操作可能先于取消进入收尾，不能把其他状态当成取消成功。
+	if updated.Status != TaskStatusCancelled || updated.Running {
+		return nil, fmt.Errorf("%w: task status is %q", ErrTaskNotCancellable, updated.Status)
+	}
+	if handle == nil {
+		s.emitTaskUpdated(*updated)
+	}
 	return updated, nil
+}
+
+// 运行中和已停止的任务共用一次原子提交，避免只取消任务或部分文件。
+func (s *Service) persistCancellation(ctx context.Context, taskID string) error {
+	nowStr := s.now().UTC().Format(utcTimestampLayout)
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		dbCtx := context.WithoutCancel(ctx)
+		if _, err := conn.ExecContext(dbCtx, `
+			UPDATE download_items
+			SET status = ?, updated_at = ?
+			WHERE task_id = ? AND status IN (?, ?, ?, ?)`,
+			ItemStatusCancelled, nowStr, taskID,
+			ItemStatusPending, ItemStatusPaused, ItemStatusDownloading, ItemStatusVerifying,
+		); err != nil {
+			return fmt.Errorf("cancel download items: %w", err)
+		}
+		res, err := conn.ExecContext(dbCtx, `
+			UPDATE download_tasks
+			SET status = ?, finished_at = ?, updated_at = ?
+			WHERE id = ? AND status NOT IN (?, ?, ?)`,
+			TaskStatusCancelled, nowStr, nowStr, taskID,
+			TaskStatusCompleted, TaskStatusCompletedWithIssues, TaskStatusCancelled,
+		)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return ErrTaskNotCancellable
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("cancel download task: %w", err)
+	}
+	return nil
 }
 
 // DeleteTask 仅允许删除非运行态任务记录，可选清理未完成项的 .115deck.part 临时文件；
@@ -1095,14 +1120,7 @@ func (s *Service) runWorkerLoop(runCtx context.Context, handle *activeTaskHandle
 		}
 
 		item, err := s.claimNextItem(runCtx, task.ID)
-		if err != nil {
-			if runCtx.Err() != nil {
-				return
-			}
-			return
-		}
-		if item == nil {
-			// 队列已空。
+		if err != nil || item == nil || runCtx.Err() != nil || handle.stopKind.Load() != stopKindNone {
 			return
 		}
 
@@ -1228,12 +1246,10 @@ func (s *Service) processItem(runCtx context.Context, handle *activeTaskHandle, 
 
 		// 1. 主动暂停 / 取消 / 优雅停机：保留 .part 断点与进度，不记失败。
 		if runCtx.Err() != nil || handle.stopKind.Load() != stopKindNone {
+			// 取消时先保留断点，所有工作协程退出后再与任务一起提交 cancelled。
 			targetItemStatus := ItemStatusPending
-			switch handle.stopKind.Load() {
-			case stopKindPause:
+			if handle.stopKind.Load() == stopKindPause {
 				targetItemStatus = ItemStatusPaused
-			case stopKindCancel:
-				targetItemStatus = ItemStatusCancelled
 			}
 			_, _ = s.db.ExecContext(bgCtx, `
 				UPDATE download_items
@@ -1278,7 +1294,10 @@ func (s *Service) processItem(runCtx context.Context, handle *activeTaskHandle, 
 
 		// 4. 单文件失败（含 checksum_mismatch / size_mismatch / 路径隔离违例 / CDN 错误）：仅标记该项失败。
 		itemErrMsg := safeErr
-		if errors.Is(err, ErrChecksumMismatch) {
+		switch {
+		case errors.Is(err, ErrChecksumUnavailable):
+			itemErrMsg = "checksum_unavailable: " + safeErr
+		case errors.Is(err, ErrChecksumMismatch):
 			itemErrMsg = "checksum_mismatch: " + safeErr
 			// 损坏的 .part 已被清理，同步归零已下载字节与 ETag 以便后续 ResumeTask 从 0 干净重下。
 			savedBytes = 0
@@ -1362,18 +1381,10 @@ func (s *Service) finalizeTask(handle *activeTaskHandle, task Task) {
 		)
 
 	case stopKindCancel:
-		_, _ = s.db.ExecContext(ctx, `
-			UPDATE download_items
-			SET status = ?, updated_at = ?
-			WHERE task_id = ? AND status IN (?, ?, ?, ?)`,
-			ItemStatusCancelled, nowStr, task.ID, ItemStatusPending, ItemStatusPaused, ItemStatusDownloading, ItemStatusVerifying,
-		)
-		_, _ = s.db.ExecContext(ctx, `
-			UPDATE download_tasks
-			SET status = ?, finished_at = ?, updated_at = ?
-			WHERE id = ?`,
-			TaskStatusCancelled, nowStr, nowStr, task.ID,
-		)
+		handle.cancelErr = s.persistCancellation(ctx, task.ID)
+		if handle.cancelErr != nil {
+			return
+		}
 
 	case stopKindShutdown:
 		_, _ = s.db.ExecContext(ctx, `
@@ -1457,7 +1468,9 @@ func (s *Service) claimNextItem(ctx context.Context, taskID string) (*Item, erro
 	var claimed *Item
 	nowStr := s.now().UTC().Format(utcTimestampLayout)
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		row := conn.QueryRowContext(ctx, `
+		// 领取只读写一行。由事务边界检查取消，不在取行或写入时中断 SQLite。
+		dbCtx := context.WithoutCancel(ctx)
+		row := conn.QueryRowContext(dbCtx, `
 			SELECT id, task_id, account_id, remote_file_id, remote_pick_code, remote_path,
 			       file_name, rel_path, expected_size, expected_sha1, downloaded_bytes,
 			       verified_sha1, part_rel_path, final_rel_path, etag, status,
@@ -1473,7 +1486,7 @@ func (s *Service) claimNextItem(ctx context.Context, taskID string) (*Item, erro
 			}
 			return scanErr
 		}
-		if _, updErr := conn.ExecContext(ctx, `
+		if _, updErr := conn.ExecContext(dbCtx, `
 			UPDATE download_items
 			SET status = ?, attempts = attempts + 1, updated_at = ?
 			WHERE id = ? AND status = ?`,
@@ -1486,7 +1499,10 @@ func (s *Service) claimNextItem(ctx context.Context, taskID string) (*Item, erro
 		claimed = &it
 		return nil
 	})
-	return claimed, err
+	if err != nil {
+		return nil, err
+	}
+	return claimed, nil
 }
 
 func (s *Service) requeueItem(itemID string, downloadedBytes int64, etag, lastErr string) {
@@ -2042,24 +2058,43 @@ func (s *Service) sanitizeLiteral(raw string) string {
 	return redact.SanitizeHostPaths(raw, s.downloadDir, s.dataDir)
 }
 
-func (s *Service) withImmediateTx(ctx context.Context, fn func(conn *sql.Conn) error) error {
+func (s *Service) withImmediateTx(ctx context.Context, fn func(conn *sql.Conn) error) (err error) {
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("acquire sqlite conn: %w", err)
 	}
-	defer func() { _ = conn.Close() }()
+	defer conn.Close()
 
-	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+	// 等待连接和提交前仍响应取消。事务控制语句必须执行完毕，避免写锁归属不明。
+	control := context.WithoutCancel(ctx)
+	if _, err := conn.ExecContext(control, "BEGIN IMMEDIATE"); err != nil {
 		return fmt.Errorf("begin immediate tx: %w", err)
 	}
-	if err := fn(conn); err != nil {
-		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		if _, rollbackErr := conn.ExecContext(control, "ROLLBACK"); rollbackErr != nil {
+			// 回滚失败时丢弃底层连接，禁止将可能仍持有写锁的连接放回池中。
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			err = errors.Join(err, fmt.Errorf("rollback immediate tx: %w", rollbackErr))
+		}
+	}()
+
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
-		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+	if err := fn(conn); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(control, "COMMIT"); err != nil {
 		return fmt.Errorf("commit immediate tx: %w", err)
 	}
+	committed = true
 	return nil
 }
 

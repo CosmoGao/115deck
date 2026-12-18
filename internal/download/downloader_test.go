@@ -402,6 +402,58 @@ func TestDownloaderURLRefreshOn403AndCrossOriginRedirectStripsCookie(t *testing.
 	}
 }
 
+func TestDownloaderRequiresExpectedSHA1(t *testing.T) {
+	const payload = "hello 115deck\n"
+	for _, tc := range []struct {
+		name, part, linkSHA1 string
+	}{
+		{"fresh", "", ""},
+		{"corrupt_prefix", "wrong ", ""},
+		{"full_part", payload, "  "},
+		{"oversized_part", payload + "extra", ""},
+		{"invalid_metadata", "hello ", strings.Repeat("X", 40)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				t.Error("unexpected CDN request without a valid expected SHA-1")
+				http.ServeContent(w, r, "sample.txt", time.Time{}, strings.NewReader(payload))
+			}))
+			defer srv.Close()
+			dir := t.TempDir()
+			dl, _ := newTestDownloader(t, dir, srv.Client())
+			final := filepath.Join(dir, "sample.txt")
+			part := final + PartFileSuffix
+			if tc.part != "" {
+				if err := os.WriteFile(part, []byte(tc.part), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			res, err := dl.Download(context.Background(), DownloadRequest{
+				PickCode: "sample", RelPath: "sample.txt", ExpectedSize: int64(len(payload)),
+				FetchURL: func(context.Context, string) (*provider.DownloadURLResult, error) {
+					return &provider.DownloadURLResult{URL: srv.URL, SHA1: tc.linkSHA1}, nil
+				},
+			})
+			if !errors.Is(err, ErrChecksumUnavailable) || res == nil || res.VerifiedSHA1 != "" ||
+				res.DownloadedBytes != int64(len(tc.part)) || res.Status == ItemStatusCompleted {
+				t.Fatalf("expected unverified checkpoint, result=%+v err=%v", res, err)
+			}
+			if _, err := os.Lstat(final); !os.IsNotExist(err) {
+				t.Fatalf("unexpected final file, err=%v", err)
+			}
+			if tc.part == "" {
+				if _, err := os.Lstat(part); !os.IsNotExist(err) {
+					t.Fatalf("unexpected partial file, err=%v", err)
+				}
+				return
+			}
+			if got, err := os.ReadFile(part); err != nil || string(got) != tc.part {
+				t.Fatalf("checkpoint changed, got=%q err=%v", got, err)
+			}
+		})
+	}
+}
+
 func TestDownloaderChecksumMismatchRefusesCommit(t *testing.T) {
 	payload := []byte("corrupted-bytes-from-upstream")
 	wrongSHA1 := sha1HexUpper([]byte("expected-different-content"))

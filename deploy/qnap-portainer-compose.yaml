@@ -1,4 +1,4 @@
-# 115Deck — QNAP Portainer Stack Compose Template (v0.2.0)
+# 115Deck — QNAP Portainer Stack Compose Template
 #
 # 使用说明（Portainer -> Stacks -> Add stack -> Web editor）：
 # 1. 在 QNAP NAS 提前创建持久化数据目录，例如 /share/Container/115deck/data，并赋予运行 UID:GID 读写权限：
@@ -29,6 +29,8 @@ services:
     environment:
       TZ: "Asia/Shanghai"
       DECK_DATA_DIR: "/data"
+      # 仅校验补全下载需要同时取消此行和下方 /downloads 卷的注释。默认关闭落盘。
+      # DECK_DOWNLOAD_DIR: "/downloads"
       DECK_LISTEN_ADDR: ":8115"
       # 经 HTTPS 反代访问保持 "false"（Cookie 强制 Secure=true）；仅纯局域网 HTTP 访问时改为 "true"
       DECK_ALLOW_INSECURE_HTTP: "false"
@@ -47,6 +49,9 @@ services:
       # 本地待同步源目录示例（务必保持 :ro 只读挂载，严禁以读写模式挂载源盘）
       - /share/Public/example-archive:/sources/example-archive:ro
       - /share/Public/example-media:/sources/example-media:ro
+      # 先新建独立目录并授予运行 UID:GID 读写权限。宿主机和容器内均不得与
+      # /data、/sources 或任何同步源重叠或互相嵌套，所有 /sources/* 必须保留 :ro。
+      # - /share/Container/115deck/downloads:/downloads:rw
     healthcheck:
       test: ["CMD", "/usr/local/bin/115deck", "healthcheck"]
       interval: 30s

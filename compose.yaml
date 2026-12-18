@@ -17,6 +17,8 @@ services:
     environment:
       TZ: "Asia/Shanghai"
       DECK_DATA_DIR: "/data"
+      # 仅校验补全下载需要同时取消此行和下方 /downloads 卷的注释。默认关闭落盘。
+      # DECK_DOWNLOAD_DIR: "/downloads"
       DECK_LISTEN_ADDR: ":8115"
       # 默认 false：管理员会话 Cookie 强制 Secure=true（需通过 HTTPS 反向代理访问）。
       # 若仅在受信任局域网通过明文 HTTP 访问，请显式改为 "true"。
@@ -34,6 +36,9 @@ services:
       - ./data:/data
       # 本地同步源目录：强制推荐以只读模式（:ro）挂载；115Deck 同步引擎绝不写入、修改或删除源文件
       - ./sources/example:/sources/example:ro
+      # 先新建独立目录并授予运行 UID:GID 读写权限。宿主机和容器内均不得与
+      # /data、/sources 或任何同步源重叠或互相嵌套，所有 /sources/* 必须保留 :ro。
+      # - ./downloads:/downloads:rw
     healthcheck:
       test: ["CMD", "/usr/local/bin/115deck", "healthcheck"]
       interval: 30s

@@ -6,6 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- Added the `download` and `offline` modules for both OpenAPI and independent Cookie sessions. Both use the existing per-account throttling, fallback and circuit breakers.
+- Added verified downloads for individual files, directory trees and cloud-only comparison results. The queue supports size priority, bandwidth limits, pause, resume, cancellation, HTTP Range, link renewal, full-file SHA-1 verification and atomic commit.
+- Added batch offline submissions, quota and remote progress queries, low-frequency reconciliation, local history cleanup, SSE updates and redacted Feishu/Webhook notifications for both modules.
+- Added scoped API keys with expiration, last-use tracking and immediate revocation, a JSON CLI in the server binary, a Go MCP server at `POST /api/v1/mcp`, a `115deck mcp` stdio bridge and the [OpenAPI 3.1 contract](docs/openapi.yaml).
+- Added the Tasks page, Dashboard summaries, a shortcut from Insights comparisons and an API key and CLI/MCP panel in Settings.
+
+### Changed
+
+- Forward migration `003_v03_tasks.sql` adds download tasks, checkpoints, offline history and an API key index. Both earlier schemas upgrade in place. Back up all of `/data` while stopped before upgrading.
+- Extended capability discovery, diagnostics, both Compose templates and the English and Chinese guides. No new Go or npm dependencies.
+- CI now exercises both historical database upgrades, isolated downloads, a simulated HTTPS upstream, CLI and both MCP transports in non-root containers, including shutdown and recovery.
+
+### Security
+
+- Downloads require a matching full-file SHA-1 before commit. Missing expected digests fail the item and preserve its checkpoint. Mismatches discard the damaged partial file.
+- Local downloads require explicit `DECK_DOWNLOAD_DIR` configuration and separate writable storage. Guard checks reject overlaps with data or source roots, traversal and symlink escapes. Conflicts are recorded or saved under a suffix. Source mounts stay read-only and cloud deletion and overwrite remain unavailable.
+- Keys default to `read`. Explicit `operate` adds six controlled MCP triggers to the eleven read tools. Sensitive administration requires a browser session. Invalid Bearer credentials cannot fall back to that session.
+- Only the creation response returns the key secret. Storage retains a prefix and SHA-256 digest. Account responses for key clients omit AppID. Diagnostics omit key material, credentials and host paths. The hygiene gate detects hardcoded API keys.
+
 ## [0.2.0] - 2026-12-18
 
 **v0.2.0 — Library Governance (`Insights`: Zero-Download Metadata Audit & Storage Insights)** release of **115Deck**, shipping with **zero new Go or npm dependencies** and 100% lossless forward-compatible SQLite upgrade from `v0.1.0`.

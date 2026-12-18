@@ -45,7 +45,7 @@
   ```json
   {
     "status": "ok",
-    "version": "0.3.0",
+    "version": "dev",
     "commit": "dev",
     "build_date": "unknown",
     "go_version": "go1.24.9",
@@ -85,13 +85,13 @@
 - **响应 `200 OK`**：
   ```json
   {
-    "version": "0.3.0",
+    "version": "dev",
     "modules": [
       { "id": "notify", "name": "通知告警", "version": "0.1.0", "enabled": true, "required_capabilities": [], "provided_capabilities": ["notify"] },
       { "id": "sync", "name": "单向增量同步", "version": "0.1.0", "enabled": true, "required_capabilities": ["upload"], "provided_capabilities": ["upload"] },
       { "id": "insights", "name": "盘库与治理", "version": "0.2.0", "enabled": true, "required_capabilities": [], "provided_capabilities": ["insights", "export_dir"] },
-      { "id": "download", "name": "校验补全下载", "version": "0.3.0", "enabled": true, "required_capabilities": ["download_url"], "provided_capabilities": ["download_url"] },
-      { "id": "offline", "name": "离线下载编排", "version": "0.3.0", "enabled": true, "required_capabilities": ["offline_task"], "provided_capabilities": ["offline_task"] }
+      { "id": "download", "name": "校验补全下载", "version": "<module-version>", "enabled": true, "required_capabilities": ["download_url"], "provided_capabilities": ["download_url"] },
+      { "id": "offline", "name": "离线下载编排", "version": "<module-version>", "enabled": true, "required_capabilities": ["offline_task"], "provided_capabilities": ["offline_task"] }
     ],
     "capabilities": ["download_url", "export_dir", "insights", "notify", "offline_task", "upload"],
     "accounts": [
@@ -134,6 +134,8 @@
 
 ## 3. 分级 API Key 生命周期管理（`/api/v1/api-keys`，`admin_session` 独占）
 
+签发时 `scopes` 缺省或为空即授权 `read`，仅指定 `operate` 时自动补齐 `read`。`expires_in_days`（1–3650）与未来的 `expires_at`（RFC 3339）互斥，均不提供则不过期。吊销立即生效，下一次 Bearer 请求返回 `401 unauthorized`。
+
 所有端点均强制 `RequireAdminSession`，任何 API Key（含 `operate`）调用均返回 `403 admin_session_required`。
 - 密钥格式：`dk_live_` + 32 字节密码学随机 Base64 RawURL 字符串；明文 `secret_key` **仅在创建响应中展示一次**，数据库仅落盘 `key_prefix`（前 16 字符）与 SHA-256 哈希；
 - 合法 `scopes` 仅允许省略/`["read"]` 或 `["read", "operate"]`（传入 `["operate"]` 时自动归一化为 `["read", "operate"]`；传入 `admin`/`write`/`*` 一律返回 `400 invalid_input`）。
@@ -145,7 +147,7 @@
 | `POST /api/v1/api-keys/{id}/revoke` | `admin_session` | 立即吊销指定 API Key（幂等，写入安全审计事件） | 无 | `200`: `{ "api_key": APIKeyView }` |
 | `DELETE /api/v1/api-keys/{id}` | `admin_session` | 永久删除指定 API Key 记录（写入安全审计事件） | 无 | `200`: `{ "ok": true }` |
 
-`APIKeyView` 字段：`id`、`name`、`key_prefix`、`scopes`（`["read"]` | `["read", "operate"]`）、`expires_at`、`revoked_at`、`last_used_at`、`created_at`、`active`。
+`APIKeyView` 字段：`id`、`name`、`key_prefix`、`scopes`（`["read"]` 或 `["read", "operate"]`）、`expires_at`、`revoked_at`、`last_used_at`、`created_at`、`active`。
 
 ---
 
@@ -230,7 +232,7 @@
 `GET /api/v1/diagnostics/export` 在 v0.2 字段基础上新增三个严格脱敏节点：
 - `download`：`storage_status`（不含宿主机路径）、`summary`（任务/文件/字节聚合统计）与 `recent_tasks`（最近 20 条，不含 `dest_subdir` / 隐私文件名 / 签名直链）；
 - `offline`：`summary`（各状态计数）与 `recent_tasks`（最近 20 条，不含原始/脱敏离线 URL、passkey 或隐私文件名）；
-- `api_keys`：`total`、`active`、`revoked`、`expired` 统计及 `items`（仅 `id`/`name`/`key_prefix`/`scopes`/`active`/时间戳，**绝不输出 `key_hash` 或明文 Key**）；
+- `api_keys`：最近 100 条记录的 `total`、`active`、`revoked`、`expired` 统计及 `items`（仅 `id`/`name`/`key_prefix`/`scopes`/`active`/时间戳，**绝不输出 `key_hash` 或明文 Key**）；
 - 敏感擦除清单同时覆盖 `DECK_DOWNLOAD_DIR`、`DECK_DATA_DIR`、`accounts.app_id` 及全表 `local_root`。
 
 ---
@@ -275,33 +277,64 @@
 
 ## 9. 校验补全下载模块（`/api/v1/modules/download`，v0.3 新增）
 
-校验补全下载模块（`id: "download"`，版本 `0.3.0`，提供能力 `["download_url"]`）在显式挂载独立读写卷 `DECK_DOWNLOAD_DIR`（默认 `/downloads`）时提供带全量流式 SHA-1 校验与 HTTP `Range` 断点续传的批量补全下载能力。
+校验补全下载模块（`id: "download"`，提供能力 `["download_url"]`）在显式挂载独立读写卷 `DECK_DOWNLOAD_DIR`（示例路径 `/downloads`，默认不配置）时提供带全量流式 SHA-1 校验与 HTTP `Range` 断点续传的批量补全下载能力。
 
 - **硬性隔离红线**：
-  - 未配置 `DECK_DOWNLOAD_DIR` 时默认禁用，创建任务返 `409 download_dir_not_configured`；
+  - 未配置 `DECK_DOWNLOAD_DIR` 时，`storage-status` 返回 `configured=false`、`enabled=false`、`isolated=true`、`mount_status=""`。单看 `isolated` 不能判断是否启用。创建任务返回 `409 download_dir_not_configured`。目录缺失或挂载只读时分别返回 `409 download_dir_unavailable` 或 `409 download_dir_read_only`。
   - `PathGuard` 双向校验目标目录与相对路径，严禁等于、嵌套于或包含 `/sources`、`/data`、`DECK_DATA_DIR` 或 SQLite 中任意已配置 `local_root`，违例返回 `400 path_isolation_violation`；
   - `conflict_policy` 仅允许 `skip_and_record`（默认）或 `rename_with_suffix`，严禁 `overwrite`（返回 `400 invalid_input`）；
-  - 所有下载先写 `.115deck.part` 临时文件，全量流式 SHA-1 校验通过后再 `fsync` + 原子落盘；数据库与 API 均不持久化宿主机绝对路径或带签名 CDN URL。
+  - 预期 SHA-1 优先取自单文件任务、目录或比对元数据，缺失时从取链接口补齐。下载先写 `.115deck.part` 并 `fsync`，再从头计算整个文件的 `verified_sha1`。只有与预期值匹配才提交。数据库与 API 均不持久化宿主机绝对路径或带签名 CDN URL。
+
+`201` 表示任务已创建。通过 `GET /tasks/{id}/items` 查看异步校验结果。以下两种失败均将文件项标为 `failed`，不生成最终文件。
+
+| `last_error` 前缀 | 断点与恢复方式 |
+| --- | --- |
+| `checksum_unavailable` | 无有效预期摘要，请求 CDN 前停止，保留已有断点，无 `verified_sha1` 和 `completed_at`。上游补齐后可恢复，也可新建指定可信 `expected_sha1` 的单文件任务。 |
+| `checksum_mismatch` | 全文件摘要不匹配，`verified_sha1` 记录实测值，清理损坏断点并归零进度，恢复时从头下载。 |
 
 | 方法与路径 | 权限 | 说明 | 请求体 / 查询参数 | 响应 |
 | --- | --- | --- | --- | --- |
 | `GET /api/v1/modules/download/summary` | `read` | 下载汇总统计与 `/downloads` 隔离态 | `?account_id=` | `200`: `DownloadSummary` |
 | `GET /api/v1/modules/download/storage-status` | `read` | 查询独立 `/downloads` 卷配置、挂载与隔离状态 | 无 | `200`: `{ "configured", "enabled", "isolated", "mount_status", "reason"? }` |
 | `GET /api/v1/modules/download/tasks` | `read` | 分页列举下载任务 | `?account_id=&status=&limit=50&offset=0`（兼容 `page`/`page_size`） | `200`: `{ "items": [Task], "total" }` |
-| `POST /api/v1/modules/download/tasks` | `operate` | 创建补全下载任务（`file` / `dir` / `compare_remote_only`） | `CreateTaskInput` | `201`: `{ "task": Task }` |
+| `POST /api/v1/modules/download/tasks` | `operate` | 创建补全下载任务（`file` / `dir` / `compare_remote_only`） | `CreateDownloadTaskRequest` | `201`: `{ "task": Task }` |
 | `GET /api/v1/modules/download/tasks/{id}` | `read` | 获取单个下载任务详情 | 无 | `200`: `{ "task": Task }` |
 | `GET /api/v1/modules/download/tasks/{id}/items` | `read` | 分页查询单任务文件断点与 SHA-1 校验明细 | `?status=&search=&page=1&page_size=50` | `200`: `{ "items": [Item], "total", "page", "page_size" }` |
 | `POST /api/v1/modules/download/tasks/{id}/pause` | `operate` | 暂停运行中的下载任务（保留 `.115deck.part`） | 无 | `200`: `{ "task": Task }` |
 | `POST /api/v1/modules/download/tasks/{id}/resume` | `operate` | 从断点恢复暂停/中断/失败的下载任务 | 无 | `200`: `{ "task": Task }` |
-| `POST /api/v1/modules/download/tasks/{id}/cancel` | `operate` | 取消下载任务 | 无 | `200`: `{ "task": Task }` |
+| `POST /api/v1/modules/download/tasks/{id}/cancel` | `operate` | 原子提交任务与待取消文件项的状态，保留已完成文件 | 无 | `200` 返回 `task.status=cancelled`、`task.running=false`。任务已结束返回 `409 task_not_cancellable`，数据库写入失败返回 `500 internal_error`。 |
 | `DELETE /api/v1/modules/download/tasks/{id}` | `operate` | 删除非运行态本地任务记录（不删已落盘文件与云端文件） | `?cleanup_part=false` | `200`: `{ "ok": true, "local_only": true, "cleaned_part_files": 0 }` |
+
+### 创建下载任务的参数
+
+| `source_type` | 必填字段 | 可选限制 |
+| --- | --- | --- |
+| `file` | `account_id`、`pick_code`、`file_name` | 可指定 `expected_size` 与 40 位十六进制 `expected_sha1`。无效的非空摘要返回 `400 invalid_input`。 |
+| `dir` | `account_id`、`remote_cid` | `use_cache` 默认开启，优先复用新鲜的目录快照 |
+| `compare_remote_only` | `compare_run_id` | `item_ids` 可选取已完成比对的云端独有项，省略时导入整批 |
+
+`dest_subdir` 必须是相对路径，留空表示卷根目录。默认并发 1、文件间隔 2000 ms、抖动 500 ms。`rate_limit_kbps=0` 表示不限速。请求示例使用已授权的 `operate` Key 或管理员会话。
+
+```json
+{
+  "source_type": "file",
+  "account_id": "<account_id>",
+  "pick_code": "<pick_code>",
+  "file_name": "sample.txt",
+  "dest_subdir": "restore",
+  "file_interval_ms": 2000,
+  "jitter_ms": 500,
+  "conflict_policy": "skip_and_record"
+}
+```
 
 ---
 
 ## 10. 离线下载编排模块（`/api/v1/modules/offline`，v0.3 新增）
 
-离线下载编排模块（`id: "offline"`，版本 `0.3.0`，提供能力 `["offline_task"]`）支持批量提交 `magnet:` / `ed2k://` / `http(s)://` / `ftp://` / `thunder://` 链接至指定 115 目录，提供低频风控保护远端对账与去重脱敏通知。
+离线下载编排模块（`id: "offline"`，提供能力 `["offline_task"]`）支持批量提交 `magnet:` / `ed2k://` / `http(s)://` / `ftp://` / `thunder://` 链接至指定 115 目录，提供低频风控保护远端对账与去重脱敏通知。
 
+- 提交时提供 `account_id` 和 `urls` 数组（最多 50 条，每条最多 4096 字节）。仅当数组为空或未提供时使用单条 `url`。`target_cid` 默认 `"0"`。`201` 表示编排结果已经落库，仍需检查 `submitted_count`、`failed_count` 和 `tasks[].status`。默认轮询间隔为 60 秒加 0–10 秒抖动，无活跃任务则不访问上游。
 - **云端零删改红线**：严禁存在删除云端离线任务或删除云端文件的接口；`DELETE /api/v1/modules/offline/tasks/{id}` 严格仅删除本地 SQLite `offline_tasks` 历史记录并返回 `{"ok": true, "local_only": true}`。
 
 | 方法与路径 | 权限 | 说明 | 请求体 / 查询参数 | 响应 |
@@ -369,6 +402,10 @@
 > **双层强校验与零越权红线**：
 > - 使用 `read` API Key 调用 `tools/list` 时**仅返回上述 11 个只读工具**；即使绕过列表直接 `tools/call` 任意 `operate` 工具，内核也会强制拒绝并返回 JSON-RPC 错误码 `-32003`（`data.code = "insufficient_scope"`）。
 > - 永久不注册任何云端删改文件、改密、凭据导入/删除、读取明文 Token/Cookie、修改通知敏感配置或 API Key CRUD 工具。
+
+### CLI 与 stdio
+
+`115deck status --json` 返回 `health` 和 `capabilities` 两个对象。CLI 与 `115deck mcp` 使用 `DECK_SERVER_URL`（默认 `http://127.0.0.1:8115`）和 `DECK_API_KEY`，也可使用全局参数 `--server`、`--api-key`。建议用客户端密钥管理器注入，避免在命令行传递明文。每条 stdio 消息独占一行，通知不产生响应。`tools/call` 越权拒绝是 HTTP 200 响应里的 JSON-RPC `error`，REST 写接口越权则直接返回 HTTP 403。配置示例见[接入指南](../README.zh-CN.md)。
 
 ### Streamable HTTP MCP 调用示例
 
