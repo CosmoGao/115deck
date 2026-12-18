@@ -5,11 +5,13 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/CosmoGao/115deck/internal/db"
 	syncmod "github.com/CosmoGao/115deck/internal/modules/sync"
+	"github.com/CosmoGao/115deck/internal/provider"
 )
 
 func openTestDB(t *testing.T) *db.DB {
@@ -47,11 +49,12 @@ func mockMountRW(p string) syncmod.MountCheckResult {
 		return syncmod.MountCheckResult{Path: p, Exists: false, Status: "unknown"}
 	}
 	return syncmod.MountCheckResult{
-		Path:     p,
-		Exists:   true,
-		IsDir:    info.IsDir(),
-		Status:   "rw",
-		ReadOnly: false,
+		Path:       p,
+		MountPoint: p,
+		Exists:     true,
+		IsDir:      info.IsDir(),
+		Status:     "rw",
+		ReadOnly:   false,
 	}
 }
 
@@ -61,11 +64,12 @@ func mockMountRO(p string) syncmod.MountCheckResult {
 		return syncmod.MountCheckResult{Path: p, Exists: false, Status: "unknown"}
 	}
 	return syncmod.MountCheckResult{
-		Path:     p,
-		Exists:   true,
-		IsDir:    info.IsDir(),
-		Status:   "ro",
-		ReadOnly: true,
+		Path:       p,
+		MountPoint: p,
+		Exists:     true,
+		IsDir:      info.IsDir(),
+		Status:     "ro",
+		ReadOnly:   true,
 	}
 }
 
@@ -245,6 +249,33 @@ func TestPathGuardForbiddenOverlaps(t *testing.T) {
 	}
 }
 
+func TestPathGuardRechecksForbiddenDirectoryIdentity(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	newGuard := func() *PathGuard {
+		source := filepath.Join(t.TempDir(), "private-source")
+		return NewPathGuard(PathGuardConfig{
+			DownloadDir:    dir,
+			ExtraForbidden: []string{source},
+			CheckMountFunc: func(p string) syncmod.MountCheckResult {
+				// 路径预检后让尚不存在的禁区指向下载根，模拟两个不同路径指向同一目录。
+				if err := os.Symlink(dir, source); err != nil {
+					t.Fatal(err)
+				}
+				return mockMountRW(p)
+			},
+		})
+	}
+
+	st := newGuard().InspectStorage(ctx)
+	if st.Enabled || st.Isolated || st.Reason == "" || strings.Contains(st.Reason, "private-source") || strings.Contains(st.Reason, dir) {
+		t.Fatalf("unexpected alias status: %+v", st)
+	}
+	if _, err := newGuard().ResolveTarget(ctx, "", "sample.txt"); !errors.Is(err, ErrPathIsolationViolation) {
+		t.Fatalf("expected isolation violation, got %v", err)
+	}
+}
+
 func TestPathGuardTraversalAndSymlinkEscape(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -327,5 +358,109 @@ func TestPathGuardTraversalAndSymlinkEscape(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("expected zero writes in outsideDir, found %d entries", len(entries))
+	}
+}
+
+func TestPathGuardRequiresIndependentMount(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	dir := filepath.Join(root, "custom volume")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(root, "alias")
+	if err := os.Symlink(dir, alias); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name, point, status, fsType string
+		wantErr                     error
+	}{
+		{"root filesystem", "/", "rw", "overlay", ErrDownloadDirUnavailable},
+		{"parent mount", root, "rw", "ext4", ErrDownloadDirUnavailable},
+		{"missing mount point", "", "rw", "", ErrDownloadDirUnavailable},
+		{"unknown status", dir, "unknown", "ext4", ErrDownloadDirUnavailable},
+		{"no status", dir, "", "ext4", ErrDownloadDirUnavailable},
+		{"bind mount on tmpfs", dir, "rw", "tmpfs", nil},
+		{"read only", dir, "ro", "ext4", ErrDownloadDirReadOnly},
+		{"custom volume", dir, "rw", "ext4", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			guard := NewPathGuard(PathGuardConfig{
+				DownloadDir: alias,
+				CheckMountFunc: func(p string) syncmod.MountCheckResult {
+					res := mockMountRW(p)
+					res.MountPoint, res.Status, res.FSType = tc.point, tc.status, tc.fsType
+					res.Message = "private mount details " + root
+					return res
+				},
+			})
+			st := guard.InspectStorage(ctx)
+			base, err := guard.ValidateBase(ctx)
+			if !st.Configured || st.Enabled != (tc.wantErr == nil) || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("inconsistent status %+v, base %q, error %v", st, base, err)
+			}
+			if tc.wantErr == nil {
+				if base != dir || !st.Isolated || st.MountStatus != "rw" || st.Reason != "" {
+					t.Fatalf("unexpected custom mount %q: %+v", base, st)
+				}
+				return
+			}
+			if base != "" || st.MountStatus == "rw" || st.Reason == "" || strings.Contains(st.Reason, root) || strings.Contains(err.Error(), root) {
+				t.Fatalf("unsafe mount rejection: %+v, %v", st, err)
+			}
+		})
+	}
+}
+
+func TestMountLossBlocksDownloadBeforeTransfer(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	mounted := true
+	svc := NewService(ServiceConfig{
+		DB: openTestDB(t), Accounts: &stubAccountRuntime{}, DownloadDir: dir,
+		CheckMountFunc: func(p string) syncmod.MountCheckResult {
+			res := mockMountRW(p)
+			if !mounted {
+				res.MountPoint = "/"
+			}
+			return res
+		},
+	})
+	target, err := svc.PathGuard().ResolveTarget(ctx, "batch", "sample.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 模拟预检后挂载消失，底层目录仍存在且可写。所有入口均须重新判定。
+	mounted = false
+	if svc.InspectStorage(ctx).Enabled {
+		t.Fatal("stale mount reported as enabled")
+	}
+	if _, err := svc.CreateTask(ctx, CreateTaskInput{SourceType: SourceTypeDir}); !errors.Is(err, ErrDownloadDirUnavailable) {
+		t.Fatalf("create: %v", err)
+	}
+	if _, err := svc.ResumeTask(ctx, "interrupted"); !errors.Is(err, ErrDownloadDirUnavailable) {
+		t.Fatalf("resume: %v", err)
+	}
+	if err := svc.PathGuard().EnsureParentDirSafe(ctx, target); !errors.Is(err, ErrDownloadDirUnavailable) {
+		t.Fatalf("create parent: %v", err)
+	}
+	if _, err := svc.PathGuard().ResolveExistingPartForCleanup(ctx, target.PartRelPath); !errors.Is(err, ErrDownloadDirUnavailable) {
+		t.Fatalf("cleanup: %v", err)
+	}
+	_, err = svc.downloader.Download(ctx, DownloadRequest{
+		PickCode: "sample", DestSubdir: "batch", RelPath: "sample.txt",
+		FetchURL: func(context.Context, string) (*provider.DownloadURLResult, error) {
+			t.Fatal("download URL requested after mount loss")
+			return nil, nil
+		},
+	})
+	if !errors.Is(err, ErrDownloadDirUnavailable) {
+		t.Fatalf("download: %v", err)
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+		t.Fatalf("expected empty directory, got %v, %v", files, err)
 	}
 }

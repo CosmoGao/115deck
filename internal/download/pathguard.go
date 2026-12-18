@@ -10,6 +10,7 @@ import (
 
 	"github.com/CosmoGao/115deck/internal/db"
 	syncmod "github.com/CosmoGao/115deck/internal/modules/sync"
+	"golang.org/x/sys/unix"
 )
 
 // PathGuardConfig 配置独立下载卷物理路径隔离守卫。
@@ -22,7 +23,7 @@ type PathGuardConfig struct {
 }
 
 // PathGuard 强制执行独立 /downloads 物理路径隔离红线：
-//  1. 仅当显式配置 DECK_DOWNLOAD_DIR 且非只读挂载时才允许下载落盘；
+//  1. 仅当显式配置 DECK_DOWNLOAD_DIR 且确认其为独立可写挂载点时才允许下载落盘；
 //  2. 动态收集系统禁区（/sources、/data、DataDir）与 SQLite 中全部已配置 local_root，
 //     对任何双向重叠（相等、嵌套于禁区、或包含禁区）一律拒绝返回 ErrPathIsolationViolation；
 //  3. 严格拒绝相对路径中的绝对路径、.. 穿越、NUL 字节、Windows 盘符前缀与逐段 os.Lstat 检测出的符号链接逃逸；
@@ -56,164 +57,103 @@ func NewPathGuard(cfg PathGuardConfig) *PathGuard {
 	}
 }
 
-// InspectStorage 以零写入方式检查 DECK_DOWNLOAD_DIR 的启用态、挂载态与物理隔离状态。
-// 返回体中绝不暴露宿主机绝对路径。
+// InspectStorage 以零写入方式检查下载卷，诊断信息不含宿主机路径或挂载详情。
 func (g *PathGuard) InspectStorage(ctx context.Context) StorageStatus {
-	if g == nil || strings.TrimSpace(g.downloadDir) == "" {
-		return StorageStatus{
-			Configured:  false,
-			Enabled:     false,
-			Isolated:    true,
-			MountStatus: "",
-			Reason:      ErrDownloadDirNotConfigured.Error(),
-		}
+	_, st, err := g.inspectBase(ctx)
+	if err != nil {
+		st.Reason = err.Error()
 	}
-
-	raw := strings.TrimSpace(g.downloadDir)
-	if !filepath.IsAbs(raw) || hasWindowsDrivePrefix(raw) || strings.ContainsRune(raw, 0) {
-		return StorageStatus{
-			Configured:  true,
-			Enabled:     false,
-			Isolated:    false,
-			MountStatus: "unknown",
-			Reason:      "DECK_DOWNLOAD_DIR must be a valid absolute path",
-		}
-	}
-
-	// 即使目标目录尚未挂载或不存在，先做词法/规范化禁区重叠预检，优先暴露隔离违例。
-	baseCanon, canonErr := canonicalizePath(raw)
-	if canonErr != nil {
-		return StorageStatus{
-			Configured:  true,
-			Enabled:     false,
-			Isolated:    false,
-			MountStatus: "unknown",
-			Reason:      "failed to canonicalize download directory path",
-		}
-	}
-	forbidden, forbErr := g.collectForbiddenRoots(ctx)
-	if forbErr != nil {
-		return StorageStatus{
-			Configured:  true,
-			Enabled:     false,
-			Isolated:    false,
-			MountStatus: "unknown",
-			Reason:      "failed to verify path isolation against configured roots",
-		}
-	}
-	if overlapped, label := checkOverlapWithForbidden(raw, baseCanon, forbidden); overlapped {
-		return StorageStatus{
-			Configured:  true,
-			Enabled:     false,
-			Isolated:    false,
-			MountStatus: "unknown",
-			Reason:      fmt.Sprintf("download directory overlaps with forbidden boundary (%s)", label),
-		}
-	}
-
-	mountRes := g.checkMount(raw)
-	mountStatus := normalizeMountStatus(mountRes.Status)
-	if !mountRes.Exists {
-		return StorageStatus{
-			Configured:  true,
-			Enabled:     false,
-			Isolated:    true,
-			MountStatus: "unknown",
-			Reason:      "download directory does not exist or is inaccessible",
-		}
-	}
-	if !mountRes.IsDir {
-		return StorageStatus{
-			Configured:  true,
-			Enabled:     false,
-			Isolated:    true,
-			MountStatus: "unknown",
-			Reason:      "download path is not a directory",
-		}
-	}
-
-	// 目录实际存在后，再以真实 EvalSymlinks 结果做二次隔离复检。
-	realBase, realErr := filepath.EvalSymlinks(raw)
-	if realErr != nil {
-		return StorageStatus{
-			Configured:  true,
-			Enabled:     false,
-			Isolated:    false,
-			MountStatus: mountStatus,
-			Reason:      "failed to resolve download directory symlinks",
-		}
-	}
-	realBase = filepath.Clean(realBase)
-	if overlapped, label := checkOverlapWithForbidden(raw, realBase, forbidden); overlapped {
-		return StorageStatus{
-			Configured:  true,
-			Enabled:     false,
-			Isolated:    false,
-			MountStatus: mountStatus,
-			Reason:      fmt.Sprintf("download directory overlaps with forbidden boundary (%s)", label),
-		}
-	}
-
-	if mountRes.ReadOnly || mountStatus == "ro" {
-		return StorageStatus{
-			Configured:  true,
-			Enabled:     false,
-			Isolated:    true,
-			MountStatus: "ro",
-			Reason:      "download directory is mounted read-only (ro)",
-		}
-	}
-
-	return StorageStatus{
-		Configured:  true,
-		Enabled:     true,
-		Isolated:    true,
-		MountStatus: mountStatus,
-	}
+	return st
 }
 
-// ValidateBase 校验独立下载目录已配置、存在、可写且与全部禁区物理隔离，返回其规范化真实根路径。
+// ValidateBase 校验独立下载卷并返回规范化真实根路径。
 func (g *PathGuard) ValidateBase(ctx context.Context) (string, error) {
-	if g == nil || strings.TrimSpace(g.downloadDir) == "" {
-		return "", ErrDownloadDirNotConfigured
-	}
-	raw := strings.TrimSpace(g.downloadDir)
-	if !filepath.IsAbs(raw) || hasWindowsDrivePrefix(raw) || strings.ContainsRune(raw, 0) {
-		return "", fmt.Errorf("%w: DECK_DOWNLOAD_DIR must be a valid absolute path", ErrPathIsolationViolation)
+	base, _, err := g.inspectBase(ctx)
+	return base, err
+}
+
+// inspectBase 供状态查询、任务创建、恢复和每次落盘复检共用，不缓存挂载结果。
+// 错误会作为公开诊断返回，只使用固定原因与禁区标签。
+func (g *PathGuard) inspectBase(ctx context.Context) (string, StorageStatus, error) {
+	if g == nil || g.downloadDir == "" {
+		return "", StorageStatus{Isolated: true}, ErrDownloadDirNotConfigured
 	}
 
+	st := StorageStatus{Configured: true, MountStatus: "unknown"}
+	raw := g.downloadDir
+	if !filepath.IsAbs(raw) || hasWindowsDrivePrefix(raw) || strings.ContainsRune(raw, 0) {
+		return "", st, fmt.Errorf("%w: DECK_DOWNLOAD_DIR must be a valid absolute path", ErrPathIsolationViolation)
+	}
+
+	// 即使目录不存在，也先拒绝与禁区重叠的配置。
 	baseCanon, err := canonicalizePath(raw)
 	if err != nil {
-		return "", fmt.Errorf("%w: cannot resolve download directory", ErrPathIsolationViolation)
+		return "", st, fmt.Errorf("%w: cannot resolve download directory", ErrPathIsolationViolation)
 	}
 	forbidden, err := g.collectForbiddenRoots(ctx)
 	if err != nil {
-		return "", fmt.Errorf("load forbidden isolation roots: %w", err)
+		return "", st, fmt.Errorf("%w: failed to verify path isolation against configured roots", ErrDownloadDirUnavailable)
 	}
 	if overlapped, label := checkOverlapWithForbidden(raw, baseCanon, forbidden); overlapped {
-		return "", fmt.Errorf("%w: download directory overlaps with %s", ErrPathIsolationViolation, label)
+		return "", st, fmt.Errorf("%w: download directory overlaps with %s", ErrPathIsolationViolation, label)
 	}
 
-	mountRes := g.checkMount(raw)
-	if !mountRes.Exists || !mountRes.IsDir {
-		return "", fmt.Errorf("%w: download directory is missing or not a directory", ErrDownloadDirUnavailable)
+	mount := g.checkMount(raw)
+	if !mount.Exists || !mount.IsDir {
+		st.Isolated = true
+		return "", st, fmt.Errorf("%w: download directory is missing or inaccessible", ErrDownloadDirUnavailable)
 	}
-
 	realBase, err := filepath.EvalSymlinks(raw)
 	if err != nil {
-		return "", fmt.Errorf("%w: failed to resolve download directory", ErrPathIsolationViolation)
+		return "", st, fmt.Errorf("%w: failed to resolve download directory", ErrPathIsolationViolation)
 	}
 	realBase = filepath.Clean(realBase)
 	if overlapped, label := checkOverlapWithForbidden(raw, realBase, forbidden); overlapped {
-		return "", fmt.Errorf("%w: download directory overlaps with %s", ErrPathIsolationViolation, label)
+		return "", st, fmt.Errorf("%w: download directory overlaps with %s", ErrPathIsolationViolation, label)
 	}
 
-	mountStatus := normalizeMountStatus(mountRes.Status)
-	if mountRes.ReadOnly || mountStatus == "ro" {
-		return "", fmt.Errorf("%w: mount status is ro", ErrDownloadDirReadOnly)
+	// 同一目录可被分别绑定为只读源和可写下载卷，路径和挂载点均不同。
+	// 以目录身份判等，保留同一文件系统上的不同目录。
+	baseInfo, err := os.Stat(realBase)
+	if err != nil || !baseInfo.IsDir() {
+		return "", st, ErrDownloadDirUnavailable
+	}
+	for _, root := range forbidden {
+		info, err := os.Stat(root.clean)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return "", st, fmt.Errorf("%w: cannot verify protected directory identity", ErrDownloadDirUnavailable)
+		}
+		if os.SameFile(baseInfo, info) {
+			return "", st, fmt.Errorf("%w: download volume aliases a protected directory", ErrPathIsolationViolation)
+		}
+	}
+	st.Isolated = true
+
+	status := normalizeMountStatus(mount.Status)
+	if mount.ReadOnly || status == "ro" {
+		st.MountStatus = "ro"
+		return "", st, ErrDownloadDirReadOnly
+	}
+	// 同步源检查返回最长匹配挂载点。根文件系统或其他祖先的 rw 不能证明下载卷已挂载。
+	if status != "rw" || mount.MountPoint == "/" || mount.MountPoint != realBase {
+		return "", st, fmt.Errorf("%w: cannot confirm a dedicated read-write mount at DECK_DOWNLOAD_DIR", ErrDownloadDirUnavailable)
+	}
+	// 排除容器自带的系统挂载（如 /dev/shm）。不能按文件系统类型推断是否为独立卷，
+	// 宿主机上的 bind 源也可能位于 tmpfs。
+	if isWithinBase(realBase, "/dev") || isWithinBase(realBase, "/proc") || isWithinBase(realBase, "/sys") {
+		return "", st, fmt.Errorf("%w: system mounts cannot be used as download volumes", ErrDownloadDirUnavailable)
+	}
+	// rw 不代表当前用户有权在目录下创建文件。仅查询权限，绝不写探针。
+	if unix.Access(realBase, unix.W_OK|unix.X_OK) != nil {
+		return "", st, fmt.Errorf("%w: insufficient permissions on download volume", ErrDownloadDirUnavailable)
 	}
 
-	return realBase, nil
+	st.Enabled = true
+	st.MountStatus = "rw"
+	return realBase, st, nil
 }
 
 // ValidateDestSubdir 严格校验可选的相对目标子目录，返回规范化的 "/" 分隔相对路径（可为空）。

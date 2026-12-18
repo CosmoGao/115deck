@@ -125,15 +125,22 @@ func serveFixture() error {
 	const data = "hello 115deck\n"
 	var mu sync.Mutex
 	var tasks []map[string]any
-	var unexpected int
+	var unexpected, requests int
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
-		var result any
 		switch r.Method + " " + r.URL.Path {
 		case "GET /audit":
 			fmt.Fprintf(w, "%d", unexpected)
 			return
+		case "GET /requests":
+			fmt.Fprintf(w, "%d", requests)
+			return
+		}
+		// 计入所有业务请求，包括合法的取链和 Range 请求。
+		requests++
+		var result any
+		switch r.Method + " " + r.URL.Path {
 		case "POST /open/ufile/downurl":
 			pickCode := r.FormValue("pick_code")
 			if (pickCode != "pc-v01-match" && pickCode != "pc-no-sha1") || r.Header.Get("Authorization") != "Bearer at-v01-fixture" {
