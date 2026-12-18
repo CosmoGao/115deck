@@ -22,6 +22,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Security
 
+- Downloads require a matching full-file SHA-1 before commit. Missing expected digests fail the item and preserve its checkpoint. Mismatches discard the damaged partial file.
 - Local downloads require explicit `DECK_DOWNLOAD_DIR` configuration and separate writable storage. Guard checks reject overlaps with data or source roots, traversal and symlink escapes. Conflicts are recorded or saved under a suffix. Source mounts stay read-only and cloud deletion and overwrite remain unavailable.
 - Keys default to `read`. Explicit `operate` adds six controlled MCP triggers to the eleven read tools. Sensitive administration requires a browser session. Invalid Bearer credentials cannot fall back to that session.
 - Only the creation response returns the key secret. Storage retains a prefix and SHA-256 digest. Account responses for key clients omit AppID. Diagnostics omit key material, credentials and host paths. The hygiene gate detects hardcoded API keys.

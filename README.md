@@ -202,7 +202,7 @@ After logging in to the WebUI, open **Connections (连接与凭证)** and click 
 
 1. **Opt in to local writes**. Create an empty `./downloads` directory writable by the container user (default `10001:10001`). Uncomment both `DECK_DOWNLOAD_DIR: "/downloads"` and the `:/downloads:rw` volume in the standard or [QNAP template](deploy/qnap-portainer-compose.yaml). Keep every `/sources/*:ro` mount read-only. On both host and container, keep downloads separate from `/data`, `/sources` and all sync roots. Avoid nested directories and aliases. The container cannot reliably detect two bind mounts backed by the same host directory.
 2. Run `docker compose config -q && docker compose up -d`. Check that Tasks reports storage enabled and isolated. Use only relative destination subdirectories. Absolute paths, `..` and symlink escapes are rejected. Creation returns `409 download_dir_not_configured` when disabled and `400 path_isolation_violation` on isolation failures.
-3. Try one file first. Downloads resume from the byte offset in `.115deck.part` via HTTP Range. The worker hashes the entire file before atomic commit and rejects mismatches. If neither the task nor the provider supplies an expected SHA-1, only the computed digest is recorded. Pass a trusted `--expected-sha1` to require a comparison. Conflicting files are skipped and recorded by default, with an option to keep a suffixed copy. Resume interrupted jobs after restart. Subscribe to `download_task` and `offline_task` for redacted notifications.
+3. Try one file first. Downloads resume from the byte offset in `.115deck.part` via HTTP Range. The worker commits a file only when its full SHA-1 matches the expected digest from the task or provider. With no usable digest, the item fails with `checksum_unavailable` before the CDN request and keeps any existing partial file. Retry when the provider supplies the digest or create a new single-file task with a trusted `--expected-sha1`. A mismatch (`checksum_mismatch`) discards the damaged partial file so a retry starts from zero. Conflicting files are skipped and recorded by default, with an option to keep a suffixed copy. Resume interrupted jobs after restart. Subscribe to `download_task` and `offline_task` for redacted notifications.
 4. Cloud offline jobs work without the downloads volume. Submit up to 50 `magnet:`, `ed2k://`, `http(s)://`, `ftp://` or `thunder://` links at a time. The service polls only for active jobs. You can also refresh remote progress manually.
 
 ### Scoped API keys and the single-binary CLI
@@ -217,10 +217,10 @@ export DECK_SERVER_URL=http://127.0.0.1:8115
 115deck offline list --json
 ```
 
-Use a separate, explicitly authorized `operate` key only in trusted automation. The following commands create jobs. Set `ACCOUNT_ID`, `PICK_CODE` and `LINK` to your own inputs first.
+Use a separate, explicitly authorized `operate` key only in trusted automation. The following commands create jobs. Set `ACCOUNT_ID`, `PICK_CODE` and `LINK` to your own inputs. Set `EXPECTED_SHA1` to the trusted 40-digit hexadecimal SHA-1 of the original file.
 
 ```bash
-115deck download create --account "$ACCOUNT_ID" --source file --pick-code "$PICK_CODE" --file-name sample.txt --dest-subdir restore
+115deck download create --account "$ACCOUNT_ID" --source file --pick-code "$PICK_CODE" --file-name sample.txt --expected-sha1 "$EXPECTED_SHA1" --dest-subdir restore
 115deck offline submit --account "$ACCOUNT_ID" --cid 0 --url "$LINK"
 ```
 

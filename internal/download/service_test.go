@@ -1018,6 +1018,7 @@ func TestServiceRouterRiskCircuitSingleTripNoDoubleTrigger(t *testing.T) {
 			}
 			return &provider.DownloadURLResult{
 				URL:         cdnSrv.URL + "/cdn-429",
+				SHA1:        sha1HexUpper(make([]byte, 1024)),
 				ChannelUsed: provider.ChannelOpenAPI,
 			}, nil
 		},

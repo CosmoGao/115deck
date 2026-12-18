@@ -119,7 +119,7 @@ Cookie 通道同样**严禁实现或调用 `ac=task_del`、`ac=task_clear` 或�
 
 - CLI 的 `DECK_SERVER_URL` 默认指向 `http://127.0.0.1:8115`。`115deck mcp` 要求提供 API Key，按行桥接 JSON-RPC。HTTP 通知返回空体 `202`，stdio 不输出通知响应。已鉴权的 `read` 调用写工具在 HTTP `200` 的 JSON-RPC 错误中返回 `-32003` 和 `data.code=insufficient_scope`。工具清单见[接口契约](api.md)。
 - `go test ./internal/provider/... ./internal/download ./internal/offline` 覆盖双通道模拟响应、换链、Range、校验失败拒绝落盘和清理本地记录零上游调用。
-- `bash scripts/smoke-e2e.sh --image 115deck:smoke --mode upgrade-v02` 使用[本地构建的镜像](../AGENTS.md)及临时 TLS 证书，将测试容器的 `proapi.115.com` 解析到回环。模拟端只接受预设接口，从第 6 字节断点续传，核对完整文件哈希与远端任务列表。该测试验证真实客户端与服务端的衔接，不对生产 115 账号发起请求，无法证明实时上游可用性。
+- `bash scripts/smoke-e2e.sh --image 115deck:smoke --mode upgrade-v02` 使用[本地构建的镜像](../AGENTS.md)及临时 TLS 证书，将测试容器的 `proapi.115.com` 解析到回环。模拟端只接受预设接口，核对 6 字节断点续传、完整文件哈希与远端任务列表。上游返回 `sha1` 时，正确断点通过，损坏断点被清理。上游省略 `sha1` 时，任务显式指定可信摘要仍可续传，缺少预期摘要则在请求 CDN 前失败并保留断点。测试不访问真实账号，无法证明实时上游可用性。
 
 ## 6. 依赖与许可证合规审计结论
 

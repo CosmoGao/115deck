@@ -1278,7 +1278,10 @@ func (s *Service) processItem(runCtx context.Context, handle *activeTaskHandle, 
 
 		// 4. 单文件失败（含 checksum_mismatch / size_mismatch / 路径隔离违例 / CDN 错误）：仅标记该项失败。
 		itemErrMsg := safeErr
-		if errors.Is(err, ErrChecksumMismatch) {
+		switch {
+		case errors.Is(err, ErrChecksumUnavailable):
+			itemErrMsg = "checksum_unavailable: " + safeErr
+		case errors.Is(err, ErrChecksumMismatch):
 			itemErrMsg = "checksum_mismatch: " + safeErr
 			// 损坏的 .part 已被清理，同步归零已下载字节与 ETag 以便后续 ResumeTask 从 0 干净重下。
 			savedBytes = 0

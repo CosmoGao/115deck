@@ -4306,7 +4306,7 @@ components:
           type: integer
         expected_sha1:
           type: string
-          description: 单文件可指定 40 位十六进制摘要。若上游和输入均无摘要，则只计算实际 SHA-1。
+          description: 单文件可指定可信的 40 位十六进制 SHA-1。省略时使用上游摘要。若无法取得有效预期值，异步文件项以 checksum_unavailable 失败，不提交最终文件。
         remote_cid:
           type: string
         remote_path_display:
@@ -4365,6 +4365,7 @@ components:
           type: integer
         verified_sha1:
           type: string
+          description: 完整临时文件的实测摘要。摘要不匹配时也会记录，无有效预期值时省略。
         part_rel_path:
           type: string
         final_rel_path:
@@ -4386,6 +4387,7 @@ components:
           type: integer
         last_error:
           type: string
+          description: checksum_unavailable 表示缺少有效预期摘要，保留已有断点。checksum_mismatch 表示全文件摘要不匹配，清理损坏断点。两者均为 failed，不提交最终文件。
         created_at:
           type: string
           format: date-time

@@ -135,12 +135,17 @@ func serveFixture() error {
 			fmt.Fprintf(w, "%d", unexpected)
 			return
 		case "POST /open/ufile/downurl":
-			if r.FormValue("pick_code") != "pc-v01-match" || r.Header.Get("Authorization") != "Bearer at-v01-fixture" {
+			pickCode := r.FormValue("pick_code")
+			if (pickCode != "pc-v01-match" && pickCode != "pc-no-sha1") || r.Header.Get("Authorization") != "Bearer at-v01-fixture" {
 				http.Error(w, "fixture credentials or pick_code mismatch", http.StatusBadRequest)
 				return
 			}
-			result = map[string]any{"file_id": "1", "pick_code": r.FormValue("pick_code"), "file_name": "sample.txt",
+			entry := map[string]any{"file_id": "1", "pick_code": pickCode, "file_name": "sample.txt",
 				"file_size": len(data), "sha1": fmt.Sprintf("%X", sha1.Sum([]byte(data))), "url": "https://proapi.115.com/sample"}
+			if pickCode == "pc-no-sha1" {
+				delete(entry, "sha1")
+			}
+			result = entry
 		case "GET /sample":
 			if r.Header.Get("Range") != "bytes=6-" {
 				http.Error(w, "expected resume", http.StatusBadRequest)

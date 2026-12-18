@@ -154,7 +154,10 @@ func (d *Downloader) Download(ctx context.Context, req DownloadRequest) (*Downlo
 	}
 
 	expectedSize := req.ExpectedSize
-	expectedSHA1 := strings.ToUpper(strings.TrimSpace(req.ExpectedSHA1))
+	expectedSHA1, err := normalizeOptionalSHA1(req.ExpectedSHA1)
+	if err != nil {
+		return nil, ErrChecksumUnavailable
+	}
 	etag := strings.TrimSpace(req.ETag)
 	channelUsed := ""
 
@@ -171,14 +174,6 @@ func (d *Downloader) Download(ctx context.Context, req DownloadRequest) (*Downlo
 	offset, partExists, err := inspectPartFile(target.PartAbsPath)
 	if err != nil {
 		return nil, err
-	}
-	if partExists && expectedSize > 0 && offset > expectedSize {
-		// 临时文件异常大于预期体积，安全截断归零重下。
-		if truncErr := truncatePartFile(target.PartAbsPath); truncErr != nil {
-			return nil, truncErr
-		}
-		offset = 0
-		etag = ""
 	}
 
 	var (
@@ -240,18 +235,26 @@ func (d *Downloader) Download(ctx context.Context, req DownloadRequest) (*Downlo
 			if expectedSize == 0 && link.FileSize > 0 {
 				expectedSize = link.FileSize
 			}
-			if expectedSHA1 == "" && strings.TrimSpace(link.SHA1) != "" {
-				expectedSHA1 = strings.ToUpper(strings.TrimSpace(link.SHA1))
+			// 本地摘要不能充当预期值。缺少有效摘要时不请求 CDN，也不改动已有断点。
+			if expectedSHA1 == "" {
+				expectedSHA1, err = normalizeOptionalSHA1(link.SHA1)
+				if err != nil || expectedSHA1 == "" {
+					return &DownloadResult{
+						ExpectedSize:    expectedSize,
+						DownloadedBytes: offset,
+						PartRelPath:     target.PartRelPath,
+						ETag:            etag,
+						ChannelUsed:     channelUsed,
+					}, ErrChecksumUnavailable
+				}
 			}
 
 			// 若刚补齐 expected_sha1，再次预检目标是否已存在完全一致文件。
-			if expectedSHA1 != "" {
-				if skipped, checkErr := d.trySkipAlreadyVerified(ctx, target, expectedSize, expectedSHA1); checkErr != nil {
-					return nil, checkErr
-				} else if skipped != nil {
-					skipped.ChannelUsed = channelUsed
-					return skipped, nil
-				}
+			if skipped, checkErr := d.trySkipAlreadyVerified(ctx, target, expectedSize, expectedSHA1); checkErr != nil {
+				return nil, checkErr
+			} else if skipped != nil {
+				skipped.ChannelUsed = channelUsed
+				return skipped, nil
 			}
 
 			// 若补齐预期大小后发现 .part 已经完整，直接进入全量 SHA-1 校验。
@@ -522,7 +525,7 @@ func (d *Downloader) Download(ctx context.Context, req DownloadRequest) (*Downlo
 		}, fmt.Errorf("%w: got %d bytes, expected %d bytes", ErrSizeMismatch, hashRes.Size, expectedSize)
 	}
 	verifiedSHA1 := strings.ToUpper(strings.TrimSpace(hashRes.FullSHA1))
-	if expectedSHA1 != "" && !strings.EqualFold(verifiedSHA1, expectedSHA1) {
+	if expectedSHA1 == "" || verifiedSHA1 != expectedSHA1 {
 		// 完整 .115deck.part 全量 SHA-1 校验不通过，说明断点文件已损坏不可续传：
 		// 安全清理该 .part（拒绝跟随符号链接）并重置已下载偏移与 ETag，确保后续 ResumeTask 可从 0 重新下载，绝不落盘至最终目标文件。
 		_ = removeIfRegular(target.PartAbsPath)

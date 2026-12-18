@@ -202,7 +202,7 @@ chown -R 10001:10001 /share/Container/115deck/data
 
 1. **按需开启本地落盘**。先创建空目录 `./downloads` 并给运行用户（默认 `10001:10001`）读写权限。在标准或 [QNAP 模板](deploy/qnap-portainer-compose.yaml) 中同时取消 `DECK_DOWNLOAD_DIR: "/downloads"` 与 `:/downloads:rw` 卷的注释。始终保持 `/sources/*:ro`。宿主机和容器内都禁止与 `/data`、`/sources` 或任何同步源重叠、互相嵌套或通过别名指向同一目录。容器无法识别宿主机把同一目录重复绑定到两个不同位置的所有情况。
 2. 执行 `docker compose config -q && docker compose up -d`。在「下载与离线」确认卷已启用且隔离。目标子目录只填相对路径，禁止绝对路径、`..` 与逃逸符号链接。未配置时创建任务返回 `409 download_dir_not_configured`，隔离违规返回 `400 path_isolation_violation`。
-3. 先用一个文件验证。下载先写 `.115deck.part`，从已有字节偏移通过 HTTP Range 续传，原子提交前计算完整文件 SHA-1。若任务和上游都未提供预期摘要，只能记录实际值。需要严格比对时请传入可信的 `--expected-sha1`，不匹配时拒绝落盘。同名异哈希默认跳过并记录冲突，可改为带后缀保留副本。重启后可恢复中断任务。订阅 `download_task` 和 `offline_task` 可接收脱敏通知。
+3. 先用一个文件验证。下载通过 HTTP Range 从 `.115deck.part` 续传，只有完整文件的 SHA-1 与任务或上游提供的预期值一致时才原子提交。无法取得有效摘要时，文件项在请求 CDN 前以 `checksum_unavailable` 失败，保留已有断点。可等上游提供摘要后恢复任务，或带可信的 `--expected-sha1` 新建单文件任务。摘要不匹配时报告 `checksum_mismatch` 并清理损坏断点，重试从零开始。同名异哈希默认跳过并记录冲突，可改为带后缀保留副本。重启后可恢复中断任务。订阅 `download_task` 和 `offline_task` 可接收脱敏通知。
 4. 只使用云端离线下载时无需启用本地卷。一次最多提交 50 条 `magnet:`、`ed2k://`、`http(s)://`、`ftp://` 或 `thunder://` 链接。服务仅在有活跃任务时低频查询远端进度，也可手动同步。
 
 ### 分级 API Key 与同二进制 CLI
@@ -217,10 +217,10 @@ export DECK_SERVER_URL=http://127.0.0.1:8115
 115deck offline list --json
 ```
 
-仅在受信任的自动化进程中换用显式授权的 `operate` 密钥。下列命令会创建任务，先将 `ACCOUNT_ID`、`PICK_CODE` 和 `LINK` 替换为自己的输入。
+仅在受信任的自动化进程中换用显式授权的 `operate` 密钥。下列命令会创建任务，先将 `ACCOUNT_ID`、`PICK_CODE` 和 `LINK` 替换为自己的输入。`EXPECTED_SHA1` 应取自可信的原文件摘要，格式为 40 位十六进制。
 
 ```bash
-115deck download create --account "$ACCOUNT_ID" --source file --pick-code "$PICK_CODE" --file-name sample.txt --dest-subdir restore
+115deck download create --account "$ACCOUNT_ID" --source file --pick-code "$PICK_CODE" --file-name sample.txt --expected-sha1 "$EXPECTED_SHA1" --dest-subdir restore
 115deck offline submit --account "$ACCOUNT_ID" --cid 0 --url "$LINK"
 ```
 

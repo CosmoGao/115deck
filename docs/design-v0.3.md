@@ -260,7 +260,10 @@ sequenceDiagram
     D->>PG: 校验目标路径与 .115deck.part 隔离安全
     D->>FS: 检查已存在 .115deck.part 偏移量 offset
     D->>R: GetDownloadURL(pick_code) [受风控守卫]
-    R-->>D: URL + 内存态 Headers (含绑定 User-Agent) + ExpiresAt
+    R-->>D: URL + 内存态 Headers (含绑定 User-Agent) + ExpiresAt + 可选 SHA-1
+    break 无有效预期 SHA-1
+        D-->>D: 标记 failed (checksum_unavailable)，保留已有断点
+    end
     D->>CDN: GET URL (携带绑定 UA, 若 offset>0 附带 Range/If-Range)
     alt 返回 206 Partial Content
         CDN-->>FS: 经 RateLimitedReader 追加写入 .115deck.part
@@ -280,7 +283,7 @@ sequenceDiagram
     end
 ```
 
-下载器始终计算完整文件的 `verified_sha1`。优先对照任务指定或目录元数据中的 `expected_sha1`，缺失时尝试使用取链接口的 `sha1`。若两者均缺失，仅能记录实际摘要，无法确认和云端内容一致。需要严格比对时，请在单文件任务中显式传入可信摘要。
+预期 SHA-1 优先使用任务指定值、目录或比对元数据，缺失时从取链接口的 `sha1` 补齐。未取得有效摘要时在请求 CDN 前停止，已有断点保持原样。即使断点长度已经达到预期大小，也必须从头计算完整文件的 `verified_sha1` 并与预期摘要匹配，才能提交。摘要不匹配时清理损坏断点，恢复后从零下载。
 
 ### 4.3 三种任务来源与低风控调度
 

@@ -283,7 +283,14 @@
   - 未配置 `DECK_DOWNLOAD_DIR` 时，`storage-status` 返回 `configured=false`、`enabled=false`、`isolated=true`、`mount_status=""`。单看 `isolated` 不能判断是否启用。创建任务返回 `409 download_dir_not_configured`。目录缺失或挂载只读时分别返回 `409 download_dir_unavailable` 或 `409 download_dir_read_only`。
   - `PathGuard` 双向校验目标目录与相对路径，严禁等于、嵌套于或包含 `/sources`、`/data`、`DECK_DATA_DIR` 或 SQLite 中任意已配置 `local_root`，违例返回 `400 path_isolation_violation`；
   - `conflict_policy` 仅允许 `skip_and_record`（默认）或 `rename_with_suffix`，严禁 `overwrite`（返回 `400 invalid_input`）；
-  - 下载先写 `.115deck.part` 并 `fsync`，再对完整文件计算 `verified_sha1`。预期摘要取自任务或上游，若不匹配则拒绝提交并清理损坏断点。两者都缺失时仅记录实际摘要，不能确认与远端一致；数据库与 API 均不持久化宿主机绝对路径或带签名 CDN URL。
+  - 预期 SHA-1 优先取自单文件任务、目录或比对元数据，缺失时从取链接口补齐。下载先写 `.115deck.part` 并 `fsync`，再从头计算整个文件的 `verified_sha1`。只有与预期值匹配才提交。数据库与 API 均不持久化宿主机绝对路径或带签名 CDN URL。
+
+`201` 表示任务已创建。通过 `GET /tasks/{id}/items` 查看异步校验结果。以下两种失败均将文件项标为 `failed`，不生成最终文件。
+
+| `last_error` 前缀 | 断点与恢复方式 |
+| --- | --- |
+| `checksum_unavailable` | 无有效预期摘要，请求 CDN 前停止，保留已有断点，无 `verified_sha1` 和 `completed_at`。上游补齐后可恢复，也可新建指定可信 `expected_sha1` 的单文件任务。 |
+| `checksum_mismatch` | 全文件摘要不匹配，`verified_sha1` 记录实测值，清理损坏断点并归零进度，恢复时从头下载。 |
 
 | 方法与路径 | 权限 | 说明 | 请求体 / 查询参数 | 响应 |
 | --- | --- | --- | --- | --- |
@@ -302,7 +309,7 @@
 
 | `source_type` | 必填字段 | 可选限制 |
 | --- | --- | --- |
-| `file` | `account_id`、`pick_code`、`file_name` | 可指定 `expected_size` 与 `expected_sha1` |
+| `file` | `account_id`、`pick_code`、`file_name` | 可指定 `expected_size` 与 40 位十六进制 `expected_sha1`。无效的非空摘要返回 `400 invalid_input`。 |
 | `dir` | `account_id`、`remote_cid` | `use_cache` 默认开启，优先复用新鲜的目录快照 |
 | `compare_remote_only` | `compare_run_id` | `item_ids` 可选取已完成比对的云端独有项，省略时导入整批 |
 

@@ -192,6 +192,8 @@ CHECKDB
     docker exec "$cid" sh -ec '
       printf "hello " > /downloads/sample.txt.115deck.part
       printf "wrong " > /downloads/corrupt.txt.115deck.part
+      printf "wrong " > /downloads/missing.txt.115deck.part
+      printf "hello " > /downloads/explicit.txt.115deck.part
     '
   fi
   if [[ "$SMOKE_DOWNLOADS" == 1 ]]; then
@@ -202,9 +204,12 @@ CHECKDB
   if [[ "$MODE" == upgrade-v02 ]]; then
     test "$(docker exec "$cid" wget -qO- https://proapi.115.com/audit)" = 0
     cmp "$work/downloads/sample.txt" "$src/sample.txt"
+    cmp "$work/downloads/explicit.txt" "$src/sample.txt"
     test ! -e "$work/downloads/sample.txt.115deck.part"
+    test ! -e "$work/downloads/explicit.txt.115deck.part"
     test ! -e "$work/downloads/corrupt.txt"
-    test ! -e "$work/downloads/corrupt.txt.115deck.part"
+    test ! -e "$work/downloads/missing.txt"
+    printf 'wrong ' | cmp - "$work/downloads/missing.txt.115deck.part"
   fi
   stop_service
   start_service
@@ -491,23 +496,40 @@ def verify_transfers(account_id, read, operate):
     # 只有挂载回环模拟服务的 v0.2 夹具才发起有效上游请求。
     task_id = api(path, "POST", task, operate, 201)["task"]["id"]
 
-    def completed_item(identifier):
+    def finished_item(identifier):
         def finished():
             current = api(f"{path}/{identifier}", key=read)["task"]
             return current["status"] not in ("pending", "running"), current["status"]
 
-        wait_until("Range download", finished)
-        return api(f"{path}/{identifier}/items", key=read)["items"][0]
+        status = wait_until("Range download", finished)
+        row = api(f"{path}/{identifier}/items", key=read)["items"][0]
+        assert status == row["status"], "single-file task and item states differ"
+        if row.get("last_error", "").startswith("checksum_mismatch:"):
+            # 仅在摘要确实不匹配时清除损坏的断点。
+            subprocess.run(["docker", "exec", container, "test", "!", "-e",
+                            "/downloads/" + row["part_rel_path"]], check=True)
+        return row
 
-    item = completed_item(task_id)
+    item = finished_item(task_id)
     assert item["status"] == "completed" and item["downloaded_bytes"] == 14
     assert item["verified_sha1"].lower() == hashlib.sha1(b"hello 115deck\n").hexdigest()
 
     # 两个断点只有前六个字节不同，证明校验包含续传前的旧数据。
     bad_id = api(path, "POST", dict(task, file_name="corrupt.txt"), operate, 201)["task"]["id"]
-    bad = completed_item(bad_id)
+    bad = finished_item(bad_id)
     assert bad["status"] == "failed" and "checksum_mismatch" in bad["last_error"]
     assert bad["downloaded_bytes"] == 0
+
+    # 上游省略摘要时，缺少任务摘要必须失败，显式提供可信值仍可续传。
+    no_digest = dict(task, pick_code="pc-no-sha1", file_name="missing.txt")
+    missing = finished_item(api(path, "POST", no_digest, operate, 201)["task"]["id"])
+    assert missing["status"] == "failed" and missing["last_error"].startswith("checksum_unavailable:")
+    assert missing["downloaded_bytes"] == 6 and not missing.get("completed_at") and not missing.get("verified_sha1")
+    expected = hashlib.sha1(b"hello 115deck\n").hexdigest()
+    explicit = dict(no_digest, file_name="explicit.txt", expected_sha1=expected)
+    supplied = finished_item(api(path, "POST", explicit, operate, 201)["task"]["id"])
+    assert supplied["status"] == "completed" and supplied["verified_sha1"].lower() == expected
+    print(f"[smoke:{mode}] missing SHA-1 blocked, checkpoint preserved, explicit SHA-1 verified OK")
 
     root = "/modules/offline"
     urls = ["https://example.com/a?passkey=private-fixture", "https://example.com/b"]

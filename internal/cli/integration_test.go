@@ -964,6 +964,7 @@ func TestCLIIntegrationAllGroupsAndPermissions(t *testing.T) {
 			"--source", "file",
 			"--pick-code", "pc_slow_pause",
 			"--file-name", "slow.bin",
+			"--expected-sha1", env.fileSHA1,
 			"--dest-subdir", "cli-slow",
 			"--json",
 		)
