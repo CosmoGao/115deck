@@ -1,0 +1,4441 @@
+openapi: 3.1.0
+info:
+  title: 115Deck API
+  version: 0.3.0
+  summary: 115Deck 单容器个人/家庭 NAS 115 网盘统一增值工作台 REST、SSE 与 MCP API 规范
+  description: |
+    115Deck v0.3 完整 HTTP API 规范（Apache-2.0）。
+    核心安全与权限边界：
+    - 三层最小权限矩阵：`public`（公开健康/登录）、`read`（默认只读 API Key / Admin Session，访问 `/api/v1/accounts*` 时擦除 `app_id`）、`operate`（受控触发 API Key / Admin Session）、`admin_session`（仅限管理员 Session Cookie，任何 API Key 均返 `403 admin_session_required`）。
+    - 独立 `/downloads` 路径隔离：下载任务严禁写入 `/sources`、`/data` 或已配置 `local_root`，禁止静默覆盖同名异哈希文件。
+    - 云端零删改红线：全程不暴露任何删除、清空、覆盖或静默重命名 115 云端已有文件的端点。
+    - 115 上游认证失效统一返回 HTTP `409`（`upstream_auth_expired`），严禁返回 `401`。
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+servers:
+  - url: http://127.0.0.1:8115
+    description: 默认本地单容器监听地址
+tags:
+  - name: Health
+    description: 服务健康检查
+  - name: Auth
+    description: 管理员初始化、登录与会话管理
+  - name: System
+    description: 能力发现、实时事件流、全局设置与脱敏诊断导出
+  - name: APIKeys
+    description: 分级 API Key（read / operate）生命周期管理（仅管理员 Session）
+  - name: MCP
+    description: 纯 Go Streamable HTTP MCP JSON-RPC 2.0 端点
+  - name: Accounts
+    description: 115 双模账号管理与远端目录浏览
+  - name: Sync
+    description: 单向增量同步模块（只增不删、源盘 :ro 零写入）
+  - name: Notify
+    description: 飞书与通用 Webhook 脱敏告警通知模块
+  - name: Insights
+    description: 零流量云端目录树快照、离线比对、命名体检、空间查重与定时巡检模块
+  - name: Download
+    description: 独立 /downloads 隔离卷 SHA-1 校验断点续传补全下载模块
+  - name: Offline
+    description: 115 离线下载与转存编排模块（严格云端零删改）
+
+paths:
+  /api/v1/health:
+    get:
+      tags: [Health]
+      summary: 服务健康检查
+      operationId: getHealth
+      x-required-scope: public
+      security: []
+      responses:
+        '200':
+          description: 服务与 SQLite WAL / flock 状态正常
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+        '503':
+          description: 数据库不可用或降级
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+
+  /api/v1/auth/status:
+    get:
+      tags: [Auth]
+      summary: 查询管理员初始化状态与当前会话态
+      operationId: getAuthStatus
+      x-required-scope: public
+      security: []
+      responses:
+        '200':
+          description: 初始化与登录状态
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthStatusResponse'
+
+  /api/v1/auth/setup:
+    post:
+      tags: [Auth]
+      summary: 首次初始化管理员账号并签发会话 Cookie
+      operationId: setupAdmin
+      x-required-scope: public
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CredentialsRequest'
+      responses:
+        '201':
+          description: 初始化成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /api/v1/auth/login:
+    post:
+      tags: [Auth]
+      summary: 管理员登录并签发 Session Cookie
+      operationId: loginAdmin
+      x-required-scope: public
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CredentialsRequest'
+      responses:
+        '200':
+          description: 登录成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /api/v1/auth/logout:
+    post:
+      tags: [Auth]
+      summary: 注销当前管理员会话
+      operationId: logoutAdmin
+      x-required-scope: admin_session
+      security:
+        - sessionCookie: []
+      responses:
+        '200':
+          description: 注销成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OkResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenAdmin'
+
+  /api/v1/auth/me:
+    get:
+      tags: [Auth]
+      summary: 获取当前已登录管理员信息
+      operationId: getCurrentAdmin
+      x-required-scope: admin_session
+      security:
+        - sessionCookie: []
+      responses:
+        '200':
+          description: 当前管理员信息
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenAdmin'
+
+  /api/v1/capabilities:
+    get:
+      tags: [System]
+      summary: 查询已注册模块、能力集、调用方权限范围与下载隔离态
+      operationId: getCapabilities
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      responses:
+        '200':
+          description: 平台能力与调用方认证上下文摘要
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CapabilitiesResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/events:
+    get:
+      tags: [System]
+      summary: 订阅 SSE 实时事件流
+      operationId: streamEvents
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      responses:
+        '200':
+          description: text/event-stream 持久事件流
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/settings:
+    get:
+      tags: [System]
+      summary: 读取全局风控默认阈值与系统设置
+      operationId: getSettings
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      responses:
+        '200':
+          description: 当前全局设置
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SettingsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    put:
+      tags: [System]
+      summary: 更新全局风控阈值与界面主题偏好（仅管理员 Session）
+      operationId: putSettings
+      x-required-scope: admin_session
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateSettingsRequest'
+      responses:
+        '200':
+          description: 更新后的全局设置
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SettingsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenAdmin'
+    patch:
+      tags: [System]
+      summary: 局部更新全局风控阈值与界面主题偏好（仅管理员 Session）
+      operationId: patchSettings
+      x-required-scope: admin_session
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateSettingsRequest'
+      responses:
+        '200':
+          description: 更新后的全局设置
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SettingsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenAdmin'
+
+  /api/v1/settings/password:
+    post:
+      tags: [System]
+      summary: 修改管理员密码并吊销其他活跃会话（仅管理员 Session）
+      operationId: changeAdminPassword
+      x-required-scope: admin_session
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChangePasswordRequest'
+      responses:
+        '200':
+          description: 修改成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OkResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenAdmin'
+
+  /api/v1/diagnostics/export:
+    get:
+      tags: [System]
+      summary: 导出严格脱敏的系统诊断 JSON 快照
+      operationId: exportDiagnostics
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      responses:
+        '200':
+          description: 脱敏诊断附件（不含凭据、key_hash、签名直链或宿主机路径）
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/api-keys:
+    get:
+      tags: [APIKeys]
+      summary: 列举分级 API Key 元数据（仅管理员 Session，不含 key_hash 或明文）
+      operationId: listAPIKeys
+      x-required-scope: admin_session
+      security:
+        - sessionCookie: []
+      responses:
+        '200':
+          description: API Key 元数据列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/APIKeyView'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenAdmin'
+    post:
+      tags: [APIKeys]
+      summary: 创建分级 API Key 并一次性返回明文密钥（仅管理员 Session）
+      operationId: createAPIKey
+      x-required-scope: admin_session
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateAPIKeyRequest'
+      responses:
+        '201':
+          description: 创建成功（明文 secret_key 仅本次展示）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateAPIKeyResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenAdmin'
+
+  /api/v1/api-keys/{id}/revoke:
+    post:
+      tags: [APIKeys]
+      summary: 立即吊销指定 API Key（仅管理员 Session，幂等）
+      operationId: revokeAPIKey
+      x-required-scope: admin_session
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: 吊销后的元数据视图
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  api_key:
+                    $ref: '#/components/schemas/APIKeyView'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenAdmin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/api-keys/{id}:
+    delete:
+      tags: [APIKeys]
+      summary: 永久删除指定 API Key 记录（仅管理员 Session）
+      operationId: deleteAPIKey
+      x-required-scope: admin_session
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: 删除成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OkResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenAdmin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/mcp:
+    post:
+      tags: [MCP]
+      summary: Streamable HTTP MCP JSON-RPC 2.0 端点（默认只读，写工具需 operate 二次校验）
+      operationId: handleMCP
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MCPJsonRpcRequest'
+      responses:
+        '200':
+          description: JSON-RPC 2.0 响应消息
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPJsonRpcResponse'
+        '202':
+          description: 通知类消息（如 notifications/initialized）已接收，无响应体
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenScope'
+
+  /api/v1/accounts:
+    get:
+      tags: [Accounts]
+      summary: 列举 115 账号摘要（API Key 调用自动擦除 app_id）
+      operationId: listAccounts
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      responses:
+        '200':
+          description: 账号列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AccountView'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Accounts]
+      summary: 新建 115 账号配置（仅管理员 Session）
+      operationId: createAccount
+      x-required-scope: admin_session
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateAccountRequest'
+      responses:
+        '201':
+          description: 创建成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenAdmin'
+
+  /api/v1/accounts/{id}:
+    get:
+      tags: [Accounts]
+      summary: 获取单账号详情（API Key 调用自动擦除 app_id）
+      operationId: getAccount
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: 账号详情
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [Accounts]
+      summary: 更新 115 账号配置（仅管理员 Session）
+      operationId: putAccount
+      x-required-scope: admin_session
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateAccountRequest'
+      responses:
+        '200':
+          description: 更新成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenAdmin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      tags: [Accounts]
+      summary: 局部更新 115 账号配置（仅管理员 Session）
+      operationId: patchAccount
+      x-required-scope: admin_session
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateAccountRequest'
+      responses:
+        '200':
+          description: 更新成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenAdmin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Accounts]
+      summary: 删除 115 账号及本地加密凭据备份（仅管理员 Session）
+      operationId: deleteAccount
+      x-required-scope: admin_session
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: 删除成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OkResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenAdmin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/accounts/{id}/routing:
+    put:
+      tags: [Accounts]
+      summary: 更新双模路由策略与 Cookie 降级开关（仅管理员 Session）
+      operationId: updateAccountRouting
+      x-required-scope: admin_session
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateRoutingRequest'
+      responses:
+        '200':
+          description: 更新成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountEnvelope'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenAdmin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/accounts/{id}/openapi/qr/start:
+    post:
+      tags: [Accounts]
+      summary: 发起 115 OpenAPI PKCE 扫码会话（仅管理员 Session）
+      operationId: startOpenAPIQR
+      x-required-scope: admin_session
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                app_id:
+                  type: string
+      responses:
+        '200':
+          description: PKCE 扫码会话
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenAdmin'
+
+  /api/v1/accounts/{id}/openapi/qr/status:
+    get:
+      tags: [Accounts]
+      summary: 轮询 OpenAPI PKCE 扫码授权状态（仅管理员 Session）
+      operationId: pollOpenAPIQR
+      x-required-scope: admin_session
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - name: session_id
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 扫码轮询结果
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenAdmin'
+
+  /api/v1/accounts/{id}/openapi/qr:
+    delete:
+      tags: [Accounts]
+      summary: 取消 OpenAPI PKCE 扫码会话并擦除内存验证码（仅管理员 Session）
+      operationId: cancelOpenAPIQR
+      x-required-scope: admin_session
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - name: session_id
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 已取消
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OkResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenAdmin'
+
+  /api/v1/accounts/{id}/cookie/qr/start:
+    post:
+      tags: [Accounts]
+      summary: 发起独立端扫码 Cookie 登录会话（仅管理员 Session）
+      operationId: startCookieQR
+      x-required-scope: admin_session
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                client_channel:
+                  type: string
+                  enum: [alipaymini, wechatmini, tv, qandroid]
+      responses:
+        '200':
+          description: 独立端扫码会话
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenAdmin'
+
+  /api/v1/accounts/{id}/cookie/qr/status:
+    get:
+      tags: [Accounts]
+      summary: 轮询独立端扫码登录状态（仅管理员 Session）
+      operationId: pollCookieQR
+      x-required-scope: admin_session
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - name: session_id
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 独立端扫码轮询结果
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenAdmin'
+
+  /api/v1/accounts/{id}/cookie/import:
+    post:
+      tags: [Accounts]
+      summary: 应急导入原始独立端 Cookie（仅管理员 Session）
+      operationId: importCookie
+      x-required-scope: admin_session
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [cookie]
+              properties:
+                cookie:
+                  type: string
+                client_channel:
+                  type: string
+      responses:
+        '200':
+          description: 导入成功
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenAdmin'
+
+  /api/v1/accounts/{id}/probe:
+    post:
+      tags: [Accounts]
+      summary: 手动探活账号并刷新空间配额（需 operate 权限，API Key 返回擦除 app_id）
+      operationId: probeAccount
+      x-required-scope: operate
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: 探活结果
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/v1/accounts/{id}/resume-risk:
+    post:
+      tags: [Accounts]
+      summary: 人工解除单账号风控熔断状态（仅管理员 Session）
+      operationId: resumeAccountRisk
+      x-required-scope: admin_session
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: 已解除风控
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountEnvelope'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenAdmin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/accounts/{id}/dirs:
+    get:
+      tags: [Accounts]
+      summary: 只读列举 115 远端目录或文件条目
+      operationId: listAccountDirs
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - name: cid
+          in: query
+          schema:
+            type: string
+            default: '0'
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            default: 0
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 200
+        - name: only_dirs
+          in: query
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: 远端目录列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DirListing'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/v1/modules/notify/channels:
+    get:
+      tags: [Notify]
+      summary: 列举脱敏通知渠道配置
+      operationId: listNotifyChannels
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      responses:
+        '200':
+          description: 通知渠道列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/NotifyChannelView'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Notify]
+      summary: 新增通知渠道（仅管理员 Session）
+      operationId: createNotifyChannel
+      x-required-scope: admin_session
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateNotifyChannelRequest'
+      responses:
+        '201':
+          description: 创建成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  channel:
+                    $ref: '#/components/schemas/NotifyChannelView'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenAdmin'
+
+  /api/v1/modules/notify/channels/{id}:
+    get:
+      tags: [Notify]
+      summary: 获取单个脱敏通知渠道详情
+      operationId: getNotifyChannel
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: 通知渠道详情
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  channel:
+                    $ref: '#/components/schemas/NotifyChannelView'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [Notify]
+      summary: 更新通知渠道（仅管理员 Session）
+      operationId: putNotifyChannel
+      x-required-scope: admin_session
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateNotifyChannelRequest'
+      responses:
+        '200':
+          description: 更新成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  channel:
+                    $ref: '#/components/schemas/NotifyChannelView'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenAdmin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      tags: [Notify]
+      summary: 局部更新通知渠道（仅管理员 Session）
+      operationId: patchNotifyChannel
+      x-required-scope: admin_session
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateNotifyChannelRequest'
+      responses:
+        '200':
+          description: 更新成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  channel:
+                    $ref: '#/components/schemas/NotifyChannelView'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenAdmin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Notify]
+      summary: 删除通知渠道（仅管理员 Session）
+      operationId: deleteNotifyChannel
+      x-required-scope: admin_session
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: 删除成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OkResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenAdmin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/modules/notify/channels/{id}/test:
+    post:
+      tags: [Notify]
+      summary: 发送脱敏测试告警（仅管理员 Session）
+      operationId: testNotifyChannel
+      x-required-scope: admin_session
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: 测试投递结果
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenAdmin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/modules/sync/summary:
+    get:
+      tags: [Sync]
+      summary: 获取单向增量同步汇总指标
+      operationId: getSyncSummary
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      responses:
+        '200':
+          description: 同步总览统计
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncSummary'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/modules/sync/exclude-defaults:
+    get:
+      tags: [Sync]
+      summary: 获取内置默认排除目录与文件模板
+      operationId: getSyncExcludeDefaults
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      responses:
+        '200':
+          description: 默认排除规则
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/modules/sync/probe-source:
+    get:
+      tags: [Sync]
+      summary: 只读探测本地源目录挂载状态（GET）
+      operationId: probeSyncSourceGet
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - name: path
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 只读挂载检测结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MountCheckResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Sync]
+      summary: 只读探测本地源目录挂载状态（POST，需 operate 权限）
+      operationId: probeSyncSourcePost
+      x-required-scope: operate
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [path]
+              properties:
+                path:
+                  type: string
+      responses:
+        '200':
+          description: 只读挂载检测结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MountCheckResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenScope'
+
+  /api/v1/modules/sync/jobs:
+    get:
+      tags: [Sync]
+      summary: 列举同步任务
+      operationId: listSyncJobs
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      responses:
+        '200':
+          description: 同步任务列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/SyncJobView'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Sync]
+      summary: 创建单向增量同步任务（仅允许 skip_and_record，需 operate 权限）
+      operationId: createSyncJob
+      x-required-scope: operate
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateSyncJobRequest'
+      responses:
+        '201':
+          description: 创建成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  job:
+                    $ref: '#/components/schemas/SyncJobView'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenScope'
+
+  /api/v1/modules/sync/jobs/{id}:
+    get:
+      tags: [Sync]
+      summary: 获取同步任务详情与默认排除规则
+      operationId: getSyncJob
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: 同步任务详情
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [Sync]
+      summary: 更新同步任务配置（需 operate 权限）
+      operationId: putSyncJob
+      x-required-scope: operate
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateSyncJobRequest'
+      responses:
+        '200':
+          description: 更新成功
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      tags: [Sync]
+      summary: 局部更新同步任务配置（需 operate 权限）
+      operationId: patchSyncJob
+      x-required-scope: operate
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateSyncJobRequest'
+      responses:
+        '200':
+          description: 更新成功
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Sync]
+      summary: 删除本地同步任务配置（不删除云端文件，需 operate 权限）
+      operationId: deleteSyncJob
+      x-required-scope: operate
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: 删除成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OkResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/modules/sync/jobs/{id}/run:
+    post:
+      tags: [Sync]
+      summary: 手动异步触发同步批次（需 operate 权限）
+      operationId: triggerSyncJob
+      x-required-scope: operate
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '202':
+          description: 批次已受理启动
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  run:
+                    $ref: '#/components/schemas/SyncRun'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /api/v1/modules/sync/jobs/{id}/pause:
+    post:
+      tags: [Sync]
+      summary: 暂停运行中的同步批次（需 operate 权限）
+      operationId: pauseSyncJob
+      x-required-scope: operate
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: 正在暂停
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenScope'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /api/v1/modules/sync/jobs/{id}/cancel:
+    post:
+      tags: [Sync]
+      summary: 取消运行中的同步批次（需 operate 权限）
+      operationId: cancelSyncJob
+      x-required-scope: operate
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: 正在取消
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenScope'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /api/v1/modules/sync/jobs/{id}/files:
+    get:
+      tags: [Sync]
+      summary: 分页查询指定任务的文件索引与待传队列
+      operationId: listSyncJobFiles
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - name: state
+          in: query
+          schema:
+            type: string
+        - name: search
+          in: query
+          schema:
+            type: string
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 文件索引分页列表
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/modules/sync/runs:
+    get:
+      tags: [Sync]
+      summary: 分页查询同步执行批次历史
+      operationId: listSyncRuns
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - name: job_id
+          in: query
+          schema:
+            type: string
+        - name: status
+          in: query
+          schema:
+            type: string
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 批次分页列表
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/modules/sync/runs/{id}:
+    get:
+      tags: [Sync]
+      summary: 获取单个同步批次详情
+      operationId: getSyncRun
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: 批次详情
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  run:
+                    $ref: '#/components/schemas/SyncRun'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/modules/sync/files:
+    get:
+      tags: [Sync]
+      summary: 跨任务分页查询本地文件索引与待传队列
+      operationId: listSyncFiles
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - name: job_id
+          in: query
+          schema:
+            type: string
+        - name: state
+          in: query
+          schema:
+            type: string
+        - name: search
+          in: query
+          schema:
+            type: string
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 文件索引分页列表
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/modules/sync/issues:
+    get:
+      tags: [Sync]
+      summary: 分页查询同名冲突与命名阻断项
+      operationId: listSyncIssues
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - name: job_id
+          in: query
+          schema:
+            type: string
+        - name: type
+          in: query
+          schema:
+            type: string
+            enum: [conflict, naming_blocked, all]
+        - name: include_acknowledged
+          in: query
+          schema:
+            type: boolean
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 冲突与命名异常分页列表
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/modules/sync/issues/{id}/acknowledge:
+    post:
+      tags: [Sync]
+      summary: 非破坏性标记同步问题已知晓（需 operate 权限）
+      operationId: acknowledgeSyncIssue
+      x-required-scope: operate
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: 已标记已知晓
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/modules/insights/summary:
+    get:
+      tags: [Insights]
+      summary: 获取盘库与治理总览摘要
+      operationId: getInsightsSummary
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - name: account_id
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 盘库摘要
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InsightsSummary'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/modules/insights/snapshots:
+    get:
+      tags: [Insights]
+      summary: 查询云端元数据快照历史
+      operationId: listInsightsSnapshots
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - name: account_id
+          in: query
+          schema:
+            type: string
+        - name: root_cid
+          in: query
+          schema:
+            type: string
+        - name: status
+          in: query
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+        - name: offset
+          in: query
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: 快照历史列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/TreeSnapshot'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Insights]
+      summary: 异步启动云端元数据快照扫描（需 operate 权限）
+      operationId: startInsightsSnapshot
+      x-required-scope: operate
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StartSnapshotRequest'
+      responses:
+        '202':
+          description: 快照任务已受理启动
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  snapshot:
+                    $ref: '#/components/schemas/TreeSnapshot'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenScope'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/v1/modules/insights/snapshots/{id}:
+    get:
+      tags: [Insights]
+      summary: 获取单个云端快照详情
+      operationId: getInsightsSnapshot
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: 快照详情
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  snapshot:
+                    $ref: '#/components/schemas/TreeSnapshot'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/modules/insights/snapshots/{id}/resume:
+    post:
+      tags: [Insights]
+      summary: 断点续扫中断或暂停的云端快照（需 operate 权限）
+      operationId: resumeInsightsSnapshot
+      x-required-scope: operate
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '202':
+          description: 续扫已启动
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  snapshot:
+                    $ref: '#/components/schemas/TreeSnapshot'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/v1/modules/insights/snapshots/{id}/cancel:
+    post:
+      tags: [Insights]
+      summary: 取消运行中的云端快照并保留断点队列（需 operate 权限）
+      operationId: cancelInsightsSnapshot
+      x-required-scope: operate
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: 快照已取消
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  snapshot:
+                    $ref: '#/components/schemas/TreeSnapshot'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /api/v1/modules/insights/compares:
+    get:
+      tags: [Insights]
+      summary: 查询离线比对历史批次
+      operationId: listInsightsCompares
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - name: account_id
+          in: query
+          schema:
+            type: string
+        - name: status
+          in: query
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+        - name: offset
+          in: query
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: 比对批次列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/CompareRun'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Insights]
+      summary: 异步启动本地与云端零流量离线比对（需 operate 权限）
+      operationId: startInsightsCompare
+      x-required-scope: operate
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StartCompareRequest'
+      responses:
+        '202':
+          description: 比对已启动
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  run:
+                    $ref: '#/components/schemas/CompareRun'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenScope'
+
+  /api/v1/modules/insights/compares/{id}:
+    get:
+      tags: [Insights]
+      summary: 获取单个离线比对批次详情
+      operationId: getInsightsCompare
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: 比对批次详情
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  run:
+                    $ref: '#/components/schemas/CompareRun'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/modules/insights/compares/{id}/items:
+    get:
+      tags: [Insights]
+      summary: 分页筛选五分类离线比对明细
+      operationId: listInsightsCompareItems
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - name: category
+          in: query
+          schema:
+            type: string
+            enum: [matched, local_only, remote_only, conflict_sha1, moved_or_renamed]
+        - name: search
+          in: query
+          schema:
+            type: string
+        - name: min_size
+          in: query
+          schema:
+            type: integer
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 比对明细分页
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/modules/insights/compares/{id}/export:
+    get:
+      tags: [Insights]
+      summary: 导出脱敏离线比对报告（JSON / CSV）
+      operationId: exportInsightsCompare
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - name: format
+          in: query
+          schema:
+            type: string
+            enum: [json, csv]
+            default: json
+        - name: category
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 脱敏比对报告附件
+          content:
+            application/json:
+              schema:
+                type: object
+            text/csv:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/modules/insights/compares/{id}/cancel:
+    post:
+      tags: [Insights]
+      summary: 取消运行中的离线比对批次（需 operate 权限）
+      operationId: cancelInsightsCompare
+      x-required-scope: operate
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: 已取消
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  run:
+                    $ref: '#/components/schemas/CompareRun'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /api/v1/modules/insights/naming/audits:
+    get:
+      tags: [Insights]
+      summary: 查询命名兼容性深度体检批次历史
+      operationId: listNamingAudits
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - name: account_id
+          in: query
+          schema:
+            type: string
+        - name: source_type
+          in: query
+          schema:
+            type: string
+            enum: [local, remote_snapshot]
+        - name: status
+          in: query
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+        - name: offset
+          in: query
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: 命名体检批次列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/NamingAuditRun'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Insights]
+      summary: 异步启动本地或云端快照命名兼容性深度体检（需 operate 权限）
+      operationId: startNamingAudit
+      x-required-scope: operate
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StartNamingAuditRequest'
+      responses:
+        '202':
+          description: 命名体检已启动
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  run:
+                    $ref: '#/components/schemas/NamingAuditRun'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenScope'
+
+  /api/v1/modules/insights/naming/audits/{id}:
+    get:
+      tags: [Insights]
+      summary: 获取单个命名体检批次详情
+      operationId: getNamingAudit
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: 命名体检详情
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  run:
+                    $ref: '#/components/schemas/NamingAuditRun'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/modules/insights/naming/audits/{id}/items:
+    get:
+      tags: [Insights]
+      summary: 分页筛选命名体检异常明细
+      operationId: listNamingAuditItems
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - name: severity
+          in: query
+          schema:
+            type: string
+            enum: [error, warning]
+        - name: rule_code
+          in: query
+          schema:
+            type: string
+        - name: fixable
+          in: query
+          schema:
+            type: boolean
+        - name: search
+          in: query
+          schema:
+            type: string
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 命名体检明细分页
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/modules/insights/naming/audits/{id}/fix-script:
+    get:
+      tags: [Insights]
+      summary: 预览或下载本地安全 POSIX 命名修复脚本（仅限 source_type=local）
+      operationId: getNamingFixScript
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - name: preview
+          in: query
+          schema:
+            type: boolean
+      responses:
+        '200':
+          description: 修复脚本预览 JSON 或 .sh 附件
+          content:
+            application/json:
+              schema:
+                type: object
+            text/x-shellscript:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/modules/insights/storage/overview:
+    get:
+      tags: [Insights]
+      summary: 纯离线只读查询云端空间与 SHA-1 查重总览
+      operationId: getStorageOverview
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - name: account_id
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: root_cid
+          in: query
+          schema:
+            type: string
+            default: '0'
+        - name: min_duplicate_size
+          in: query
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: 空间总览
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/modules/insights/storage/duplicates:
+    get:
+      tags: [Insights]
+      summary: 纯离线只读分页查询 SHA-1 重复文件分组
+      operationId: listStorageDuplicates
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - name: account_id
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: root_cid
+          in: query
+          schema:
+            type: string
+        - name: search
+          in: query
+          schema:
+            type: string
+        - name: min_size
+          in: query
+          schema:
+            type: integer
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 重复文件分组分页
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/modules/insights/storage/top-dirs:
+    get:
+      tags: [Insights]
+      summary: 纯离线只读查询目录容量 Top-N 并支持下钻
+      operationId: getStorageTopDirs
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - name: account_id
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: root_cid
+          in: query
+          schema:
+            type: string
+        - name: parent_cid
+          in: query
+          schema:
+            type: string
+        - name: max_depth
+          in: query
+          schema:
+            type: integer
+        - name: limit
+          in: query
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: 目录容量统计
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/modules/insights/storage/types:
+    get:
+      tags: [Insights]
+      summary: 纯离线只读查询 7 大文件类别与扩展名容量占比
+      operationId: getStorageTypes
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - name: account_id
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: root_cid
+          in: query
+          schema:
+            type: string
+        - name: ext_limit
+          in: query
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: 类别与扩展名分布
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/modules/insights/storage/temperature:
+    get:
+      tags: [Insights]
+      summary: 纯离线只读查询 6 档文件修改时间冷热分布
+      operationId: getStorageTemperature
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - name: account_id
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: root_cid
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 冷热分布统计
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/modules/insights/patrols:
+    get:
+      tags: [Insights]
+      summary: 列举定时盘库巡检计划
+      operationId: listInsightsPatrols
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - name: account_id
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 巡检计划列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/PatrolScheduleView'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Insights]
+      summary: 创建定时盘库巡检计划（需 operate 权限）
+      operationId: createInsightsPatrol
+      x-required-scope: operate
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreatePatrolRequest'
+      responses:
+        '201':
+          description: 创建成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  patrol:
+                    $ref: '#/components/schemas/PatrolScheduleView'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenScope'
+
+  /api/v1/modules/insights/patrols/runs:
+    get:
+      tags: [Insights]
+      summary: 分页查询定时巡检执行历史
+      operationId: listInsightsPatrolRuns
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - name: schedule_id
+          in: query
+          schema:
+            type: string
+        - name: account_id
+          in: query
+          schema:
+            type: string
+        - name: status
+          in: query
+          schema:
+            type: string
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 巡检执行记录分页
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/modules/insights/patrols/{id}:
+    get:
+      tags: [Insights]
+      summary: 获取单个定时巡检计划详情
+      operationId: getInsightsPatrol
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: 巡检计划详情
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  patrol:
+                    $ref: '#/components/schemas/PatrolScheduleView'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    put:
+      tags: [Insights]
+      summary: 更新定时巡检计划并热重载 Cron（需 operate 权限）
+      operationId: putInsightsPatrol
+      x-required-scope: operate
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdatePatrolRequest'
+      responses:
+        '200':
+          description: 更新成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  patrol:
+                    $ref: '#/components/schemas/PatrolScheduleView'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      tags: [Insights]
+      summary: 局部更新定时巡检计划并热重载 Cron（需 operate 权限）
+      operationId: patchInsightsPatrol
+      x-required-scope: operate
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdatePatrolRequest'
+      responses:
+        '200':
+          description: 更新成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  patrol:
+                    $ref: '#/components/schemas/PatrolScheduleView'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Insights]
+      summary: 注销并删除定时巡检计划（需 operate 权限）
+      operationId: deleteInsightsPatrol
+      x-required-scope: operate
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: 删除成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OkResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/modules/insights/patrols/{id}/run:
+    post:
+      tags: [Insights]
+      summary: 手动异步触发定时巡检五步流水线（需 operate 权限）
+      operationId: runInsightsPatrol
+      x-required-scope: operate
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '202':
+          description: 巡检已启动
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  run:
+                    $ref: '#/components/schemas/PatrolRun'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/v1/modules/download/summary:
+    get:
+      tags: [Download]
+      summary: 获取校验补全下载聚合摘要与隔离卷状态
+      operationId: getDownloadSummary
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - name: account_id
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 下载摘要
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DownloadSummary'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/modules/download/storage-status:
+    get:
+      tags: [Download]
+      summary: 查询独立 /downloads 卷配置、挂载与物理隔离诊断状态
+      operationId: getDownloadStorageStatus
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      responses:
+        '200':
+          description: 下载卷隔离态（绝不泄露宿主机路径）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DownloadStorageStatus'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/modules/download/tasks:
+    get:
+      tags: [Download]
+      summary: 分页列举校验补全下载任务
+      operationId: listDownloadTasks
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - name: account_id
+          in: query
+          schema:
+            type: string
+        - name: status
+          in: query
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+        - name: offset
+          in: query
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: 下载任务列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/DownloadTask'
+                  total:
+                    type: integer
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Download]
+      summary: 创建校验补全下载任务（受 /downloads 路径隔离约束，严禁覆盖，需 operate 权限）
+      operationId: createDownloadTask
+      x-required-scope: operate
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateDownloadTaskRequest'
+      responses:
+        '201':
+          description: 任务已创建并进入低风控队列
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  task:
+                    $ref: '#/components/schemas/DownloadTask'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenScope'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/v1/modules/download/tasks/{id}:
+    get:
+      tags: [Download]
+      summary: 获取单个补全下载任务详情
+      operationId: getDownloadTask
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: 任务详情
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  task:
+                    $ref: '#/components/schemas/DownloadTask'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Download]
+      summary: 删除非运行态本地下载任务记录（可选清理 .115deck.part，不删已落盘或云端文件，需 operate 权限）
+      operationId: deleteDownloadTask
+      x-required-scope: operate
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - name: cleanup_part
+          in: query
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: 删除结果
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  local_only:
+                    type: boolean
+                  cleaned_part_files:
+                    type: integer
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /api/v1/modules/download/tasks/{id}/items:
+    get:
+      tags: [Download]
+      summary: 分页查询单下载任务的文件断点与 SHA-1 校验明细
+      operationId: listDownloadTaskItems
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - name: status
+          in: query
+          schema:
+            type: string
+        - name: search
+          in: query
+          schema:
+            type: string
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 文件下载明细分页
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/DownloadItem'
+                  total:
+                    type: integer
+                  page:
+                    type: integer
+                  page_size:
+                    type: integer
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/modules/download/tasks/{id}/pause:
+    post:
+      tags: [Download]
+      summary: 暂停运行中的补全下载任务并保留 .115deck.part 断点（需 operate 权限）
+      operationId: pauseDownloadTask
+      x-required-scope: operate
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: 任务已暂停
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  task:
+                    $ref: '#/components/schemas/DownloadTask'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /api/v1/modules/download/tasks/{id}/resume:
+    post:
+      tags: [Download]
+      summary: 从断点恢复暂停、中断或失败的补全下载任务（需 operate 权限）
+      operationId: resumeDownloadTask
+      x-required-scope: operate
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: 任务已恢复
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  task:
+                    $ref: '#/components/schemas/DownloadTask'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /api/v1/modules/download/tasks/{id}/cancel:
+    post:
+      tags: [Download]
+      summary: 取消补全下载任务（需 operate 权限）
+      operationId: cancelDownloadTask
+      x-required-scope: operate
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: 任务已取消
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  task:
+                    $ref: '#/components/schemas/DownloadTask'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /api/v1/modules/offline/summary:
+    get:
+      tags: [Offline]
+      summary: 获取离线下载编排汇总统计
+      operationId: getOfflineSummary
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - name: account_id
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 离线任务统计
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OfflineSummary'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/v1/modules/offline/quota:
+    get:
+      tags: [Offline]
+      summary: 只读查询指定 115 账号离线下载配额
+      operationId: getOfflineQuota
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - name: account_id
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 离线配额信息
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OfflineQuota'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/v1/modules/offline/tasks:
+    get:
+      tags: [Offline]
+      summary: 分页查询本地离线下载编排历史（来源 URL 已脱敏）
+      operationId: listOfflineTasks
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - name: account_id
+          in: query
+          schema:
+            type: string
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [submitted, pending, downloading, completed, failed, unknown]
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 本地离线任务分页
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/OfflineTask'
+                  total:
+                    type: integer
+                  page:
+                    type: integer
+                  page_size:
+                    type: integer
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [Offline]
+      summary: 批量提交 115 离线下载/转存任务（仅新增，严禁云端删改，需 operate 权限）
+      operationId: submitOfflineTasks
+      x-required-scope: operate
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubmitOfflineTasksRequest'
+      responses:
+        '201':
+          description: 批量提交摘要
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubmitOfflineTasksResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenScope'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/v1/modules/offline/tasks/{id}:
+    get:
+      tags: [Offline]
+      summary: 获取单条本地离线编排记录详情
+      operationId: getOfflineTask
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: 本地离线记录详情
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  task:
+                    $ref: '#/components/schemas/OfflineTask'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Offline]
+      summary: 仅删除本地 SQLite 离线编排记录（绝不删除 115 云端任务或文件，需 operate 权限）
+      operationId: deleteLocalOfflineTask
+      x-required-scope: operate
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: 已仅删除本地记录
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  local_only:
+                    type: boolean
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenScope'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/modules/offline/remote-tasks:
+    get:
+      tags: [Offline]
+      summary: 只读分页查询 115 远端实时离线任务列表
+      operationId: listRemoteOfflineTasks
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - name: account_id
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: page
+          in: query
+          schema:
+            type: integer
+            default: 1
+      responses:
+        '200':
+          description: 远端离线任务只读列表
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OfflineRemoteTaskList'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/v1/modules/offline/sync-remote:
+    post:
+      tags: [Offline]
+      summary: 手动触发单账号远端离线状态对账同步（需 operate 权限）
+      operationId: syncRemoteOfflineTasks
+      x-required-scope: operate
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                account_id:
+                  type: string
+      parameters:
+        - name: account_id
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 远端对账结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OfflineSyncResult'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenScope'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: deck_session
+      description: 管理员浏览器会话 Cookie（HttpOnly + SameSite=Lax），拥有全量权限（含高敏管理端点）。
+    bearerApiKey:
+      type: http
+      scheme: bearer
+      bearerFormat: dk_live_*
+      description: 分级最小权限 API Key（`read` 默认只读，`operate` 显式授权受控触发）；绝不可访问管理员 Session 独占端点。
+
+  parameters:
+    ResourceID:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+    Page:
+      name: page
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    PageSize:
+      name: page_size
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 200
+        default: 50
+
+  responses:
+    BadRequest:
+      description: 请求格式或业务参数非法
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Unauthorized:
+      description: 缺失或无效的会话 Cookie / Bearer API Key
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    ForbiddenScope:
+      description: API Key 权限不足（code = insufficient_scope）
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    ForbiddenAdmin:
+      description: 高敏管理操作仅限管理员 Session（code = admin_session_required）
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    NotFound:
+      description: 资源不存在
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Conflict:
+      description: 资源状态冲突或 115 上游认证失效（upstream_auth_expired）
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    RateLimited:
+      description: 单账号风控熔断或上游限流（risk_circuit_open / upstream_rate_limited）
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+
+    OkResponse:
+      type: object
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+
+    HealthResponse:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        version:
+          type: string
+        commit:
+          type: string
+        build_date:
+          type: string
+        go_version:
+          type: string
+        db:
+          type: object
+          properties:
+            status:
+              type: string
+            journal_mode:
+              type: string
+            foreign_keys:
+              type: boolean
+            synchronous:
+              type: integer
+            schema_version:
+              type: integer
+        lock:
+          type: object
+          properties:
+            held:
+              type: boolean
+            status:
+              type: string
+
+    CredentialsRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+        password:
+          type: string
+
+    User:
+      type: object
+      properties:
+        id:
+          type: string
+        username:
+          type: string
+
+    UserEnvelope:
+      type: object
+      properties:
+        user:
+          $ref: '#/components/schemas/User'
+
+    AuthStatusResponse:
+      type: object
+      properties:
+        initialized:
+          type: boolean
+        authenticated:
+          type: boolean
+        user:
+          type: [object, 'null']
+        allow_insecure_http:
+          type: boolean
+
+    ModuleMeta:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        version:
+          type: string
+        enabled:
+          type: boolean
+        description:
+          type: string
+        required_capabilities:
+          type: array
+          items:
+            type: string
+        provided_capabilities:
+          type: array
+          items:
+            type: string
+
+    AuthPrincipalSummary:
+      type: object
+      properties:
+        kind:
+          type: string
+          enum: [session, api_key]
+        scopes:
+          type: array
+          items:
+            type: string
+            enum: [read, operate]
+        is_admin:
+          type: boolean
+
+    DownloadStorageStatus:
+      type: object
+      properties:
+        configured:
+          type: boolean
+        enabled:
+          type: boolean
+        isolated:
+          type: boolean
+        mount_status:
+          type: string
+        reason:
+          type: string
+
+    CapabilitiesResponse:
+      type: object
+      properties:
+        version:
+          type: string
+        modules:
+          type: array
+          items:
+            $ref: '#/components/schemas/ModuleMeta'
+        capabilities:
+          type: array
+          items:
+            type: string
+        accounts:
+          type: array
+          items:
+            type: object
+        auth:
+          $ref: '#/components/schemas/AuthPrincipalSummary'
+        download_storage:
+          $ref: '#/components/schemas/DownloadStorageStatus'
+
+    GlobalSettings:
+      type: object
+      properties:
+        risk_requests_per_second:
+          type: number
+        risk_burst:
+          type: integer
+        default_file_interval_ms:
+          type: integer
+        default_jitter_ms:
+          type: integer
+        small_file_density_threshold:
+          type: integer
+        theme:
+          type: string
+          enum: [light, dark, system]
+
+    SettingsResponse:
+      type: object
+      properties:
+        settings:
+          $ref: '#/components/schemas/GlobalSettings'
+        system:
+          type: object
+          properties:
+            allow_insecure_http:
+              type: boolean
+
+    UpdateSettingsRequest:
+      type: object
+      properties:
+        risk_requests_per_second:
+          type: number
+        risk_burst:
+          type: integer
+        default_file_interval_ms:
+          type: integer
+        default_jitter_ms:
+          type: integer
+        small_file_density_threshold:
+          type: integer
+        theme:
+          type: string
+          enum: [light, dark, system]
+
+    ChangePasswordRequest:
+      type: object
+      required: [current_password, new_password]
+      properties:
+        current_password:
+          type: string
+        new_password:
+          type: string
+
+    APIKeyView:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        key_prefix:
+          type: string
+        scopes:
+          type: array
+          items:
+            type: string
+            enum: [read, operate]
+        expires_at:
+          type: [string, 'null']
+        revoked_at:
+          type: [string, 'null']
+        last_used_at:
+          type: [string, 'null']
+        created_at:
+          type: string
+        active:
+          type: boolean
+
+    CreateAPIKeyRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+        scopes:
+          type: array
+          items:
+            type: string
+            enum: [read, operate]
+        expires_at:
+          type: string
+          format: date-time
+        expires_in_days:
+          type: integer
+          minimum: 1
+          maximum: 3650
+
+    CreateAPIKeyResponse:
+      type: object
+      required: [api_key, secret_key]
+      properties:
+        api_key:
+          $ref: '#/components/schemas/APIKeyView'
+        secret_key:
+          type: string
+          description: 仅本次返回的一次性明文 API Key（前缀 dk_live_）
+
+    MCPJsonRpcRequest:
+      type: object
+      required: [jsonrpc, method]
+      properties:
+        jsonrpc:
+          type: string
+          const: '2.0'
+        id:
+          type: [string, integer, 'null']
+        method:
+          type: string
+          enum: [initialize, notifications/initialized, ping, tools/list, tools/call]
+        params:
+          type: object
+
+    MCPJsonRpcResponse:
+      type: object
+      required: [jsonrpc, id]
+      properties:
+        jsonrpc:
+          type: string
+          const: '2.0'
+        id:
+          type: [string, integer, 'null']
+        result:
+          type: object
+        error:
+          type: object
+          properties:
+            code:
+              type: integer
+            message:
+              type: string
+            data:
+              type: object
+
+    AccountView:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        user_id_115:
+          type: string
+        app_id:
+          type: string
+          description: 仅 Admin Session 可见；API Key 调用恒为空
+        routing_mode:
+          type: string
+          enum: [openapi_only, cookie_only, openapi_preferred]
+        allow_cookie_fallback:
+          type: boolean
+        status:
+          type: string
+        active_channel:
+          type: string
+        degraded:
+          type: boolean
+        space_total:
+          type: integer
+        space_used:
+          type: integer
+        openapi:
+          type: object
+        cookie:
+          type: object
+        risk:
+          type: object
+        capabilities:
+          type: object
+
+    AccountEnvelope:
+      type: object
+      properties:
+        account:
+          $ref: '#/components/schemas/AccountView'
+
+    CreateAccountRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+        app_id:
+          type: string
+        routing_mode:
+          type: string
+          enum: [openapi_only, cookie_only, openapi_preferred]
+        allow_cookie_fallback:
+          type: boolean
+
+    UpdateAccountRequest:
+      type: object
+      properties:
+        name:
+          type: string
+        app_id:
+          type: string
+        routing_mode:
+          type: string
+          enum: [openapi_only, cookie_only, openapi_preferred]
+        allow_cookie_fallback:
+          type: boolean
+
+    UpdateRoutingRequest:
+      type: object
+      properties:
+        routing_mode:
+          type: string
+          enum: [openapi_only, cookie_only, openapi_preferred]
+        allow_cookie_fallback:
+          type: boolean
+
+    DirListing:
+      type: object
+      properties:
+        cid:
+          type: string
+        entries:
+          type: array
+          items:
+            type: object
+        total:
+          type: integer
+        offset:
+          type: integer
+        limit:
+          type: integer
+        has_more:
+          type: boolean
+        channel_used:
+          type: string
+
+    NotifyChannelView:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        channel_type:
+          type: string
+          enum: [feishu, webhook]
+        enabled:
+          type: boolean
+        events:
+          type: array
+          items:
+            type: string
+        webhook_url_masked:
+          type: string
+        has_secret:
+          type: boolean
+        custom_header_keys:
+          type: array
+          items:
+            type: string
+
+    CreateNotifyChannelRequest:
+      type: object
+      required: [name, channel_type, webhook_url]
+      properties:
+        name:
+          type: string
+        channel_type:
+          type: string
+          enum: [feishu, webhook]
+        enabled:
+          type: boolean
+        webhook_url:
+          type: string
+        secret:
+          type: string
+        custom_headers:
+          type: object
+        events:
+          type: array
+          items:
+            type: string
+
+    UpdateNotifyChannelRequest:
+      type: object
+      properties:
+        name:
+          type: string
+        channel_type:
+          type: string
+          enum: [feishu, webhook]
+        enabled:
+          type: boolean
+        webhook_url:
+          type: string
+        secret:
+          type: string
+        clear_secret:
+          type: boolean
+        custom_headers:
+          type: object
+        events:
+          type: array
+          items:
+            type: string
+
+    MountCheckResult:
+      type: object
+      properties:
+        path:
+          type: string
+        resolved_path:
+          type: string
+        exists:
+          type: boolean
+        is_dir:
+          type: boolean
+        mount_point:
+          type: string
+        fs_type:
+          type: string
+        status:
+          type: string
+          enum: [ro, rw, unknown]
+        read_only:
+          type: boolean
+        source_writable_warning:
+          type: boolean
+        message:
+          type: string
+
+    SyncSummary:
+      type: object
+      properties:
+        total_jobs:
+          type: integer
+        active_runs:
+          type: integer
+        total_uploaded_rapid:
+          type: integer
+        total_uploaded_oss:
+          type: integer
+        rapid_hit_rate:
+          type: number
+        total_bytes_uploaded:
+          type: integer
+        pending_files:
+          type: integer
+        conflict_count:
+          type: integer
+        naming_blocked_count:
+          type: integer
+        failed_count:
+          type: integer
+
+    SyncJobView:
+      type: object
+      properties:
+        id:
+          type: string
+        account_id:
+          type: string
+        name:
+          type: string
+        local_root:
+          type: string
+        remote_cid:
+          type: string
+        conflict_policy:
+          type: string
+          const: skip_and_record
+        running:
+          type: boolean
+        source_mount:
+          $ref: '#/components/schemas/MountCheckResult'
+
+    CreateSyncJobRequest:
+      type: object
+      required: [account_id, name, local_root]
+      properties:
+        account_id:
+          type: string
+        name:
+          type: string
+        local_root:
+          type: string
+        remote_cid:
+          type: string
+        conflict_policy:
+          type: string
+          enum: [skip_and_record]
+
+    UpdateSyncJobRequest:
+      type: object
+      properties:
+        name:
+          type: string
+        local_root:
+          type: string
+        remote_cid:
+          type: string
+        enabled:
+          type: boolean
+        schedule_cron:
+          type: string
+        concurrency:
+          type: integer
+        rate_limit_kbps:
+          type: integer
+        conflict_policy:
+          type: string
+          enum: [skip_and_record]
+
+    SyncRun:
+      type: object
+      properties:
+        id:
+          type: string
+        job_id:
+          type: string
+        trigger_type:
+          type: string
+        status:
+          type: string
+        scanned_files:
+          type: integer
+        uploaded_rapid:
+          type: integer
+        uploaded_oss:
+          type: integer
+        conflict_count:
+          type: integer
+        naming_blocked_count:
+          type: integer
+        failed_count:
+          type: integer
+        bytes_uploaded:
+          type: integer
+
+    InsightsSummary:
+      type: object
+      properties:
+        account_id:
+          type: string
+        active_snapshots:
+          type: integer
+        active_compares:
+          type: integer
+        active_naming_audits:
+          type: integer
+        active_patrol_runs:
+          type: integer
+        cached_files:
+          type: integer
+        cached_dirs:
+          type: integer
+        cached_bytes:
+          type: integer
+        duplicate_groups:
+          type: integer
+        reclaimable_bytes:
+          type: integer
+
+    TreeSnapshot:
+      type: object
+      properties:
+        id:
+          type: string
+        account_id:
+          type: string
+        root_cid:
+          type: string
+        mode_requested:
+          type: string
+        strategy_used:
+          type: string
+        status:
+          type: string
+        dirs_scanned:
+          type: integer
+        files_scanned:
+          type: integer
+        total_bytes:
+          type: integer
+        running:
+          type: boolean
+        resumable:
+          type: boolean
+
+    StartSnapshotRequest:
+      type: object
+      required: [account_id]
+      properties:
+        account_id:
+          type: string
+        root_cid:
+          type: string
+        root_path_display:
+          type: string
+        mode:
+          type: string
+          enum: [auto, export_dir, paged_bfs]
+        page_size:
+          type: integer
+          minimum: 50
+          maximum: 1150
+
+    CompareRun:
+      type: object
+      properties:
+        id:
+          type: string
+        account_id:
+          type: string
+        status:
+          type: string
+        matched_count:
+          type: integer
+        local_only_count:
+          type: integer
+        remote_only_count:
+          type: integer
+        conflict_sha1_count:
+          type: integer
+        moved_or_renamed_count:
+          type: integer
+
+    StartCompareRequest:
+      type: object
+      required: [account_id]
+      properties:
+        account_id:
+          type: string
+        snapshot_id:
+          type: string
+        sync_job_id:
+          type: string
+        local_root:
+          type: string
+        remote_cid:
+          type: string
+        verify_sha1:
+          type: boolean
+        exclude_rules:
+          type: array
+          items:
+            type: string
+
+    NamingAuditRun:
+      type: object
+      properties:
+        id:
+          type: string
+        source_type:
+          type: string
+          enum: [local, remote_snapshot]
+        status:
+          type: string
+        scanned_entries:
+          type: integer
+        issue_count:
+          type: integer
+        error_count:
+          type: integer
+        warning_count:
+          type: integer
+        fixable_count:
+          type: integer
+
+    StartNamingAuditRequest:
+      type: object
+      required: [source_type]
+      properties:
+        source_type:
+          type: string
+          enum: [local, remote_snapshot]
+        account_id:
+          type: string
+        snapshot_id:
+          type: string
+        sync_job_id:
+          type: string
+        local_root:
+          type: string
+        remote_cid:
+          type: string
+        exclude_rules:
+          type: array
+          items:
+            type: string
+
+    PatrolScheduleView:
+      type: object
+      properties:
+        id:
+          type: string
+        account_id:
+          type: string
+        name:
+          type: string
+        enabled:
+          type: boolean
+        schedule_cron:
+          type: string
+        running:
+          type: boolean
+
+    CreatePatrolRequest:
+      type: object
+      required: [account_id, name, schedule_cron]
+      properties:
+        account_id:
+          type: string
+        name:
+          type: string
+        schedule_cron:
+          type: string
+        enabled:
+          type: boolean
+        root_cid:
+          type: string
+        sync_job_id:
+          type: string
+        local_root:
+          type: string
+        run_compare:
+          type: boolean
+        run_naming_audit:
+          type: boolean
+        run_storage_insights:
+          type: boolean
+
+    UpdatePatrolRequest:
+      type: object
+      properties:
+        name:
+          type: string
+        schedule_cron:
+          type: string
+        enabled:
+          type: boolean
+        root_cid:
+          type: string
+        sync_job_id:
+          type: string
+        local_root:
+          type: string
+        run_compare:
+          type: boolean
+        run_naming_audit:
+          type: boolean
+        run_storage_insights:
+          type: boolean
+
+    PatrolRun:
+      type: object
+      properties:
+        id:
+          type: string
+        schedule_id:
+          type: string
+        account_id:
+          type: string
+        status:
+          type: string
+        total_files:
+          type: integer
+        reclaimable_bytes:
+          type: integer
+
+    DownloadSummary:
+      type: object
+      properties:
+        total_tasks:
+          type: integer
+        active_tasks:
+          type: integer
+        pending_tasks:
+          type: integer
+        paused_tasks:
+          type: integer
+        completed_tasks:
+          type: integer
+        failed_tasks:
+          type: integer
+        total_files:
+          type: integer
+        completed_files:
+          type: integer
+        skipped_files:
+          type: integer
+        conflict_files:
+          type: integer
+        failed_files:
+          type: integer
+        total_bytes:
+          type: integer
+        downloaded_bytes:
+          type: integer
+        storage:
+          $ref: '#/components/schemas/DownloadStorageStatus'
+
+    DownloadTask:
+      type: object
+      properties:
+        id:
+          type: string
+        account_id:
+          type: string
+        name:
+          type: string
+        source_type:
+          type: string
+          enum: [file, dir, compare_remote_only]
+        dest_subdir:
+          type: string
+        conflict_policy:
+          type: string
+          enum: [skip_and_record, rename_with_suffix]
+        concurrency:
+          type: integer
+          minimum: 1
+          maximum: 4
+        rate_limit_kbps:
+          type: integer
+        status:
+          type: string
+        total_files:
+          type: integer
+        completed_files:
+          type: integer
+        skipped_files:
+          type: integer
+        conflict_files:
+          type: integer
+        failed_files:
+          type: integer
+        total_bytes:
+          type: integer
+        downloaded_bytes:
+          type: integer
+        running:
+          type: boolean
+        resumable:
+          type: boolean
+
+    CreateDownloadTaskRequest:
+      type: object
+      required: [source_type]
+      properties:
+        account_id:
+          type: string
+        name:
+          type: string
+        source_type:
+          type: string
+          enum: [file, dir, compare_remote_only]
+        pick_code:
+          type: string
+        file_id:
+          type: string
+        file_name:
+          type: string
+        remote_path:
+          type: string
+        expected_size:
+          type: integer
+        expected_sha1:
+          type: string
+        remote_cid:
+          type: string
+        remote_path_display:
+          type: string
+        use_cache:
+          type: boolean
+        compare_run_id:
+          type: string
+        item_ids:
+          type: array
+          items:
+            type: integer
+        dest_subdir:
+          type: string
+        conflict_policy:
+          type: string
+          enum: [skip_and_record, rename_with_suffix]
+        concurrency:
+          type: integer
+          minimum: 1
+          maximum: 4
+        rate_limit_kbps:
+          type: integer
+
+    DownloadItem:
+      type: object
+      properties:
+        id:
+          type: string
+        task_id:
+          type: string
+        remote_pick_code:
+          type: string
+        file_name:
+          type: string
+        rel_path:
+          type: string
+        expected_size:
+          type: integer
+        expected_sha1:
+          type: string
+        downloaded_bytes:
+          type: integer
+        verified_sha1:
+          type: string
+        part_rel_path:
+          type: string
+        final_rel_path:
+          type: string
+        status:
+          type: string
+        conflict_reason:
+          type: string
+
+    OfflineSummary:
+      type: object
+      properties:
+        account_id:
+          type: string
+        total_tasks:
+          type: integer
+        active_tasks:
+          type: integer
+        submitted_tasks:
+          type: integer
+        pending_tasks:
+          type: integer
+        downloading_tasks:
+          type: integer
+        completed_tasks:
+          type: integer
+        failed_tasks:
+          type: integer
+        unknown_tasks:
+          type: integer
+
+    OfflineQuota:
+      type: object
+      properties:
+        account_id:
+          type: string
+        available:
+          type: boolean
+        total:
+          type: integer
+        used:
+          type: integer
+        remain:
+          type: integer
+        channel_used:
+          type: string
+        message:
+          type: string
+
+    OfflineTask:
+      type: object
+      properties:
+        id:
+          type: string
+        account_id:
+          type: string
+        source_url_masked:
+          type: string
+        source_url_hash:
+          type: string
+        url_scheme:
+          type: string
+        target_cid:
+          type: string
+        remote_info_hash:
+          type: string
+        remote_name:
+          type: string
+        size_bytes:
+          type: integer
+        status:
+          type: string
+        progress_percent:
+          type: number
+        notify_sent:
+          type: boolean
+
+    SubmitOfflineTasksRequest:
+      type: object
+      required: [account_id]
+      properties:
+        account_id:
+          type: string
+        url:
+          type: string
+        urls:
+          type: array
+          items:
+            type: string
+        target_cid:
+          type: string
+        target_path_display:
+          type: string
+
+    SubmitOfflineTasksResult:
+      type: object
+      properties:
+        account_id:
+          type: string
+        target_cid:
+          type: string
+        channel_used:
+          type: string
+        submitted_count:
+          type: integer
+        failed_count:
+          type: integer
+        tasks:
+          type: array
+          items:
+            $ref: '#/components/schemas/OfflineTask'
+
+    OfflineRemoteTaskList:
+      type: object
+      properties:
+        account_id:
+          type: string
+        page:
+          type: integer
+        page_count:
+          type: integer
+        page_size:
+          type: integer
+        total:
+          type: integer
+        quota_total:
+          type: integer
+        quota_remain:
+          type: integer
+        tasks:
+          type: array
+          items:
+            type: object
+
+    OfflineSyncResult:
+      type: object
+      properties:
+        account_id:
+          type: string
+        channel_used:
+          type: string
+        pages_fetched:
+          type: integer
+        remote_count:
+          type: integer
+        checked_local:
+          type: integer
+        updated_count:
+          type: integer
+        completed_count:
+          type: integer
+        failed_count:
+          type: integer
+        notified_count:
+          type: integer
+        synced_at:
+          type: string

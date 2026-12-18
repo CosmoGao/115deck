@@ -45,7 +45,9 @@ func (s *Server) handleExportDiagnostics(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	// 1. 收集已知敏感字面量（app_id 及全部表的 local_root）用于二次全量擦除。
+	// 1. 收集已知敏感字面量（DownloadDir、DataDir、app_id 及全部表的 local_root）用于二次全量擦除。
+	addSensitive(s.opts.Config.DownloadDir, true)
+	addSensitive(s.opts.Config.DataDir, true)
 	if s.opts.DB != nil {
 		if rows, err := s.opts.DB.QueryContext(ctx, `SELECT app_id FROM accounts WHERE app_id <> ''`); err == nil {
 			for rows.Next() {
@@ -484,6 +486,244 @@ func (s *Server) handleExportDiagnostics(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
+	// 10. 校验补全下载（v0.3）脱敏摘要：含 storage_status、任务聚合计数与近期任务摘要（绝不含 DownloadDir 或隐私路径）。
+	dlStorage := s.inspectDownloadStorage(ctx)
+	dlStorage.Reason = scrub(dlStorage.Reason)
+	downloadSummaryOut := map[string]any{
+		"total_tasks":      int64(0),
+		"active_tasks":     int64(0),
+		"pending_tasks":    int64(0),
+		"paused_tasks":     int64(0),
+		"completed_tasks":  int64(0),
+		"failed_tasks":     int64(0),
+		"total_files":      int64(0),
+		"completed_files":  int64(0),
+		"skipped_files":    int64(0),
+		"conflict_files":   int64(0),
+		"failed_files":     int64(0),
+		"total_bytes":      int64(0),
+		"downloaded_bytes": int64(0),
+	}
+	recentDownloadsOut := make([]map[string]any, 0)
+	if s.opts.DB != nil {
+		var (
+			totalTasks, activeTasks, pendingTasks, pausedTasks, completedTasks, failedTasks int64
+			totalFiles, completedFiles, skippedFiles, conflictFiles, failedFiles            int64
+			totalBytes, downloadedBytes                                                     int64
+		)
+		if err := s.opts.DB.QueryRowContext(ctx, `
+			SELECT
+				COUNT(*),
+				COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
+				COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0),
+				COALESCE(SUM(CASE WHEN status IN ('paused', 'paused_risk', 'interrupted') THEN 1 ELSE 0 END), 0),
+				COALESCE(SUM(CASE WHEN status IN ('completed', 'completed_with_issues') THEN 1 ELSE 0 END), 0),
+				COALESCE(SUM(CASE WHEN status IN ('failed', 'cancelled') THEN 1 ELSE 0 END), 0),
+				COALESCE(SUM(total_files), 0),
+				COALESCE(SUM(completed_files), 0),
+				COALESCE(SUM(skipped_files), 0),
+				COALESCE(SUM(conflict_files), 0),
+				COALESCE(SUM(failed_files), 0),
+				COALESCE(SUM(total_bytes), 0),
+				COALESCE(SUM(downloaded_bytes), 0)
+			FROM download_tasks`).Scan(
+			&totalTasks, &activeTasks, &pendingTasks, &pausedTasks, &completedTasks, &failedTasks,
+			&totalFiles, &completedFiles, &skippedFiles, &conflictFiles, &failedFiles,
+			&totalBytes, &downloadedBytes,
+		); err == nil {
+			downloadSummaryOut["total_tasks"] = totalTasks
+			downloadSummaryOut["active_tasks"] = activeTasks
+			downloadSummaryOut["pending_tasks"] = pendingTasks
+			downloadSummaryOut["paused_tasks"] = pausedTasks
+			downloadSummaryOut["completed_tasks"] = completedTasks
+			downloadSummaryOut["failed_tasks"] = failedTasks
+			downloadSummaryOut["total_files"] = totalFiles
+			downloadSummaryOut["completed_files"] = completedFiles
+			downloadSummaryOut["skipped_files"] = skippedFiles
+			downloadSummaryOut["conflict_files"] = conflictFiles
+			downloadSummaryOut["failed_files"] = failedFiles
+			downloadSummaryOut["total_bytes"] = totalBytes
+			downloadSummaryOut["downloaded_bytes"] = downloadedBytes
+		}
+
+		if rows, err := s.opts.DB.QueryContext(ctx, `
+			SELECT id, account_id, source_type, remote_cid, compare_run_id,
+			       conflict_policy, concurrency, rate_limit_kbps, status,
+			       total_files, completed_files, skipped_files, conflict_files, failed_files,
+			       total_bytes, downloaded_bytes, channel_used, error_message,
+			       created_at, started_at, finished_at
+			FROM download_tasks ORDER BY created_at DESC LIMIT 20`); err == nil {
+			for rows.Next() {
+				var (
+					id, accID, srcType, remoteCID, policy, status, chUsed, errMsg, createdAt string
+					cmpRunID, startedAt, finishedAt                                          sql.NullString
+					concurrency, rateKBps                                                    int
+					tFiles, cFiles, sFiles, cfFiles, fFiles, tBytes, dBytes                  int64
+				)
+				if err := rows.Scan(
+					&id, &accID, &srcType, &remoteCID, &cmpRunID,
+					&policy, &concurrency, &rateKBps, &status,
+					&tFiles, &cFiles, &sFiles, &cfFiles, &fFiles,
+					&tBytes, &dBytes, &chUsed, &errMsg,
+					&createdAt, &startedAt, &finishedAt,
+				); err == nil {
+					recentDownloadsOut = append(recentDownloadsOut, map[string]any{
+						"id":               id,
+						"account_id":       accID,
+						"source_type":      srcType,
+						"remote_cid":       remoteCID,
+						"compare_run_id":   cmpRunID.String,
+						"conflict_policy":  policy,
+						"concurrency":      concurrency,
+						"rate_limit_kbps":  rateKBps,
+						"status":           status,
+						"total_files":      tFiles,
+						"completed_files":  cFiles,
+						"skipped_files":    sFiles,
+						"conflict_files":   cfFiles,
+						"failed_files":     fFiles,
+						"total_bytes":      tBytes,
+						"downloaded_bytes": dBytes,
+						"channel_used":     chUsed,
+						"error_message":    scrub(errMsg),
+						"created_at":       createdAt,
+						"started_at":       startedAt.String,
+						"finished_at":      finishedAt.String,
+					})
+				}
+			}
+			_ = rows.Close()
+		}
+	}
+
+	// 11. 离线下载编排（v0.3）脱敏摘要：仅聚合计数与元数据（绝不含原始离线链接、私有 passkey 或隐私文件名）。
+	offlineSummaryOut := map[string]any{
+		"total_tasks":       int64(0),
+		"active_tasks":      int64(0),
+		"submitted_tasks":   int64(0),
+		"pending_tasks":     int64(0),
+		"downloading_tasks": int64(0),
+		"completed_tasks":   int64(0),
+		"failed_tasks":      int64(0),
+		"unknown_tasks":     int64(0),
+	}
+	recentOfflineOut := make([]map[string]any, 0)
+	if s.opts.DB != nil {
+		var total, submitted, pending, downloading, completed, failed, unknown int64
+		if err := s.opts.DB.QueryRowContext(ctx, `
+			SELECT
+				COUNT(*),
+				COALESCE(SUM(CASE WHEN status = 'submitted' THEN 1 ELSE 0 END), 0),
+				COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0),
+				COALESCE(SUM(CASE WHEN status = 'downloading' THEN 1 ELSE 0 END), 0),
+				COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0),
+				COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0),
+				COALESCE(SUM(CASE WHEN status = 'unknown' THEN 1 ELSE 0 END), 0)
+			FROM offline_tasks`).Scan(
+			&total, &submitted, &pending, &downloading, &completed, &failed, &unknown,
+		); err == nil {
+			offlineSummaryOut["total_tasks"] = total
+			offlineSummaryOut["active_tasks"] = submitted + pending + downloading
+			offlineSummaryOut["submitted_tasks"] = submitted
+			offlineSummaryOut["pending_tasks"] = pending
+			offlineSummaryOut["downloading_tasks"] = downloading
+			offlineSummaryOut["completed_tasks"] = completed
+			offlineSummaryOut["failed_tasks"] = failed
+			offlineSummaryOut["unknown_tasks"] = unknown
+		}
+
+		if rows, err := s.opts.DB.QueryContext(ctx, `
+			SELECT id, account_id, url_scheme, target_cid, status, remote_status_code,
+			       progress_percent, size_bytes, channel_used, notify_sent, error_message,
+			       submitted_at, last_synced_at, completed_at
+			FROM offline_tasks ORDER BY submitted_at DESC LIMIT 20`); err == nil {
+			for rows.Next() {
+				var (
+					id, accID, scheme, targetCID, status, chUsed, errMsg, submittedAt string
+					lastSyncedAt, completedAt                                         sql.NullString
+					remoteCode, notifySent                                            int
+					progress                                                          float64
+					sizeBytes                                                         int64
+				)
+				if err := rows.Scan(
+					&id, &accID, &scheme, &targetCID, &status, &remoteCode,
+					&progress, &sizeBytes, &chUsed, &notifySent, &errMsg,
+					&submittedAt, &lastSyncedAt, &completedAt,
+				); err == nil {
+					recentOfflineOut = append(recentOfflineOut, map[string]any{
+						"id":                 id,
+						"account_id":         accID,
+						"url_scheme":         scheme,
+						"target_cid":         targetCID,
+						"status":             status,
+						"remote_status_code": remoteCode,
+						"progress_percent":   progress,
+						"size_bytes":         sizeBytes,
+						"channel_used":       chUsed,
+						"notify_sent":        notifySent == 1,
+						"error_message":      scrub(errMsg),
+						"submitted_at":       submittedAt,
+						"last_synced_at":     lastSyncedAt.String,
+						"completed_at":       completedAt.String,
+					})
+				}
+			}
+			_ = rows.Close()
+		}
+	}
+
+	// 12. 分级 API Key 元数据摘要（仅数量、key_prefix 与权限范围；绝不查询或输出 key_hash 或明文密钥）。
+	apiKeysItemsOut := make([]map[string]any, 0)
+	var apiKeysTotal, apiKeysActive, apiKeysRevoked, apiKeysExpired int64
+	if s.opts.DB != nil {
+		if rows, err := s.opts.DB.QueryContext(ctx, `
+			SELECT id, name, key_prefix, scopes_json, expires_at, revoked_at, last_used_at, created_at
+			FROM api_keys ORDER BY created_at DESC LIMIT 100`); err == nil {
+			for rows.Next() {
+				var (
+					id, name, keyPrefix, scopesJSON, createdAt string
+					expiresAtNS, revokedAtNS, lastUsedAtNS     sql.NullString
+				)
+				if err := rows.Scan(&id, &name, &keyPrefix, &scopesJSON, &expiresAtNS, &revokedAtNS, &lastUsedAtNS, &createdAt); err == nil {
+					apiKeysTotal++
+					var scopes []string
+					_ = json.Unmarshal([]byte(scopesJSON), &scopes)
+					if scopes == nil {
+						scopes = []string{}
+					}
+					revoked := revokedAtNS.Valid && strings.TrimSpace(revokedAtNS.String) != ""
+					expired := false
+					if expiresAtNS.Valid && strings.TrimSpace(expiresAtNS.String) != "" {
+						if expTime, parseErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(expiresAtNS.String)); parseErr == nil && !expTime.After(now) {
+							expired = true
+						}
+					}
+					active := !revoked && !expired
+					switch {
+					case revoked:
+						apiKeysRevoked++
+					case expired:
+						apiKeysExpired++
+					default:
+						apiKeysActive++
+					}
+					apiKeysItemsOut = append(apiKeysItemsOut, map[string]any{
+						"id":           id,
+						"name":         scrub(name),
+						"key_prefix":   keyPrefix,
+						"scopes":       scopes,
+						"active":       active,
+						"expires_at":   expiresAtNS.String,
+						"revoked_at":   revokedAtNS.String,
+						"last_used_at": lastUsedAtNS.String,
+						"created_at":   createdAt,
+					})
+				}
+			}
+			_ = rows.Close()
+		}
+	}
+
 	bundle := map[string]any{
 		"exported_at":           now.Format(time.RFC3339),
 		"sanitized":             true,
@@ -502,6 +742,22 @@ func (s *Server) handleExportDiagnostics(w http.ResponseWriter, r *http.Request)
 			"recent_patrol_runs":   recentPatrolRunsOut,
 			"recent_compare_runs":  recentCompareRunsOut,
 			"recent_naming_audits": recentNamingAuditsOut,
+		},
+		"download": map[string]any{
+			"storage_status": dlStorage,
+			"summary":        downloadSummaryOut,
+			"recent_tasks":   recentDownloadsOut,
+		},
+		"offline": map[string]any{
+			"summary":      offlineSummaryOut,
+			"recent_tasks": recentOfflineOut,
+		},
+		"api_keys": map[string]any{
+			"total":   apiKeysTotal,
+			"active":  apiKeysActive,
+			"revoked": apiKeysRevoked,
+			"expired": apiKeysExpired,
+			"items":   apiKeysItemsOut,
 		},
 	}
 

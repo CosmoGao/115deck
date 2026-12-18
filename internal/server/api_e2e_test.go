@@ -25,16 +25,21 @@ import (
 	"github.com/CosmoGao/115deck/internal/config"
 	"github.com/CosmoGao/115deck/internal/crypto"
 	"github.com/CosmoGao/115deck/internal/db"
+	"github.com/CosmoGao/115deck/internal/download"
 	"github.com/CosmoGao/115deck/internal/events"
 	"github.com/CosmoGao/115deck/internal/insights/compare"
 	"github.com/CosmoGao/115deck/internal/insights/naming"
 	"github.com/CosmoGao/115deck/internal/insights/snapshot"
 	"github.com/CosmoGao/115deck/internal/insights/storage"
 	"github.com/CosmoGao/115deck/internal/lock"
+	"github.com/CosmoGao/115deck/internal/mcp"
 	"github.com/CosmoGao/115deck/internal/module"
+	downloadmod "github.com/CosmoGao/115deck/internal/modules/download"
 	insightsmod "github.com/CosmoGao/115deck/internal/modules/insights"
 	"github.com/CosmoGao/115deck/internal/modules/notify"
+	offlinemod "github.com/CosmoGao/115deck/internal/modules/offline"
 	syncmod "github.com/CosmoGao/115deck/internal/modules/sync"
+	"github.com/CosmoGao/115deck/internal/offline"
 	"github.com/CosmoGao/115deck/internal/provider"
 	"github.com/CosmoGao/115deck/internal/provider/cookie"
 	"github.com/CosmoGao/115deck/internal/provider/openapi"
@@ -1658,5 +1663,830 @@ func TestV01ToV02UpgradeMigrationServerE2E(t *testing.T) {
 	resp, raw = doAPIReq(t, http.MethodGet, ts2.URL+"/api/v1/modules/insights/storage/overview?account_id=acc-v01", sess2, nil)
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"duplicate_groups":1`) {
 		t.Fatalf("storage overview failed after upgraded restart: %d %s", resp.StatusCode, string(raw))
+	}
+}
+
+// =============================================================================
+// v0.3 全模块装配、三层权限矩阵、API Key 生命周期、Streamable HTTP MCP 与脱敏诊断集成测试
+// =============================================================================
+
+type v03FullMockProvider struct {
+	apiMockProvider
+	cdnURL      string
+	fileContent []byte
+	fileSHA1    string
+}
+
+func (m *v03FullMockProvider) Capabilities() provider.Capabilities {
+	c := m.apiMockProvider.Capabilities()
+	c.DownloadURL = true
+	c.OfflineTask = true
+	return c
+}
+
+func (m *v03FullMockProvider) GetDownloadURL(_ context.Context, pickCode string) (*provider.DownloadURLResult, error) {
+	return &provider.DownloadURLResult{
+		URL:         m.cdnURL + "/dl?pick=" + pickCode + "&sig=signed_cdn_secret_xyz",
+		FileID:      "2002",
+		FileName:    "notes.txt",
+		FileSize:    int64(len(m.fileContent)),
+		SHA1:        m.fileSHA1,
+		PickCode:    pickCode,
+		Headers:     map[string]string{"User-Agent": "115Deck-E2E-UA"},
+		ExpiresAt:   time.Now().UTC().Add(30 * time.Minute),
+		ChannelUsed: m.ch,
+	}, nil
+}
+
+func (m *v03FullMockProvider) AddOfflineTasks(_ context.Context, req provider.AddOfflineTasksRequest) (*provider.AddOfflineTasksResult, error) {
+	items := make([]provider.OfflineTaskSubmitItem, 0, len(req.URLs))
+	for _, u := range req.URLs {
+		items = append(items, provider.OfflineTaskSubmitItem{
+			URL:      u,
+			State:    true,
+			InfoHash: "abcdef0123456789abcdef0123456789abcdef01",
+			Name:     "offline-e2e.iso",
+		})
+	}
+	return &provider.AddOfflineTasksResult{Items: items, ChannelUsed: m.ch}, nil
+}
+
+func (m *v03FullMockProvider) ListOfflineTasks(_ context.Context, page int) (*provider.OfflineTaskList, error) {
+	return &provider.OfflineTaskList{
+		Page:        page,
+		PageCount:   1,
+		PageSize:    20,
+		Total:       1,
+		QuotaTotal:  50,
+		QuotaRemain: 48,
+		Tasks: []provider.OfflineTask{
+			{
+				InfoHash:    "abcdef0123456789abcdef0123456789abcdef01",
+				Name:        "offline-e2e.iso",
+				Size:        2048,
+				URL:         "https://files.example.com/e2e.iso?token=remote_offline_secret",
+				TargetCID:   "0",
+				StatusCode:  2,
+				Status:      provider.OfflineStatusCompleted,
+				PercentDone: 100,
+			},
+		},
+		ChannelUsed: m.ch,
+	}, nil
+}
+
+func (m *v03FullMockProvider) OfflineQuota(_ context.Context) (*provider.OfflineQuotaInfo, error) {
+	return &provider.OfflineQuotaInfo{Total: 50, Used: 2, Remain: 48, ChannelUsed: m.ch}, nil
+}
+
+func doAuthAPIReq(t *testing.T, method, url string, cookie *http.Cookie, bearer string, body any) (*http.Response, []byte) {
+	t.Helper()
+	var rdr io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal body: %v", err)
+		}
+		rdr = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, url, rdr)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if cookie != nil {
+		req.AddCookie(cookie)
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s failed: %v", method, url, err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	return resp, raw
+}
+
+func assertAPIErrorCode(t *testing.T, label string, resp *http.Response, raw []byte, wantStatus int, wantCode string) {
+	t.Helper()
+	if resp.StatusCode != wantStatus {
+		t.Fatalf("%s: expected HTTP %d (%s), got %d: %s", label, wantStatus, wantCode, resp.StatusCode, string(raw))
+	}
+	var errBody struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &errBody); err != nil || errBody.Error.Code != wantCode {
+		t.Fatalf("%s: expected error.code=%q, got raw=%s", label, wantCode, string(raw))
+	}
+}
+
+func TestV03ServerModulesPermissionMatrixAPIKeysMCPAndDiagnostics(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	dataDir := filepath.Join(root, "data")
+	srcDir := filepath.Join(root, "sources_ro")
+	dlDir := filepath.Join(root, "downloads_rw")
+	for _, d := range []string{dataDir, srcDir, dlDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "sample.txt"), []byte("v03-sample-data"), 0o644); err != nil {
+		t.Fatalf("write sample.txt: %v", err)
+	}
+
+	dlBytes := []byte("v03-verified-download-content")
+	dlSum := sha1.Sum(dlBytes)
+	dlSHA1 := strings.ToUpper(hex.EncodeToString(dlSum[:]))
+	cdnSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("User-Agent") != "115Deck-E2E-UA" {
+			http.Error(w, "invalid ua", http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(dlBytes)
+	}))
+	defer cdnSrv.Close()
+
+	fl, err := lock.Acquire(filepath.Join(dataDir, "115deck.lock"))
+	if err != nil {
+		t.Fatalf("lock: %v", err)
+	}
+	t.Cleanup(func() { _ = fl.Release() })
+
+	key, err := crypto.LoadOrGenerateMasterKey("", filepath.Join(dataDir, ".master.key"))
+	if err != nil {
+		t.Fatalf("master key: %v", err)
+	}
+	vault, err := crypto.NewVault(key)
+	if err != nil {
+		t.Fatalf("vault: %v", err)
+	}
+
+	database, err := db.Open(ctx, filepath.Join(dataDir, "115deck.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	if err := database.Migrate(ctx); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+
+	bus := events.NewMemoryBus()
+	authSvc := authweb.NewService(database, true)
+	authStore := auth.NewStore(database, vault, dataDir)
+	tm := auth.NewTokenManager(auth.TokenManagerConfig{Store: authStore, FileLock: fl, EventBus: bus})
+	guard := risk.NewGuard(risk.Config{RequestsPerSecond: 100, Burst: 20, EventBus: bus})
+
+	accMgr := accounts.NewManager(accounts.ManagerConfig{
+		DB:           database,
+		Vault:        vault,
+		AuthStore:    authStore,
+		TokenManager: tm,
+		RiskGuard:    guard,
+		EventBus:     bus,
+		OpenAPIProviderFactory: func(accountID string) provider.CloudProvider {
+			return &v03FullMockProvider{
+				apiMockProvider: apiMockProvider{ch: provider.ChannelOpenAPI},
+				cdnURL:          cdnSrv.URL,
+				fileContent:     dlBytes,
+				fileSHA1:        dlSHA1,
+			}
+		},
+		CookieProviderFactory: func(accountID string) provider.CloudProvider {
+			return &v03FullMockProvider{
+				apiMockProvider: apiMockProvider{ch: provider.ChannelCookie},
+				cdnURL:          cdnSrv.URL,
+				fileContent:     dlBytes,
+				fileSHA1:        dlSHA1,
+			}
+		},
+	})
+
+	reg := module.NewRegistry()
+	notifyCtx, cancelNotify := context.WithCancel(context.Background())
+	t.Cleanup(cancelNotify)
+	notifySvc := notify.NewService(notify.ServiceConfig{DB: database, Vault: vault, EventBus: bus})
+	notifySvc.Start(notifyCtx)
+	_ = reg.Register(notify.NewModule(notifySvc))
+
+	cpStore := transfer.NewSQLiteCheckpointStore(database)
+	exec := syncmod.NewExecutor(syncmod.ExecutorConfig{DB: database, Accounts: accMgr, CheckpointStore: cpStore, EventBus: bus})
+	sched := syncmod.NewScheduler(syncmod.SchedulerConfig{DB: database, Executor: exec, CheckpointStore: cpStore, EventBus: bus})
+	if _, err := sched.Start(ctx); err != nil {
+		t.Fatalf("sched.Start: %v", err)
+	}
+	t.Cleanup(func() { sched.Stop(context.Background()) })
+	_ = reg.Register(syncmod.NewModule(sched))
+
+	snapSvc := snapshot.NewService(snapshot.ServiceConfig{DB: database, Accounts: accMgr, EventBus: bus, ProgressThrottle: -1})
+	cmpSvc := compare.NewService(compare.ServiceConfig{DB: database, EventBus: bus})
+	namingSvc := naming.NewService(naming.ServiceConfig{DB: database, EventBus: bus})
+	storageSvc := storage.NewService(storage.ServiceConfig{DB: database})
+	insMod := insightsmod.NewModule(insightsmod.Config{
+		DB:        database,
+		Accounts:  accMgr,
+		Snapshots: snapSvc,
+		Compares:  cmpSvc,
+		Naming:    namingSvc,
+		Storage:   storageSvc,
+		EventBus:  bus,
+	})
+	if _, err := insMod.Start(ctx); err != nil {
+		t.Fatalf("insMod.Start: %v", err)
+	}
+	t.Cleanup(func() { insMod.Stop(context.Background()) })
+	_ = reg.Register(insMod)
+
+	dlSvc := download.NewService(download.ServiceConfig{
+		DB:          database,
+		Accounts:    accMgr,
+		EventBus:    bus,
+		DownloadDir: dlDir,
+		DataDir:     dataDir,
+		CheckMountFunc: func(p string) syncmod.MountCheckResult {
+			return syncmod.MountCheckResult{Path: p, Exists: true, IsDir: true, Status: "rw", ReadOnly: false}
+		},
+	})
+	dlMod := downloadmod.NewModule(dlSvc)
+	if _, err := dlMod.Start(ctx); err != nil {
+		t.Fatalf("dlMod.Start: %v", err)
+	}
+	t.Cleanup(func() { dlMod.Stop(context.Background()) })
+	_ = reg.Register(dlMod)
+
+	offSvc := offline.NewService(offline.ServiceConfig{
+		DB:           database,
+		Accounts:     accMgr,
+		EventBus:     bus,
+		PollInterval: -1,
+	})
+	offMod := offlinemod.NewModule(offSvc)
+	_ = reg.Register(offMod)
+
+	cfg := config.Config{DataDir: dataDir, DownloadDir: dlDir, ListenAddr: ":8115", AllowInsecureHTTP: true}
+	mcpSrv := mcp.NewServer(mcp.Dependencies{
+		Config:    cfg,
+		DB:        database,
+		Lock:      fl,
+		Registry:  reg,
+		Accounts:  accMgr,
+		Sync:      sched,
+		Insights:  insMod.Patrol(),
+		Snapshots: snapSvc,
+		Compares:  cmpSvc,
+		Naming:    namingSvc,
+		Storage:   storageSvc,
+		Download:  dlSvc,
+		Offline:   offSvc,
+	})
+
+	srv := server.New(server.Options{
+		Config:               cfg,
+		DB:                   database,
+		Lock:                 fl,
+		Auth:                 authSvc,
+		Accounts:             accMgr,
+		RiskGuard:            guard,
+		Registry:             reg,
+		Events:               bus,
+		Download:             dlSvc,
+		Offline:              offSvc,
+		MCP:                  mcpSrv,
+		StaticFS:             fstest.MapFS{"index.html": {Data: []byte("<html>v03</html>")}},
+		SSEHeartbeatInterval: 80 * time.Millisecond,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. 匿名访问所有受保护端点（含 v0.3 新增路由）一律返回 401。
+	for _, ep := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/v1/capabilities"},
+		{http.MethodGet, "/api/v1/api-keys"},
+		{http.MethodPost, "/api/v1/api-keys"},
+		{http.MethodPost, "/api/v1/mcp"},
+		{http.MethodGet, "/api/v1/modules/download/summary"},
+		{http.MethodGet, "/api/v1/modules/download/storage-status"},
+		{http.MethodGet, "/api/v1/modules/download/tasks"},
+		{http.MethodPost, "/api/v1/modules/download/tasks"},
+		{http.MethodGet, "/api/v1/modules/offline/summary"},
+		{http.MethodGet, "/api/v1/modules/offline/tasks"},
+		{http.MethodPost, "/api/v1/modules/offline/tasks"},
+	} {
+		resp, raw := doAuthAPIReq(t, ep.method, ts.URL+ep.path, nil, "", nil)
+		assertAPIErrorCode(t, "anon "+ep.method+" "+ep.path, resp, raw, http.StatusUnauthorized, "unauthorized")
+	}
+
+	// 2. 初始化管理员并创建 115 账号（带敏感 AppID）、同步任务与通知渠道。
+	adminPass := "V03MatrixAdminPass!"
+	resp, raw := doAuthAPIReq(t, http.MethodPost, ts.URL+"/api/v1/auth/setup", nil, "", map[string]string{
+		"username": "admin",
+		"password": adminPass,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("setup admin failed: %d %s", resp.StatusCode, string(raw))
+	}
+	adminCookie := resp.Cookies()[0]
+
+	syntheticAppID := "778899112"
+	resp, raw = doAuthAPIReq(t, http.MethodPost, ts.URL+"/api/v1/accounts", adminCookie, "", map[string]any{
+		"name":                  "V03 Matrix Account",
+		"app_id":                syntheticAppID,
+		"routing_mode":          "openapi_preferred",
+		"allow_cookie_fallback": true,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create account failed: %d %s", resp.StatusCode, string(raw))
+	}
+	var accCreated struct {
+		Account accounts.AccountView `json:"account"`
+	}
+	_ = json.Unmarshal(raw, &accCreated)
+	accID := accCreated.Account.ID
+	if accCreated.Account.AppID != syntheticAppID {
+		t.Fatalf("expected Admin Session to see app_id=%q, got %q", syntheticAppID, accCreated.Account.AppID)
+	}
+	if _, err := tm.SaveInitialTokens(ctx, accID, syntheticAppID, &openapi.TokenResult{
+		AccessToken:  "at-v03-secret",
+		RefreshToken: "rt-v03-secret",
+		ExpiresIn:    3600,
+	}); err != nil {
+		t.Fatalf("SaveInitialTokens: %v", err)
+	}
+	if _, err := accMgr.RefreshRouter(ctx, accID); err != nil {
+		t.Fatalf("RefreshRouter: %v", err)
+	}
+
+	resp, raw = doAuthAPIReq(t, http.MethodPost, ts.URL+"/api/v1/modules/sync/jobs", adminCookie, "", map[string]any{
+		"account_id":      accID,
+		"name":            "V03 Sync Job",
+		"local_root":      srcDir,
+		"remote_cid":      "0",
+		"conflict_policy": "skip_and_record",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create sync job failed: %d %s", resp.StatusCode, string(raw))
+	}
+	var jobCreated struct {
+		Job syncmod.JobView `json:"job"`
+	}
+	_ = json.Unmarshal(raw, &jobCreated)
+	jobID := jobCreated.Job.ID
+
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer whSrv.Close()
+
+	resp, raw = doAuthAPIReq(t, http.MethodPost, ts.URL+"/api/v1/modules/notify/channels", adminCookie, "", map[string]any{
+		"name":         "V03 Notify",
+		"channel_type": "webhook",
+		"webhook_url":  whSrv.URL + "/hook/v03-secret-token",
+		"secret":       "v03-notify-hmac-secret",
+		"events":       []string{"download_task", "offline_task"},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create notify channel failed: %d %s", resp.StatusCode, string(raw))
+	}
+	var chCreated struct {
+		Channel notify.ChannelView `json:"channel"`
+	}
+	_ = json.Unmarshal(raw, &chCreated)
+	chID := chCreated.Channel.ID
+
+	// 3. API Key 管理接口生命周期测试（Admin Session）：非法 scope 拒绝、创建 read/operate、吊销即刻失效、删除。
+	resp, raw = doAuthAPIReq(t, http.MethodPost, ts.URL+"/api/v1/api-keys", adminCookie, "", map[string]any{
+		"name":   "Bad Scope Key",
+		"scopes": []string{"admin"},
+	})
+	assertAPIErrorCode(t, "create invalid scope key", resp, raw, http.StatusBadRequest, "invalid_input")
+
+	resp, raw = doAuthAPIReq(t, http.MethodPost, ts.URL+"/api/v1/api-keys", adminCookie, "", map[string]any{
+		"name":            "ReadOnly Key",
+		"expires_in_days": 30,
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create read api key failed: %d %s", resp.StatusCode, string(raw))
+	}
+	var readKeyCreated struct {
+		APIKey    authweb.APIKeyView `json:"api_key"`
+		SecretKey string             `json:"secret_key"`
+	}
+	_ = json.Unmarshal(raw, &readKeyCreated)
+	readKey := readKeyCreated.SecretKey
+	if !strings.HasPrefix(readKey, authweb.APIKeyPrefix) || len(readKeyCreated.APIKey.Scopes) != 1 || readKeyCreated.APIKey.Scopes[0] != authweb.ScopeRead {
+		t.Fatalf("unexpected read api key response: %+v", readKeyCreated)
+	}
+
+	resp, raw = doAuthAPIReq(t, http.MethodPost, ts.URL+"/api/v1/api-keys", adminCookie, "", map[string]any{
+		"name":   "Operate Key",
+		"scopes": []string{"operate"},
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create operate api key failed: %d %s", resp.StatusCode, string(raw))
+	}
+	var opKeyCreated struct {
+		APIKey    authweb.APIKeyView `json:"api_key"`
+		SecretKey string             `json:"secret_key"`
+	}
+	_ = json.Unmarshal(raw, &opKeyCreated)
+	operateKey := opKeyCreated.SecretKey
+	if len(opKeyCreated.APIKey.Scopes) != 2 {
+		t.Fatalf("expected normalized [read, operate] scopes, got %+v", opKeyCreated.APIKey.Scopes)
+	}
+
+	// 临时 Key 测试吊销即刻返回 401 与永久删除。
+	resp, raw = doAuthAPIReq(t, http.MethodPost, ts.URL+"/api/v1/api-keys", adminCookie, "", map[string]any{
+		"name": "Temp Revoke Key",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create temp key failed: %d %s", resp.StatusCode, string(raw))
+	}
+	var tempKeyCreated struct {
+		APIKey    authweb.APIKeyView `json:"api_key"`
+		SecretKey string             `json:"secret_key"`
+	}
+	_ = json.Unmarshal(raw, &tempKeyCreated)
+
+	resp, raw = doAuthAPIReq(t, http.MethodPost, ts.URL+"/api/v1/api-keys/"+tempKeyCreated.APIKey.ID+"/revoke", adminCookie, "", nil)
+	if resp.StatusCode != http.StatusOK || strings.Contains(string(raw), `"active":true`) {
+		t.Fatalf("revoke api key failed: %d %s", resp.StatusCode, string(raw))
+	}
+	resp, raw = doAuthAPIReq(t, http.MethodGet, ts.URL+"/api/v1/capabilities", nil, tempKeyCreated.SecretKey, nil)
+	assertAPIErrorCode(t, "revoked api key must be 401", resp, raw, http.StatusUnauthorized, "unauthorized")
+
+	// Bearer 零回退原则：即使同时附带有效 Admin Session Cookie，失效 Bearer 也绝不回退至 Cookie。
+	resp, raw = doAuthAPIReq(t, http.MethodGet, ts.URL+"/api/v1/capabilities", adminCookie, tempKeyCreated.SecretKey, nil)
+	assertAPIErrorCode(t, "invalid bearer must not fall back to session cookie", resp, raw, http.StatusUnauthorized, "unauthorized")
+
+	resp, raw = doAuthAPIReq(t, http.MethodDelete, ts.URL+"/api/v1/api-keys/"+tempKeyCreated.APIKey.ID, adminCookie, "", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("delete api key failed: %d %s", resp.StatusCode, string(raw))
+	}
+	resp, raw = doAuthAPIReq(t, http.MethodPost, ts.URL+"/api/v1/api-keys/"+tempKeyCreated.APIKey.ID+"/revoke", adminCookie, "", nil)
+	assertAPIErrorCode(t, "revoke deleted key should 404", resp, raw, http.StatusNotFound, "not_found")
+
+	// GET /api/v1/api-keys 仅返回元数据，严禁包含明文密钥或 key_hash。
+	resp, raw = doAuthAPIReq(t, http.MethodGet, ts.URL+"/api/v1/api-keys", adminCookie, "", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list api keys failed: %d %s", resp.StatusCode, string(raw))
+	}
+	if strings.Contains(string(raw), readKey) || strings.Contains(string(raw), operateKey) || strings.Contains(string(raw), "key_hash") {
+		t.Fatalf("list api keys leaked secret or key_hash: %s", string(raw))
+	}
+
+	// 4. 验证 /api/v1/capabilities 返回 5 个模块、6 项能力、auth 上下文与 download_storage。
+	for _, tc := range []struct {
+		label     string
+		cookie    *http.Cookie
+		bearer    string
+		wantKind  string
+		wantAdmin bool
+		wantLen   int
+	}{
+		{"admin session", adminCookie, "", "session", true, 2},
+		{"read key", nil, readKey, "api_key", false, 1},
+		{"operate key", nil, operateKey, "api_key", false, 2},
+	} {
+		resp, raw := doAuthAPIReq(t, http.MethodGet, ts.URL+"/api/v1/capabilities", tc.cookie, tc.bearer, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s capabilities failed: %d %s", tc.label, resp.StatusCode, string(raw))
+		}
+		var capResp struct {
+			Modules      []module.ModuleMeta `json:"modules"`
+			Capabilities []string            `json:"capabilities"`
+			Auth         struct {
+				Kind    string   `json:"kind"`
+				Scopes  []string `json:"scopes"`
+				IsAdmin bool     `json:"is_admin"`
+			} `json:"auth"`
+			DownloadStorage download.StorageStatus `json:"download_storage"`
+		}
+		if err := json.Unmarshal(raw, &capResp); err != nil {
+			t.Fatalf("unmarshal capabilities: %v", err)
+		}
+		if len(capResp.Modules) != 5 || len(capResp.Capabilities) != 6 {
+			t.Fatalf("%s unexpected modules/caps: %+v", tc.label, capResp)
+		}
+		if capResp.Auth.Kind != tc.wantKind || capResp.Auth.IsAdmin != tc.wantAdmin || len(capResp.Auth.Scopes) != tc.wantLen {
+			t.Fatalf("%s unexpected auth block: %+v", tc.label, capResp.Auth)
+		}
+		if !capResp.DownloadStorage.Configured || !capResp.DownloadStorage.Enabled || !capResp.DownloadStorage.Isolated {
+			t.Fatalf("%s unexpected download_storage: %+v", tc.label, capResp.DownloadStorage)
+		}
+		if strings.Contains(string(raw), dlDir) {
+			t.Fatalf("%s capabilities leaked host downloadDir", tc.label)
+		}
+	}
+
+	// 5. 验证 read Key 权限矩阵：全部只读端点 200（且 accounts 擦除 app_id），全部写操作 403 insufficient_scope，全部高敏管理 403 admin_session_required。
+	readOnlyGETPaths := []string{
+		"/api/v1/capabilities",
+		"/api/v1/settings",
+		"/api/v1/diagnostics/export",
+		"/api/v1/accounts",
+		"/api/v1/accounts/" + accID,
+		"/api/v1/accounts/" + accID + "/dirs",
+		"/api/v1/modules/notify/channels",
+		"/api/v1/modules/notify/channels/" + chID,
+		"/api/v1/modules/sync/summary",
+		"/api/v1/modules/sync/exclude-defaults",
+		"/api/v1/modules/sync/jobs",
+		"/api/v1/modules/sync/jobs/" + jobID,
+		"/api/v1/modules/sync/runs",
+		"/api/v1/modules/sync/files",
+		"/api/v1/modules/sync/issues",
+		"/api/v1/modules/insights/summary",
+		"/api/v1/modules/insights/snapshots",
+		"/api/v1/modules/insights/compares",
+		"/api/v1/modules/insights/naming/audits",
+		"/api/v1/modules/insights/storage/overview?account_id=" + accID,
+		"/api/v1/modules/insights/patrols",
+		"/api/v1/modules/insights/patrols/runs",
+		"/api/v1/modules/download/summary",
+		"/api/v1/modules/download/storage-status",
+		"/api/v1/modules/download/tasks",
+		"/api/v1/modules/offline/summary",
+		"/api/v1/modules/offline/quota?account_id=" + accID,
+		"/api/v1/modules/offline/tasks",
+		"/api/v1/modules/offline/remote-tasks?account_id=" + accID,
+	}
+	for _, p := range readOnlyGETPaths {
+		resp, raw := doAuthAPIReq(t, http.MethodGet, ts.URL+p, nil, readKey, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("read key GET %s expected 200, got %d: %s", p, resp.StatusCode, string(raw))
+		}
+		if strings.HasPrefix(p, "/api/v1/accounts") && strings.Contains(string(raw), syntheticAppID) {
+			t.Fatalf("read key GET %s MUST strip app_id, leaked %q in: %s", p, syntheticAppID, string(raw))
+		}
+	}
+
+	// 验证 read Key 可以建立 SSE 连接接收 connected 握手。
+	sseReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/events", nil)
+	sseReq.Header.Set("Authorization", "Bearer "+readKey)
+	sseCtx, cancelSSE := context.WithTimeout(ctx, 2*time.Second)
+	defer cancelSSE()
+	sseResp, err := http.DefaultClient.Do(sseReq.WithContext(sseCtx))
+	if err != nil {
+		t.Fatalf("read key SSE failed: %v", err)
+	}
+	if sseResp.StatusCode != http.StatusOK {
+		t.Fatalf("read key SSE expected 200, got %d", sseResp.StatusCode)
+	}
+	sseLine, _ := bufio.NewReader(sseResp.Body).ReadString('\n')
+	_ = sseResp.Body.Close()
+	if !strings.Contains(sseLine, "event: connected") {
+		t.Fatalf("expected SSE connected handshake, got %q", sseLine)
+	}
+
+	// 验证 Admin Session 访问 /api/v1/accounts 与 /api/v1/accounts/{id} 仍可看到 app_id。
+	resp, raw = doAuthAPIReq(t, http.MethodGet, ts.URL+"/api/v1/accounts/"+accID, adminCookie, "", nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), syntheticAppID) {
+		t.Fatalf("admin session GET /accounts/{id} should include app_id: %d %s", resp.StatusCode, string(raw))
+	}
+
+	// operate 端点：read Key 一律 403 insufficient_scope。
+	operateEndpoints := []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodPost, "/api/v1/accounts/" + accID + "/probe", nil},
+		{http.MethodPost, "/api/v1/modules/sync/probe-source", map[string]string{"path": srcDir}},
+		{http.MethodPost, "/api/v1/modules/sync/jobs", map[string]any{"account_id": accID, "name": "x", "local_root": srcDir}},
+		{http.MethodPut, "/api/v1/modules/sync/jobs/" + jobID, map[string]any{"name": "x"}},
+		{http.MethodPatch, "/api/v1/modules/sync/jobs/" + jobID, map[string]any{"name": "x"}},
+		{http.MethodDelete, "/api/v1/modules/sync/jobs/" + jobID, nil},
+		{http.MethodPost, "/api/v1/modules/sync/jobs/" + jobID + "/run", nil},
+		{http.MethodPost, "/api/v1/modules/sync/jobs/" + jobID + "/pause", nil},
+		{http.MethodPost, "/api/v1/modules/sync/jobs/" + jobID + "/cancel", nil},
+		{http.MethodPost, "/api/v1/modules/sync/issues/nonexistent/acknowledge", nil},
+		{http.MethodPost, "/api/v1/modules/insights/snapshots", map[string]any{"account_id": accID}},
+		{http.MethodPost, "/api/v1/modules/insights/compares", map[string]any{"account_id": accID, "sync_job_id": jobID}},
+		{http.MethodPost, "/api/v1/modules/insights/naming/audits", map[string]any{"source_type": "local", "account_id": accID, "sync_job_id": jobID}},
+		{http.MethodPost, "/api/v1/modules/insights/patrols", map[string]any{"account_id": accID, "name": "p", "schedule_cron": "0 3 * * 1"}},
+		{http.MethodPost, "/api/v1/modules/download/tasks", map[string]any{"account_id": accID, "source_type": "file", "pick_code": "pc-1", "file_name": "notes.txt"}},
+		{http.MethodPost, "/api/v1/modules/offline/tasks", map[string]any{"account_id": accID, "url": "https://files.example.com/a.bin"}},
+		{http.MethodPost, "/api/v1/modules/offline/sync-remote", map[string]any{"account_id": accID}},
+		{http.MethodDelete, "/api/v1/modules/offline/tasks/nonexistent", nil},
+	}
+	for _, ep := range operateEndpoints {
+		resp, raw := doAuthAPIReq(t, ep.method, ts.URL+ep.path, nil, readKey, ep.body)
+		assertAPIErrorCode(t, "read key "+ep.method+" "+ep.path, resp, raw, http.StatusForbidden, "insufficient_scope")
+	}
+
+	// 高敏管理独占端点：read Key 与 operate Key 一律 403 admin_session_required！
+	adminOnlyEndpoints := []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodGet, "/api/v1/auth/me", nil},
+		{http.MethodPost, "/api/v1/auth/logout", nil},
+		{http.MethodGet, "/api/v1/api-keys", nil},
+		{http.MethodPost, "/api/v1/api-keys", map[string]any{"name": "hijack"}},
+		{http.MethodPost, "/api/v1/api-keys/" + readKeyCreated.APIKey.ID + "/revoke", nil},
+		{http.MethodDelete, "/api/v1/api-keys/" + readKeyCreated.APIKey.ID, nil},
+		{http.MethodPut, "/api/v1/settings", map[string]any{"theme": "dark"}},
+		{http.MethodPatch, "/api/v1/settings", map[string]any{"theme": "dark"}},
+		{http.MethodPost, "/api/v1/settings/password", map[string]any{"current_password": adminPass, "new_password": "NewPassword999!"}},
+		{http.MethodPost, "/api/v1/accounts", map[string]any{"name": "hijack"}},
+		{http.MethodPut, "/api/v1/accounts/" + accID, map[string]any{"name": "hijack"}},
+		{http.MethodPatch, "/api/v1/accounts/" + accID, map[string]any{"name": "hijack"}},
+		{http.MethodDelete, "/api/v1/accounts/" + accID, nil},
+		{http.MethodPut, "/api/v1/accounts/" + accID + "/routing", map[string]any{"routing_mode": "cookie_only"}},
+		{http.MethodPost, "/api/v1/accounts/" + accID + "/openapi/qr/start", map[string]any{}},
+		{http.MethodGet, "/api/v1/accounts/" + accID + "/openapi/qr/status?session_id=s1", nil},
+		{http.MethodDelete, "/api/v1/accounts/" + accID + "/openapi/qr?session_id=s1", nil},
+		{http.MethodPost, "/api/v1/accounts/" + accID + "/cookie/qr/start", map[string]any{}},
+		{http.MethodGet, "/api/v1/accounts/" + accID + "/cookie/qr/status?session_id=s1", nil},
+		{http.MethodPost, "/api/v1/accounts/" + accID + "/cookie/import", map[string]any{"cookie": "UID=1_A1_1; CID=2; SEID=3"}},
+		{http.MethodPost, "/api/v1/accounts/" + accID + "/resume-risk", nil},
+		{http.MethodPost, "/api/v1/modules/notify/channels", map[string]any{"name": "x", "channel_type": "webhook", "webhook_url": "https://example.com/hook"}},
+		{http.MethodPut, "/api/v1/modules/notify/channels/" + chID, map[string]any{"name": "x"}},
+		{http.MethodPatch, "/api/v1/modules/notify/channels/" + chID, map[string]any{"name": "x"}},
+		{http.MethodDelete, "/api/v1/modules/notify/channels/" + chID, nil},
+		{http.MethodPost, "/api/v1/modules/notify/channels/" + chID + "/test", nil},
+	}
+	for _, ep := range adminOnlyEndpoints {
+		for _, keyTC := range []struct {
+			label string
+			key   string
+		}{
+			{"read key", readKey},
+			{"operate key", operateKey},
+		} {
+			resp, raw := doAuthAPIReq(t, ep.method, ts.URL+ep.path, nil, keyTC.key, ep.body)
+			assertAPIErrorCode(t, keyTC.label+" "+ep.method+" "+ep.path, resp, raw, http.StatusForbidden, "admin_session_required")
+		}
+	}
+
+	// 6. 验证 operate Key 读写全通，且 accounts / probe 响应同样擦除 app_id。
+	resp, raw = doAuthAPIReq(t, http.MethodGet, ts.URL+"/api/v1/accounts", nil, operateKey, nil)
+	if resp.StatusCode != http.StatusOK || strings.Contains(string(raw), syntheticAppID) {
+		t.Fatalf("operate key GET /accounts failed or leaked app_id: %d %s", resp.StatusCode, string(raw))
+	}
+	resp, raw = doAuthAPIReq(t, http.MethodPost, ts.URL+"/api/v1/accounts/"+accID+"/probe", nil, operateKey, nil)
+	if resp.StatusCode != http.StatusOK || strings.Contains(string(raw), syntheticAppID) {
+		t.Fatalf("operate key POST /accounts/{id}/probe failed or leaked app_id: %d %s", resp.StatusCode, string(raw))
+	}
+
+	// operate Key 下载隔离校验：拒绝 /sources，接受合规子目录。
+	resp, raw = doAuthAPIReq(t, http.MethodPost, ts.URL+"/api/v1/modules/download/tasks", nil, operateKey, map[string]any{
+		"account_id":  accID,
+		"source_type": "file",
+		"pick_code":   "pc-notes",
+		"file_name":   "notes.txt",
+		"dest_subdir": "/sources/bad",
+	})
+	assertAPIErrorCode(t, "operate key download /sources rejection", resp, raw, http.StatusBadRequest, "path_isolation_violation")
+
+	resp, raw = doAuthAPIReq(t, http.MethodPost, ts.URL+"/api/v1/modules/download/tasks", nil, operateKey, map[string]any{
+		"account_id":    accID,
+		"source_type":   "file",
+		"pick_code":     "pc-notes",
+		"file_name":     "notes.txt",
+		"expected_size": len(dlBytes),
+		"expected_sha1": dlSHA1,
+		"dest_subdir":   "e2e_ok",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("operate key create download task failed: %d %s", resp.StatusCode, string(raw))
+	}
+
+	// operate Key 提交离线下载任务 + 手动对账同步 + 仅删本地记录。
+	resp, raw = doAuthAPIReq(t, http.MethodPost, ts.URL+"/api/v1/modules/offline/tasks", nil, operateKey, map[string]any{
+		"account_id": accID,
+		"url":        "magnet:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01&tr=https://tracker.example.com/a?passkey=raw_passkey_do_not_leak",
+		"target_cid": "0",
+	})
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("operate key submit offline task failed: %d %s", resp.StatusCode, string(raw))
+	}
+	var offSubmitted offline.SubmitResult
+	_ = json.Unmarshal(raw, &offSubmitted)
+	if len(offSubmitted.Tasks) != 1 || strings.Contains(string(raw), "raw_passkey_do_not_leak") {
+		t.Fatalf("unexpected offline submit response: %s", string(raw))
+	}
+	resp, raw = doAuthAPIReq(t, http.MethodPost, ts.URL+"/api/v1/modules/offline/sync-remote", nil, operateKey, map[string]any{"account_id": accID})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("operate key offline sync-remote failed: %d %s", resp.StatusCode, string(raw))
+	}
+
+	// 7. 验证 Streamable HTTP POST /api/v1/mcp 最小权限双检。
+	resp, raw = doAuthAPIReq(t, http.MethodPost, ts.URL+"/api/v1/mcp", nil, readKey, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "notifications/initialized",
+	})
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 for MCP notification, got %d %s", resp.StatusCode, string(raw))
+	}
+	resp, raw = doAuthAPIReq(t, http.MethodPost, ts.URL+"/api/v1/mcp", nil, readKey, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/list",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("read key MCP tools/list failed: %d %s", resp.StatusCode, string(raw))
+	}
+	var mcpListResp struct {
+		Result mcp.ToolsListResult `json:"result"`
+	}
+	_ = json.Unmarshal(raw, &mcpListResp)
+	if len(mcpListResp.Result.Tools) != 11 {
+		t.Fatalf("expected 11 read tools via HTTP MCP for read key, got %d", len(mcpListResp.Result.Tools))
+	}
+
+	resp, raw = doAuthAPIReq(t, http.MethodPost, ts.URL+"/api/v1/mcp", nil, readKey, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "deck_submit_offline_task", "arguments": map[string]any{"account_id": accID, "url": "https://example.com/a.bin"}},
+	})
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), "insufficient_scope") {
+		t.Fatalf("read key calling operate MCP tool must be denied with insufficient_scope, got %d %s", resp.StatusCode, string(raw))
+	}
+
+	resp, raw = doAuthAPIReq(t, http.MethodPost, ts.URL+"/api/v1/mcp", nil, operateKey, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tools/list",
+	})
+	var mcpOpListResp struct {
+		Result mcp.ToolsListResult `json:"result"`
+	}
+	_ = json.Unmarshal(raw, &mcpOpListResp)
+	if len(mcpOpListResp.Result.Tools) != 17 {
+		t.Fatalf("expected 17 tools via HTTP MCP for operate key, got %d", len(mcpOpListResp.Result.Tools))
+	}
+
+	// 8. 验证脱敏诊断导出包含 download、offline 与 api_keys 摘要且零敏感泄露（含 key_hash / 明文 Key / DownloadDir / 原始离线 URL）。
+	var storedHashes []string
+	if rows, err := database.QueryContext(ctx, `SELECT key_hash FROM api_keys`); err == nil {
+		for rows.Next() {
+			var h string
+			if err := rows.Scan(&h); err == nil && h != "" {
+				storedHashes = append(storedHashes, h)
+			}
+		}
+		_ = rows.Close()
+	}
+
+	resp, raw = doAuthAPIReq(t, http.MethodGet, ts.URL+"/api/v1/diagnostics/export", nil, readKey, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("diagnostics export failed: %d %s", resp.StatusCode, string(raw))
+	}
+	diagText := string(raw)
+	var diag map[string]any
+	if err := json.Unmarshal(raw, &diag); err != nil {
+		t.Fatalf("unmarshal diagnostics: %v", err)
+	}
+	if _, ok := diag["download"].(map[string]any); !ok {
+		t.Fatalf("diagnostics missing download section: %s", diagText)
+	}
+	if _, ok := diag["offline"].(map[string]any); !ok {
+		t.Fatalf("diagnostics missing offline section: %s", diagText)
+	}
+	apiKeysDiag, ok := diag["api_keys"].(map[string]any)
+	if !ok || int(apiKeysDiag["total"].(float64)) != 2 || int(apiKeysDiag["active"].(float64)) != 2 {
+		t.Fatalf("unexpected diagnostics api_keys section: %+v", diag["api_keys"])
+	}
+
+	forbiddenInDiag := append([]string{
+		dlDir,
+		srcDir,
+		dataDir,
+		syntheticAppID,
+		adminPass,
+		readKey,
+		operateKey,
+		"signed_cdn_secret_xyz",
+		"raw_passkey_do_not_leak",
+		"remote_offline_secret",
+		"v03-notify-hmac-secret",
+		"v03-secret-token",
+		"at-v03-secret",
+		"rt-v03-secret",
+	}, storedHashes...)
+	for _, secret := range forbiddenInDiag {
+		if secret != "" && strings.Contains(diagText, secret) {
+			t.Fatalf("diagnostics export leaked sensitive value %q!", secret)
+		}
+	}
+
+	// 最后清理本地离线记录，验证返回 local_only: true。
+	resp, raw = doAuthAPIReq(t, http.MethodDelete, ts.URL+"/api/v1/modules/offline/tasks/"+offSubmitted.Tasks[0].ID, nil, operateKey, nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"local_only":true`) {
+		t.Fatalf("operate key delete local offline task failed: %d %s", resp.StatusCode, string(raw))
 	}
 }
