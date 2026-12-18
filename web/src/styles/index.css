@@ -1501,3 +1501,79 @@ body {
     align-items: stretch;
   }
 }
+
+/* v0.3 单选卡片与密钥/代码展示块（严格仅引用 tokens.css 语义变量） */
+.deck-radio-card {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border-radius: var(--radius-control);
+  border: var(--border-width) solid var(--color-control-border);
+  background-color: var(--color-surface);
+  color: var(--color-text);
+  cursor: pointer;
+  min-width: 0;
+  transition:
+    background-color var(--duration-fast) ease,
+    border-color var(--duration-fast) ease,
+    color var(--duration-fast) ease;
+}
+
+.deck-radio-card:hover:not([data-selected="true"]) {
+  background-color: var(--color-surface-hover);
+  border-color: var(--color-control-border-hover);
+}
+
+.deck-radio-card:active:not([data-selected="true"]) {
+  background-color: var(--color-surface-active);
+  border-color: var(--color-control-border-active);
+}
+
+.deck-radio-card[data-selected="true"] {
+  background-color: var(--color-selected-bg);
+  color: var(--color-selected-fg);
+  border-color: var(--color-primary);
+}
+
+.deck-radio-card[data-selected="true"] .deck-text-muted {
+  color: var(--color-selected-fg);
+}
+
+.deck-secret-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-control);
+  border: var(--border-width) solid var(--color-control-border);
+  background-color: var(--color-bg);
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
+.deck-code-snippet {
+  margin: 0;
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-control);
+  border: var(--border-width) solid var(--color-border);
+  background-color: var(--color-bg);
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
+  overflow-x: auto;
+  max-width: 100%;
+  white-space: pre;
+  tab-size: 2;
+}
+
+@media (max-width: 767px) {
+  .deck-radio-card {
+    min-height: var(--control-h-touch);
+  }
+}

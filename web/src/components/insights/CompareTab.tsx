@@ -9,6 +9,7 @@ import {
   type SyncJobView,
   type TreeSnapshot,
 } from "../../api";
+import type { AppRoute } from "../../router";
 import { useLiveStream } from "../../sse";
 import {
   COMPARE_CATEGORIES,
@@ -46,20 +47,24 @@ export function CompareTab({
   accounts,
   syncJobs,
   selectedAccountId,
+  downloadEnabled,
   refreshSignal,
   createDrawerOpen,
   onOpenCreateDrawer,
   onCloseCreateDrawer,
   onDataChanged,
+  onNavigate,
 }: {
   accounts: AccountView[];
   syncJobs: SyncJobView[];
   selectedAccountId: string;
+  downloadEnabled: boolean;
   refreshSignal: number;
   createDrawerOpen: boolean;
   onOpenCreateDrawer: () => void;
   onCloseCreateDrawer: () => void;
   onDataChanged: () => void;
+  onNavigate: (route: AppRoute, query?: Record<string, string | undefined>) => void;
 }) {
   const { pushToast } = useToast();
   const stream = useLiveStream();
@@ -503,6 +508,22 @@ export function CompareTab({
                   >
                     <IconStop size={16} />
                     <span>取消比对</span>
+                  </Button>
+                ) : null}
+                {downloadEnabled && selectedRun.remote_only_count > 0 ? (
+                  <Button
+                    variant="secondary"
+                    compact
+                    disabled={selectedRun.status !== "completed"}
+                    onClick={() =>
+                      onNavigate("tasks", {
+                        tab: "download",
+                        compare_run_id: selectedRun.id,
+                      })
+                    }
+                  >
+                    <IconDownload size={16} />
+                    <span>补全下载云端独有项（{selectedRun.remote_only_count}）</span>
                   </Button>
                 ) : null}
                 <Button

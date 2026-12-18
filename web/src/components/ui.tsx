@@ -212,7 +212,15 @@ export function EmptyState({
   );
 }
 
-export function CopyButton({ value, label = "复制" }: { value: string; label?: string }) {
+export function CopyButton({
+  value,
+  label = "复制",
+  ariaLabel,
+}: {
+  value: string;
+  label?: string;
+  ariaLabel?: string;
+}) {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = async () => {
@@ -230,7 +238,7 @@ export function CopyButton({ value, label = "复制" }: { value: string; label?:
       variant="ghost"
       compact
       onClick={() => void handleCopy()}
-      aria-label={`${label}：${value}`}
+      aria-label={ariaLabel ?? `${label}：${value}`}
       title={copied ? "已复制" : label}
     >
       <IconCopy size={16} />

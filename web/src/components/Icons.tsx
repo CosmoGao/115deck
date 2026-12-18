@@ -380,3 +380,35 @@ export function IconFileText(props: IconProps) {
     </BaseIcon>
   );
 }
+
+export function IconCloudDownload(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <path d="M12 13v8" />
+      <path d="m8.5 17.5 3.5 3.5 3.5-3.5" />
+      <path d="M20 16.5A4.5 4.5 0 0 0 17.5 8h-1.26A7 7 0 1 0 4 14.5" />
+    </BaseIcon>
+  );
+}
+
+export function IconBan(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <circle cx="12" cy="12" r="9" />
+      <line x1="5.6" y1="5.6" x2="18.4" y2="18.4" />
+    </BaseIcon>
+  );
+}
+
+export function IconList(props: IconProps) {
+  return (
+    <BaseIcon {...props}>
+      <line x1="8" y1="6" x2="21" y2="6" />
+      <line x1="8" y1="12" x2="21" y2="12" />
+      <line x1="8" y1="18" x2="21" y2="18" />
+      <line x1="3" y1="6" x2="3.01" y2="6" />
+      <line x1="3" y1="12" x2="3.01" y2="12" />
+      <line x1="3" y1="18" x2="3.01" y2="18" />
+    </BaseIcon>
+  );
+}

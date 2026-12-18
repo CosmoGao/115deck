@@ -60,6 +60,8 @@ export interface ProviderCapabilities {
   upload_oss: boolean;
   upload_resume: boolean;
   export_dir: boolean;
+  download_url?: boolean;
+  offline_task?: boolean;
 }
 
 export interface AccountCapabilitySummary {
@@ -71,11 +73,27 @@ export interface AccountCapabilitySummary {
   capabilities: ProviderCapabilities;
 }
 
+export interface CapabilitiesAuthSummary {
+  kind: string;
+  scopes: string[];
+  is_admin: boolean;
+}
+
+export interface DownloadStorageStatus {
+  configured: boolean;
+  enabled: boolean;
+  isolated: boolean;
+  mount_status: "rw" | "ro" | "unknown" | "" | string;
+  reason?: string;
+}
+
 export interface CapabilitiesResponse {
   version: string;
   modules: ModuleMeta[];
   capabilities: string[];
   accounts?: AccountCapabilitySummary[];
+  auth?: CapabilitiesAuthSummary;
+  download_storage?: DownloadStorageStatus;
 }
 
 export interface OpenAPICredentialView {
@@ -842,15 +860,265 @@ export interface UpdatePatrolInput {
   notify_only_on_issues?: boolean;
 }
 
+// --- 校验补全下载模块（v0.3 Download）契约类型 ---
+
+export type DownloadSourceType = "file" | "dir" | "compare_remote_only";
+export type DownloadConflictPolicy = "skip_and_record" | "rename_with_suffix";
+
+export interface DownloadTask {
+  id: string;
+  account_id: string;
+  name: string;
+  source_type: DownloadSourceType | string;
+  remote_cid: string;
+  remote_path_display: string;
+  compare_run_id?: string;
+  dest_subdir: string;
+  conflict_policy: DownloadConflictPolicy | string;
+  concurrency: number;
+  file_interval_ms: number;
+  jitter_ms: number;
+  rate_limit_kbps: number;
+  status: string;
+  total_files: number;
+  completed_files: number;
+  skipped_files: number;
+  conflict_files: number;
+  failed_files: number;
+  total_bytes: number;
+  downloaded_bytes: number;
+  channel_used?: string;
+  error_message?: string;
+  created_at: string;
+  started_at?: string | null;
+  finished_at?: string | null;
+  updated_at: string;
+  running: boolean;
+  resumable: boolean;
+}
+
+export interface DownloadItem {
+  id: string;
+  task_id: string;
+  account_id: string;
+  remote_file_id?: string;
+  remote_pick_code: string;
+  remote_path?: string;
+  file_name: string;
+  rel_path: string;
+  expected_size: number;
+  expected_sha1?: string;
+  downloaded_bytes: number;
+  verified_sha1?: string;
+  part_rel_path?: string;
+  final_rel_path?: string;
+  etag?: string;
+  status: string;
+  attempts: number;
+  conflict_reason?: string;
+  last_error?: string;
+  created_at: string;
+  updated_at: string;
+  completed_at?: string | null;
+}
+
+export interface DownloadSummary {
+  total_tasks: number;
+  active_tasks: number;
+  pending_tasks: number;
+  paused_tasks: number;
+  completed_tasks: number;
+  failed_tasks: number;
+  total_files: number;
+  completed_files: number;
+  skipped_files: number;
+  conflict_files: number;
+  failed_files: number;
+  total_bytes: number;
+  downloaded_bytes: number;
+  storage: DownloadStorageStatus;
+}
+
+export interface CreateDownloadTaskInput {
+  account_id?: string;
+  name?: string;
+  source_type: DownloadSourceType;
+  pick_code?: string;
+  file_id?: string;
+  file_name?: string;
+  remote_path?: string;
+  expected_size?: number;
+  expected_sha1?: string;
+  remote_cid?: string;
+  remote_path_display?: string;
+  use_cache?: boolean;
+  compare_run_id?: string;
+  item_ids?: number[];
+  dest_subdir?: string;
+  conflict_policy?: DownloadConflictPolicy;
+  concurrency?: number;
+  file_interval_ms?: number;
+  jitter_ms?: number;
+  rate_limit_kbps?: number;
+}
+
+export interface DeleteDownloadTaskResult {
+  ok: boolean;
+  local_only: boolean;
+  cleaned_part_files: number;
+}
+
+// --- 离线下载编排模块（v0.3 Offline，严格云端零删改）契约类型 ---
+
+export type OfflineTaskStatus = "submitted" | "pending" | "downloading" | "completed" | "failed" | "unknown";
+
+export interface OfflineTask {
+  id: string;
+  account_id: string;
+  source_url_masked: string;
+  source_url_hash: string;
+  url_scheme: string;
+  target_cid: string;
+  target_path_display: string;
+  remote_info_hash?: string;
+  remote_file_id?: string;
+  remote_name?: string;
+  size_bytes: number;
+  status: OfflineTaskStatus | string;
+  remote_status_code: number;
+  progress_percent: number;
+  channel_used?: string;
+  notify_sent: boolean;
+  error_message?: string;
+  submitted_at: string;
+  last_synced_at?: string | null;
+  completed_at?: string | null;
+  updated_at: string;
+}
+
+export interface OfflineSummary {
+  account_id?: string;
+  total_tasks: number;
+  active_tasks: number;
+  submitted_tasks: number;
+  pending_tasks: number;
+  downloading_tasks: number;
+  completed_tasks: number;
+  failed_tasks: number;
+  unknown_tasks: number;
+  last_synced_at?: string | null;
+}
+
+export interface OfflineQuota {
+  account_id: string;
+  available: boolean;
+  total: number;
+  used: number;
+  remain: number;
+  channel_used?: ChannelType | string;
+  message?: string;
+}
+
+export interface OfflineRemoteTask {
+  info_hash: string;
+  name: string;
+  size: number;
+  url_masked?: string;
+  target_cid?: string;
+  file_id?: string;
+  status_code: number;
+  status: OfflineTaskStatus | string;
+  percent_done: number;
+  added_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface OfflineRemoteTaskList {
+  account_id: string;
+  page: number;
+  page_count: number;
+  page_size: number;
+  total: number;
+  quota_total?: number;
+  quota_remain?: number;
+  tasks: OfflineRemoteTask[];
+  channel_used?: ChannelType | string;
+}
+
+export interface OfflineSubmitInput {
+  account_id: string;
+  url?: string;
+  urls?: string[];
+  target_cid?: string;
+  target_path_display?: string;
+}
+
+export interface OfflineSubmitResult {
+  account_id: string;
+  target_cid: string;
+  channel_used?: ChannelType | string;
+  submitted_count: number;
+  failed_count: number;
+  tasks: OfflineTask[];
+}
+
+export interface OfflineSyncResult {
+  account_id: string;
+  channel_used?: ChannelType | string;
+  pages_fetched: number;
+  remote_count: number;
+  checked_local: number;
+  updated_count: number;
+  completed_count: number;
+  failed_count: number;
+  notified_count: number;
+  synced_at: string;
+}
+
+// --- 分级 API Key（v0.3，Admin Session 独占管理）契约类型 ---
+
+export type ApiKeyScope = "read" | "operate";
+
+export interface ApiKeyView {
+  id: string;
+  name: string;
+  key_prefix: string;
+  scopes: ApiKeyScope[];
+  expires_at?: string | null;
+  revoked_at?: string | null;
+  last_used_at?: string | null;
+  created_at: string;
+  active: boolean;
+}
+
+export interface CreateApiKeyInput {
+  name: string;
+  scopes?: ApiKeyScope[];
+  expires_in_days?: number;
+  expires_at?: string;
+}
+
+export interface CreateApiKeyResponse {
+  api_key: ApiKeyView;
+  secret_key: string;
+}
+
+export interface ApiErrorItem {
+  index: number;
+  message: string;
+}
+
 export class ApiError extends Error {
   status: number;
   code: string;
+  items?: ApiErrorItem[];
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, items?: ApiErrorItem[]) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
+    this.items = items;
   }
 }
 
@@ -858,6 +1126,7 @@ interface ApiErrorPayload {
   error?: {
     code?: string;
     message?: string;
+    items?: ApiErrorItem[];
   };
 }
 
@@ -907,7 +1176,7 @@ async function requestJSON<T>(url: string, init?: RequestInit & { skipAuthRedire
         listener();
       }
     }
-    throw new ApiError(res.status, code, msg);
+    throw new ApiError(res.status, code, msg, errBody?.error?.items);
   }
 
   return parsed as T;
@@ -1285,4 +1554,96 @@ export const api = {
     page?: number;
     page_size?: number;
   }) => requestJSON<PaginatedResponse<PatrolRun>>(withQuery("/api/v1/modules/insights/patrols/runs", params)),
+
+  // 校验补全下载模块（v0.3 Download，独立 /downloads 卷物理隔离 & SHA-1 原子落盘）
+  getDownloadSummary: (accountId?: string) =>
+    requestJSON<DownloadSummary>(withQuery("/api/v1/modules/download/summary", { account_id: accountId })),
+  getDownloadStorageStatus: () => requestJSON<DownloadStorageStatus>("/api/v1/modules/download/storage-status"),
+  listDownloadTasks: (params: {
+    account_id?: string;
+    status?: string;
+    limit?: number;
+    offset?: number;
+    page?: number;
+    page_size?: number;
+  } = {}) => requestJSON<{ items: DownloadTask[]; total: number }>(withQuery("/api/v1/modules/download/tasks", params)),
+  createDownloadTask: (input: CreateDownloadTaskInput) =>
+    requestJSON<{ task: DownloadTask }>("/api/v1/modules/download/tasks", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  getDownloadTask: (id: string) =>
+    requestJSON<{ task: DownloadTask }>(`/api/v1/modules/download/tasks/${encodeURIComponent(id)}`),
+  listDownloadTaskItems: (
+    id: string,
+    params: { status?: string; search?: string; page?: number; page_size?: number } = {}
+  ) =>
+    requestJSON<PaginatedResponse<DownloadItem>>(
+      withQuery(`/api/v1/modules/download/tasks/${encodeURIComponent(id)}/items`, params)
+    ),
+  pauseDownloadTask: (id: string) =>
+    requestJSON<{ task: DownloadTask }>(`/api/v1/modules/download/tasks/${encodeURIComponent(id)}/pause`, {
+      method: "POST",
+    }),
+  resumeDownloadTask: (id: string) =>
+    requestJSON<{ task: DownloadTask }>(`/api/v1/modules/download/tasks/${encodeURIComponent(id)}/resume`, {
+      method: "POST",
+    }),
+  cancelDownloadTask: (id: string) =>
+    requestJSON<{ task: DownloadTask }>(`/api/v1/modules/download/tasks/${encodeURIComponent(id)}/cancel`, {
+      method: "POST",
+    }),
+  deleteDownloadTask: (id: string, cleanupPart = false) =>
+    requestJSON<DeleteDownloadTaskResult>(
+      withQuery(`/api/v1/modules/download/tasks/${encodeURIComponent(id)}`, { cleanup_part: cleanupPart }),
+      { method: "DELETE" }
+    ),
+
+  // 离线下载编排模块（v0.3 Offline，严格云端零删改）
+  getOfflineSummary: (accountId?: string) =>
+    requestJSON<OfflineSummary>(withQuery("/api/v1/modules/offline/summary", { account_id: accountId })),
+  getOfflineQuota: (accountId: string) =>
+    requestJSON<OfflineQuota>(withQuery("/api/v1/modules/offline/quota", { account_id: accountId })),
+  listOfflineTasks: (params: {
+    account_id?: string;
+    status?: string;
+    page?: number;
+    page_size?: number;
+  } = {}) => requestJSON<PaginatedResponse<OfflineTask>>(withQuery("/api/v1/modules/offline/tasks", params)),
+  submitOfflineTasks: (input: OfflineSubmitInput) =>
+    requestJSON<OfflineSubmitResult>("/api/v1/modules/offline/tasks", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  getOfflineTask: (id: string) =>
+    requestJSON<{ task: OfflineTask }>(`/api/v1/modules/offline/tasks/${encodeURIComponent(id)}`),
+  deleteOfflineLocalTask: (id: string) =>
+    requestJSON<{ ok: boolean; local_only: boolean }>(`/api/v1/modules/offline/tasks/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  listOfflineRemoteTasks: (accountId: string, page = 1) =>
+    requestJSON<OfflineRemoteTaskList>(
+      withQuery("/api/v1/modules/offline/remote-tasks", { account_id: accountId, page })
+    ),
+  syncOfflineRemote: (accountId: string) =>
+    requestJSON<OfflineSyncResult>("/api/v1/modules/offline/sync-remote", {
+      method: "POST",
+      body: JSON.stringify({ account_id: accountId }),
+    }),
+
+  // 分级 API Key 生命周期管理（仅管理员 Session 允许访问）
+  listApiKeys: () => requestJSON<{ items: ApiKeyView[] }>("/api/v1/api-keys"),
+  createApiKey: (input: CreateApiKeyInput) =>
+    requestJSON<CreateApiKeyResponse>("/api/v1/api-keys", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  revokeApiKey: (id: string) =>
+    requestJSON<{ api_key: ApiKeyView }>(`/api/v1/api-keys/${encodeURIComponent(id)}/revoke`, {
+      method: "POST",
+    }),
+  deleteApiKey: (id: string) =>
+    requestJSON<{ ok: boolean }>(`/api/v1/api-keys/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
 };

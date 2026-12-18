@@ -9,6 +9,7 @@ import {
 } from "./api";
 import { BRAND } from "./brand";
 import {
+  IconCloudDownload,
   IconDashboard,
   IconInsights,
   IconLink,
@@ -30,6 +31,9 @@ import { SyncPage } from "./pages/SyncPage";
 
 const InsightsPage = lazy(() =>
   import("./pages/InsightsPage").then((mod) => ({ default: mod.InsightsPage }))
+);
+const TasksPage = lazy(() =>
+  import("./pages/TasksPage").then((mod) => ({ default: mod.TasksPage }))
 );
 import { routeToPath, useAppRouter, type AppRoute } from "./router";
 import { LiveStreamProvider } from "./sse";
@@ -202,6 +206,24 @@ function AppInner() {
     );
   }, [capabilities]);
 
+  const downloadEnabled = useMemo(() => {
+    if (!capabilities) return false;
+    return (
+      capabilities.modules.some((m) => m.id === "download" && m.enabled) ||
+      capabilities.capabilities.includes("download_url")
+    );
+  }, [capabilities]);
+
+  const offlineEnabled = useMemo(() => {
+    if (!capabilities) return false;
+    return (
+      capabilities.modules.some((m) => m.id === "offline" && m.enabled) ||
+      capabilities.capabilities.includes("offline_task")
+    );
+  }, [capabilities]);
+
+  const tasksEnabled = downloadEnabled || offlineEnabled;
+
   const notifyEnabled = useMemo(() => {
     if (!capabilities) return false;
     return (
@@ -220,13 +242,18 @@ function AppInner() {
     if (insightsEnabled) {
       list.push({ route: "insights", label: "盘库与治理", icon: <IconInsights size={20} /> });
     }
+    if (tasksEnabled) {
+      list.push({ route: "tasks", label: "下载与离线", icon: <IconCloudDownload size={20} /> });
+    }
     list.push({ route: "connections", label: "连接与凭证", icon: <IconLink size={20} /> });
     list.push({ route: "settings", label: "通知与设置", icon: <IconSettings size={20} /> });
     return list;
-  }, [syncEnabled, insightsEnabled]);
+  }, [syncEnabled, insightsEnabled, tasksEnabled]);
 
   const activeRoute: AppRoute =
-    (location.route === "sync" && !syncEnabled) || (location.route === "insights" && !insightsEnabled)
+    (location.route === "sync" && !syncEnabled) ||
+    (location.route === "insights" && !insightsEnabled) ||
+    (location.route === "tasks" && !tasksEnabled)
       ? "dashboard"
       : location.route;
 
@@ -380,6 +407,8 @@ function AppInner() {
                 health={health}
                 syncEnabled={syncEnabled}
                 insightsEnabled={insightsEnabled}
+                downloadEnabled={downloadEnabled}
+                offlineEnabled={offlineEnabled}
                 onNavigate={navigate}
               />
             ) : activeRoute === "sync" && syncEnabled ? (
@@ -401,7 +430,27 @@ function AppInner() {
                 <InsightsPage
                   initialParams={location.params}
                   syncEnabled={syncEnabled}
+                  downloadEnabled={downloadEnabled}
                   onNavigateTab={(query) => navigate("insights", query)}
+                  onNavigate={navigate}
+                />
+              </Suspense>
+            ) : activeRoute === "tasks" && tasksEnabled ? (
+              <Suspense
+                fallback={
+                  <div className="deck-main-inner">
+                    <div className="deck-card flex items-center gap-2" role="status" aria-live="polite">
+                      <span className="deck-spinner" aria-hidden="true" />
+                      <span className="deck-text-muted">正在加载下载与离线模块…</span>
+                    </div>
+                  </div>
+                }
+              >
+                <TasksPage
+                  initialParams={location.params}
+                  downloadEnabled={downloadEnabled}
+                  offlineEnabled={offlineEnabled}
+                  onNavigateTab={(query) => navigate("tasks", query)}
                   onNavigate={navigate}
                 />
               </Suspense>
@@ -410,6 +459,8 @@ function AppInner() {
             ) : (
               <SettingsPage
                 notifyEnabled={notifyEnabled}
+                initialParams={location.params}
+                onNavigateTab={(query) => navigate("settings", query)}
                 themePreference={themePref}
                 onChangeThemePreference={handlePersistTheme}
               />

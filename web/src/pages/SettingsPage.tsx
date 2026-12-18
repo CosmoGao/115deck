@@ -18,6 +18,7 @@ import {
   IconTrash,
 } from "../components/Icons";
 import { ConfirmDialog, Drawer } from "../components/Overlay";
+import { ApiKeysTab } from "../components/settings/ApiKeysTab";
 import { useToast } from "../components/Toast";
 import {
   AlertBanner,
@@ -30,7 +31,17 @@ import {
 } from "../components/ui";
 import { ALL_NOTIFY_EVENTS, formatDateTime, notifyEventLabel } from "../utils/format";
 
-type SettingsTab = "notify" | "risk" | "security" | "diagnostics";
+type SettingsTab = "notify" | "api-keys" | "risk" | "security" | "diagnostics";
+
+function parseSettingsTab(raw: string | null, notifyEnabled: boolean): SettingsTab {
+  if (raw === "api-keys" || raw === "risk" || raw === "security" || raw === "diagnostics") {
+    return raw;
+  }
+  if (raw === "notify" && notifyEnabled) {
+    return "notify";
+  }
+  return notifyEnabled ? "notify" : "api-keys";
+}
 
 interface HeaderPair {
   key: string;
@@ -39,15 +50,24 @@ interface HeaderPair {
 
 export function SettingsPage({
   notifyEnabled,
+  initialParams,
+  onNavigateTab,
   themePreference,
   onChangeThemePreference,
 }: {
   notifyEnabled: boolean;
+  initialParams?: URLSearchParams;
+  onNavigateTab?: (query: Record<string, string | undefined>) => void;
   themePreference: ThemePreference;
   onChangeThemePreference: (pref: ThemePreference) => Promise<void>;
 }) {
   const { pushToast } = useToast();
-  const [activeTab, setActiveTab] = useState<SettingsTab>(notifyEnabled ? "notify" : "risk");
+  const [activeTab, setActiveTab] = useState<SettingsTab>(() =>
+    parseSettingsTab(initialParams?.get("tab") ?? null, notifyEnabled)
+  );
+  const [apiKeysRefreshSignal, setApiKeysRefreshSignal] = useState(0);
+  const [apiKeyCreateOpen, setApiKeyCreateOpen] = useState(false);
+  const [apiKeysCount, setApiKeysCount] = useState<number | undefined>(undefined);
 
   // 通知渠道状态
   const [channels, setChannels] = useState<NotifyChannelView[]>([]);
@@ -145,10 +165,22 @@ export function SettingsPage({
   }, [loadSettings, loadChannels, notifyEnabled]);
 
   useEffect(() => {
+    const paramTab = initialParams?.get("tab");
+    if (paramTab) {
+      setActiveTab(parseSettingsTab(paramTab, notifyEnabled));
+    }
+  }, [initialParams, notifyEnabled]);
+
+  useEffect(() => {
     if (!notifyEnabled && activeTab === "notify") {
-      setActiveTab("risk");
+      setActiveTab("api-keys");
     }
   }, [notifyEnabled, activeTab]);
+
+  const switchTab = (nextId: SettingsTab) => {
+    setActiveTab(nextId);
+    onNavigateTab?.({ tab: nextId });
+  };
 
   const openNewChannelDrawer = () => {
     setEditingChannel(null);
@@ -438,6 +470,7 @@ export function SettingsPage({
 
   const tabs: Array<{ id: SettingsTab; label: string; count?: number }> = [
     ...(notifyEnabled ? [{ id: "notify" as const, label: "通知告警渠道", count: channels.length }] : []),
+    { id: "api-keys", label: "API Key 与 CLI / MCP", count: apiKeysCount },
     { id: "risk", label: "全局风控阈值" },
     { id: "security", label: "安全与外观" },
     { id: "diagnostics", label: "脱敏诊断导出" },
@@ -449,7 +482,7 @@ export function SettingsPage({
         <div className="deck-page-header-copy">
           <h1 className="deck-page-title">通知与设置</h1>
           <p className="deck-page-desc">
-            配置飞书机器人与通用 Webhook 脱敏告警渠道、全局风控默认阈值、管理员安全设置与诊断快照导出。
+            配置飞书/Webhook 脱敏告警渠道、分级 API Key 与 CLI / MCP 最小权限接入、全局风控阈值、管理员安全设置与诊断快照导出。
           </p>
         </div>
         {activeTab === "notify" && notifyEnabled ? (
@@ -461,6 +494,20 @@ export function SettingsPage({
             <Button variant="primary" onClick={openNewChannelDrawer}>
               <IconPlus size={16} />
               <span>新增通知渠道</span>
+            </Button>
+          </div>
+        ) : activeTab === "api-keys" ? (
+          <div className="deck-page-actions">
+            <Button
+              variant="secondary"
+              onClick={() => setApiKeysRefreshSignal((prev) => prev + 1)}
+            >
+              <IconRefresh size={16} />
+              <span>刷新</span>
+            </Button>
+            <Button variant="primary" onClick={() => setApiKeyCreateOpen(true)}>
+              <IconPlus size={16} />
+              <span>创建 API Key</span>
             </Button>
           </div>
         ) : null}
@@ -482,7 +529,7 @@ export function SettingsPage({
           if (nextIdx !== null) {
             e.preventDefault();
             const nextId = tabs[nextIdx].id;
-            setActiveTab(nextId);
+            switchTab(nextId);
             document.getElementById(`settings-tab-${nextId}`)?.focus();
           }
         }}
@@ -497,7 +544,7 @@ export function SettingsPage({
             aria-selected={activeTab === tab.id}
             aria-controls={`settings-panel-${tab.id}`}
             className="deck-tab"
-            onClick={() => setActiveTab(tab.id)}
+            onClick={() => switchTab(tab.id)}
           >
             <span>{tab.label}</span>
             {tab.count !== undefined ? <Badge tone="neutral">{tab.count}</Badge> : null}
@@ -624,7 +671,18 @@ export function SettingsPage({
         </section>
       ) : null}
 
-      {/* 2. 全局风控默认阈值 */}
+      {/* 2. API Key 与 CLI / MCP 接入 */}
+      {activeTab === "api-keys" ? (
+        <ApiKeysTab
+          refreshSignal={apiKeysRefreshSignal}
+          createDrawerOpen={apiKeyCreateOpen}
+          onOpenCreateDrawer={() => setApiKeyCreateOpen(true)}
+          onCloseCreateDrawer={() => setApiKeyCreateOpen(false)}
+          onCountChange={setApiKeysCount}
+        />
+      ) : null}
+
+      {/* 3. 全局风控默认阈值 */}
       {activeTab === "risk" ? (
         <section
           id="settings-panel-risk"
