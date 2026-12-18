@@ -56,18 +56,60 @@ func resolveDestination(ctx context.Context, guard *PathGuard, subdir, rel strin
 	if strings.HasSuffix(strings.ToLower(t.FinalRelPath), PartFileSuffix) {
 		return nil, fmt.Errorf("%w: reserved part suffix", ErrPathIsolationViolation)
 	}
-	parent, err := canonicalizePath(filepath.Dir(t.FinalAbsPath))
-	if err != nil || !isWithinBase(parent, t.BaseDir) {
-		return nil, fmt.Errorf("%w: cannot resolve target parent", ErrPathIsolationViolation)
-	}
-	t.FinalAbsPath = filepath.Join(parent, filepath.Base(t.FinalAbsPath))
-	t.PartAbsPath = t.FinalAbsPath + PartFileSuffix
-	partRel, err := filepath.Rel(t.BaseDir, t.PartAbsPath)
+	part, err := canonicalPartPath(t.BaseDir, t.PartRelPath, nil)
 	if err != nil {
-		return nil, ErrPathIsolationViolation
+		return nil, err
 	}
-	t.PartRelPath = filepath.ToSlash(partRel)
+	t.PartRelPath = part
+	t.PartAbsPath = filepath.Join(t.BaseDir, filepath.FromSlash(part))
+	t.FinalAbsPath = strings.TrimSuffix(t.PartAbsPath, PartFileSuffix)
 	return t, nil
+}
+
+// 分片路径来自磁盘或数据库，不能像表单输入一样修剪。原名和解析别名后的实际名称
+// 都必须能原样通过 PathGuard 的相对路径校验，否则登记、恢复和清理可能指向不同文件。
+func validatePartPath(part string) error {
+	clean, err := ValidateRelPath(part)
+	if err != nil {
+		return err
+	}
+	if clean != part || !strings.HasSuffix(part, PartFileSuffix) {
+		return fmt.Errorf("%w: checkpoint path must be preserved exactly", ErrPathIsolationViolation)
+	}
+	return nil
+}
+
+func canonicalPartPath(base, part string, dirs map[string]string) (string, error) {
+	if err := validatePartPath(part); err != nil {
+		return "", err
+	}
+	dir := path.Dir(part)
+	if dir == "." {
+		return part, nil
+	}
+	parent, ok := dirs[dir]
+	if !ok {
+		real, err := canonicalizePath(filepath.Join(base, filepath.FromSlash(dir)))
+		if err != nil || !isWithinBase(real, base) {
+			return "", fmt.Errorf("%w: cannot resolve checkpoint directory", ErrPathIsolationViolation)
+		}
+		rel, err := filepath.Rel(base, real)
+		if err != nil {
+			return "", ErrPathIsolationViolation
+		}
+		parent = filepath.ToSlash(rel)
+		if dirs != nil {
+			dirs[dir] = parent
+		}
+	}
+	if parent == dir {
+		return part, nil
+	}
+	resolved := path.Join(parent, path.Base(part))
+	if err := validatePartPath(resolved); err != nil {
+		return "", err
+	}
+	return resolved, nil
 }
 
 // 重叠任务的断点仍在同目录。双后缀不会与任何合法成品的默认分片名重合。
@@ -80,6 +122,7 @@ func privatePartPath(partRel, itemID string) string {
 type partClaim struct {
 	id, original, rel string
 	shared            bool
+	pathErr           error
 }
 
 func partClaims(ctx context.Context, q interface {
@@ -87,13 +130,12 @@ func partClaims(ctx context.Context, q interface {
 }, base, taskID string) ([]partClaim, error) {
 	rows, err := q.QueryContext(ctx, `
 		SELECT id, task_id, part_rel_path FROM download_items
-		WHERE status IN ('pending','downloading','verifying','paused','failed','cancelled')
-		  AND part_rel_path <> ''`)
+		WHERE status IN ('pending','downloading','verifying','paused','failed','cancelled')`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	dirs := map[string]string{".": "."}
+	dirs := make(map[string]string)
 	occupied := make(map[string]bool)
 	var own []partClaim
 	for rows.Next() {
@@ -101,24 +143,10 @@ func partClaims(ctx context.Context, q interface {
 		if err := rows.Scan(&id, &task, &part); err != nil {
 			return nil, err
 		}
-		if _, err := ValidateRelPath(part); err != nil {
-			continue
-		}
-		dir := path.Dir(part)
-		parent, ok := dirs[dir]
-		if !ok {
-			parent = dir
-			if real, err := canonicalizePath(filepath.Join(base, dir)); err == nil && isWithinBase(real, base) {
-				if rel, err := filepath.Rel(base, real); err == nil {
-					parent = filepath.ToSlash(rel)
-				}
-			}
-			dirs[dir] = parent
-		}
-		rel := path.Join(parent, path.Base(part))
+		rel, pathErr := canonicalPartPath(base, part, dirs)
 		if task == taskID {
-			own = append(own, partClaim{id: id, original: part, rel: rel})
-		} else {
+			own = append(own, partClaim{id: id, original: part, rel: rel, pathErr: pathErr})
+		} else if pathErr == nil {
 			occupied[strings.ToLower(rel)] = true
 		}
 	}
@@ -126,6 +154,9 @@ func partClaims(ctx context.Context, q interface {
 		return nil, err
 	}
 	for i, part := range own {
+		if part.pathErr != nil {
+			continue
+		}
 		key := strings.ToLower(part.rel)
 		own[i].shared = occupied[key]
 		occupied[key] = true
@@ -141,6 +172,9 @@ func separateSharedParts(ctx context.Context, conn *sql.Conn, base, taskID strin
 		return err
 	}
 	for _, part := range claims {
+		if part.pathErr != nil {
+			return part.pathErr
+		}
 		if !part.shared && part.rel == part.original {
 			continue
 		}
@@ -171,7 +205,7 @@ func (d *Downloader) recheckTarget(ctx context.Context, req DownloadRequest, loc
 	if t.FinalAbsPath != locked {
 		return nil, fmt.Errorf("%w: download target changed", ErrPathIsolationViolation)
 	}
-	if req.partRelPath == "" || req.partRelPath == t.PartRelPath {
+	if (req.itemID == "" && req.partRelPath == "") || req.partRelPath == t.PartRelPath {
 		return t, nil
 	}
 	if req.itemID == "" || req.partRelPath != privatePartPath(t.PartRelPath, req.itemID) {

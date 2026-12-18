@@ -1043,7 +1043,8 @@ func (s *Service) DeleteTask(ctx context.Context, taskID string, cleanupPart boo
 				return nil, fmt.Errorf("check part ownership for cleanup: %w", err)
 			}
 			for _, part := range claims {
-				if part.shared {
+				// 历史记录无法原样校验时只删记录，保留磁盘上的分片。
+				if part.pathErr != nil || part.shared {
 					continue
 				}
 				partAbs, resErr := s.pathGuard.ResolveExistingPartForCleanup(ctx, part.rel)
