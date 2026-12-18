@@ -6,25 +6,40 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-18
+
+**115Deck v0.3.0** adds resumable downloads with SHA-1 verification, cloud offline jobs and automation through the CLI and MCP.
+
+### Upgrading from v0.1 or v0.2
+
+- **Stop 115Deck and make a cold backup of the entire `/data` volume** before starting v0.3.0. Include hidden files and any SQLite WAL/SHM files. Save the original Compose configuration, image digest and any external `DECK_MASTER_KEY` securely. Startup migrates the database to schema 3. To roll back, stop the service and restore the previous image, matching backup and master key together.
+- **Local downloads are off by default.** To enable them, mount a dedicated writable volume at `/downloads` and set `DECK_DOWNLOAD_DIR=/downloads`. Keep it separate from `/data` and every source directory on both host and container. Keep all `/sources/*` mounts read-only (`:ro`). Cloud offline jobs need no download volume.
+
 ### Added
 
 - Added the `download` and `offline` modules for both OpenAPI and independent Cookie sessions. Both use the existing per-account throttling, fallback and circuit breakers.
 - Added verified downloads for individual files, directory trees and cloud-only comparison results. The queue supports size priority, bandwidth limits, pause, resume, cancellation, HTTP Range, link renewal, full-file SHA-1 verification and atomic commit.
 - Added batch offline submissions, quota and remote progress queries, low-frequency reconciliation, local history cleanup, SSE updates and redacted Feishu/Webhook notifications for both modules.
-- Added scoped API keys with expiration, last-use tracking and immediate revocation, a JSON CLI in the server binary, a Go MCP server at `POST /api/v1/mcp`, a `115deck mcp` stdio bridge and the [OpenAPI 3.1 contract](docs/openapi.yaml).
+- Added scoped API keys with expiration, last-use tracking and immediate revocation, a JSON CLI in the server binary, a Go MCP server at `POST /api/v1/mcp`, a `115deck mcp` stdio bridge and the [OpenAPI 3.1 contract](https://github.com/CosmoGao/115deck/blob/v0.3.0/docs/openapi.yaml).
 - Added the Tasks page, Dashboard summaries, a shortcut from Insights comparisons and an API key and CLI/MCP panel in Settings.
 
 ### Changed
 
-- Forward migration `003_v03_tasks.sql` adds download tasks, checkpoints, offline history and an API key index. Both earlier schemas upgrade in place. Back up all of `/data` while stopped before upgrading.
+- Forward migration `003_v03_tasks.sql` adds download tasks, checkpoints, offline history and an API key index.
 - Extended capability discovery, diagnostics, both Compose templates and the English and Chinese guides. No new Go or npm dependencies.
-- CI now exercises both historical database upgrades, isolated downloads, a simulated HTTPS upstream, CLI and both MCP transports in non-root containers, including shutdown and recovery.
+- CI now exercises both historical database upgrades, isolated downloads, the CLI and both MCP transports in non-root containers, including shutdown and recovery. Transfer tests use a simulated HTTPS upstream. Transfers with a live 115 account remain unverified.
+
+### Fixed
+
+- A missing or unverifiable download mount now disables local downloads, even when the directory is writable on the container filesystem.
+- Concurrent downloads to the same destination now use separate checkpoints and serialize writes to protect verified files. If a file already exists, 115Deck skips it when the SHA-1 matches and records a conflict by default when it differs. Choose `rename_with_suffix` to keep both files.
+- Both MCP transports now declare the required arguments for `deck_create_download_task` by `source_type`. Use `account_id`, `pick_code` and `file_name` for `file`, or `account_id` and `remote_cid` for `dir`. For `compare_remote_only`, only `compare_run_id` is required alongside `source_type`.
 
 ### Security
 
 - Downloads require a matching full-file SHA-1 before commit. Missing expected digests fail the item and preserve its checkpoint. Mismatches discard the damaged partial file.
-- Local downloads require explicit `DECK_DOWNLOAD_DIR` configuration and separate writable storage. Guard checks reject overlaps with data or source roots, traversal and symlink escapes. Conflicts are recorded or saved under a suffix. Source mounts stay read-only and cloud deletion and overwrite remain unavailable.
-- Keys default to `read`. Explicit `operate` adds six controlled MCP triggers to the eleven read tools. Sensitive administration requires a browser session. Invalid Bearer credentials cannot fall back to that session.
+- Download checks reject overlaps with data or source roots, traversal and symlink escapes. Existing cloud files cannot be deleted or overwritten.
+- Keys default to `read`. Explicit `operate` adds six controlled MCP triggers to the eleven read tools. Only an administrator session can manage passwords, credentials, notifications and API keys. Invalid Bearer credentials cannot fall back to that session.
 - Only the creation response returns the key secret. Storage retains a prefix and SHA-256 digest. Account responses for key clients omit AppID. Diagnostics omit key material, credentials and host paths. The hygiene gate detects hardcoded API keys.
 
 ## [0.2.0] - 2026-12-18
@@ -103,6 +118,7 @@ Initial **v0.1 MVP** release of **115Deck**, a self-hosted, single-container (`A
 - Bilingual documentation (`README.md` and `README.zh-CN.md`), architecture design (`docs/design.md`), API contract (`docs/api.md`), protocol spike report (`docs/protocol-spike.md`), and complete third-party dependency license inventory (`THIRD_PARTY_NOTICES.md`).
 - Hardened CI & local verification scripts: `scripts/check-licenses.sh` (D1 permissive license whitelist + `node_modules` `LICENSE` text inspection + `THIRD_PARTY_NOTICES.md` sync check), `scripts/check-hygiene.sh` (public repository hygiene & secret scan), and `scripts/smoke-e2e.sh` (end-to-end cold-start smoke test used in GitHub Actions multi-arch Docker CI).
 
-[Unreleased]: https://github.com/CosmoGao/115deck/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/CosmoGao/115deck/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/CosmoGao/115deck/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/CosmoGao/115deck/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/CosmoGao/115deck/releases/tag/v0.1.0

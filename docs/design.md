@@ -1,6 +1,8 @@
 # 115Deck 技术架构设计方案
 
-> 状态：**已确认基线**（开源协议：`Apache-2.0` · `v0.1` MVP 与 `v0.2` 盘库治理已发布，`v0.3` 双向与开放已实现，尚未发布。v0.2 详细架构见 [`docs/design-v0.2.md`](design-v0.2.md)，v0.2 协议核验见 [`docs/protocol-spike-v0.2.md`](protocol-spike-v0.2.md)）
+> **115Deck v0.3.0 架构基线**（`Apache-2.0`）涵盖 `v0.1` MVP、`v0.2` 盘库治理与 `v0.3` 双向与开放。历次变更见[发布说明](../CHANGELOG.md)。
+
+v0.2 索引包括[盘库治理架构](design-v0.2.md)和[目录树快照协议核验](protocol-spike-v0.2.md)。
 
 v0.3 索引包括[架构与数据模型](design-v0.3.md)、[双模协议与 MCP 核验](protocol-spike-v0.3.md)、[REST / SSE / MCP 契约](api.md)和 [OpenAPI 3.1](openapi.yaml)。
 
@@ -402,9 +404,9 @@ erDiagram
 - **目录与挂载边界**：
   - `/data`（读写卷）：`115deck.db`（WAL）、`115deck.lock`、`.master.key`（权限 `0600`）、`auth_state.*.enc`。
   - `/sources/<name>`（强制推荐 `:ro` 只读挂载）：待同步源目录。
-  - `/downloads`（可选独立读写卷）。仅在显式设置 `DECK_DOWNLOAD_DIR` 时开启，禁止与 `/data`、`/sources` 或已配置源目录重叠。
+  - `/downloads`（可选独立读写卷）。设置 `DECK_DOWNLOAD_DIR=/downloads` 且确认挂载点独立、可写、隔离后才启用本地下载。宿主机和容器内均禁止与 `/data`、`/sources` 或已配置源目录重叠或嵌套。
 - **网络安全与会话 Cookie**：默认绑定宿主机 `127.0.0.1:8115:8115` 经 HTTPS 反代访问（Session Cookie 默认 `HttpOnly + SameSite=Lax + Secure=true`）；仅纯局域网无 HTTPS 反代环境可显式开启 `DECK_ALLOW_INSECURE_HTTP=true`。
-- **升级与冷备份契约**：数据库仅前向迁移；升级前停服冷备份整个 `/data` 目录（含 `115deck.db`、`-wal`、`-shm`、`.master.key`、`auth_state.*.enc`）即可实现确定性回退。
+- **升级与冷备份**。数据库仅支持前向迁移。升级前停服冷备份整个 `/data` 目录（含隐藏文件和仍存在的 WAL/SHM 文件），妥善保存原 Compose 配置、镜像摘要和外部主密钥（如有）。回退时一并恢复旧镜像、配套冷备与原主密钥。
 
 ---
 
@@ -416,7 +418,7 @@ erDiagram
 | --- | --- | --- | --- |
 | **v0.1（MVP）** | 稳固底座 + 低风控同步闭环 | Go+SQLite+React 单容器底座；双模认证守护；原生 SHA-1 秒传 + OSS v2 分片续传；单向只读同步、冲突记录与命名预检；飞书/Webhook 告警；合规 WebUI（**已落地发布 `v0.1.0`**） | 不做离线全量比对与查重；不做下载与离线任务；不做云端删改覆盖；不做 CLI/MCP；不做 WebDAV/FUSE |
 | **v0.2（盘库治理）** | 零流量元数据审计与空间洞察 | `002_insights.sql` 无损前向迁移、`remote_tree_cache` 断点续扫快照、本地 vs 云端五分类离线比对与脱敏 JSON/CSV 导出、5 大类命名深度体检与默认 `--dry-run` POSIX 修复脚本、云端 SHA-1 查重与目录/类别/冷热洞察、Cron 定时巡检与脱敏通知、`Insights` WebUI 全功能页面（**已发布 `v0.2.0`，详见 [`docs/design-v0.2.md`](design-v0.2.md) 与 [`docs/protocol-spike-v0.2.md`](protocol-spike-v0.2.md)**） | 坚持云端只读审计与源盘 `:ro` 零写入，绝不删除/移动/覆盖云端文件；不进入 v0.3 范围 |
-| **v0.3（双向与开放）** | 校验补全下载、离线编排与 Agent 化 | SHA-1 校验断点下载（独立 `/downloads` 卷）、离线下载编排、同二进制 CLI / 分级 API Key / MCP Server、Tasks 及设置页面（已实现，待发布） | 不做公网 SaaS 多租户运营 |
+| **v0.3（双向与开放）** | 校验补全下载、离线编排与自动化 | `v0.3.0` 提供 SHA-1 校验断点下载（独立 `/downloads` 卷）、离线下载编排、同二进制 CLI / 分级 API Key / MCP Server、Tasks 及设置页面 | 不做公网 SaaS 多租户运营 |
 
 ### 5.2 MVP（v0.1）分阶段实施路径
 
