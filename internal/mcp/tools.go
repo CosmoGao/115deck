@@ -250,28 +250,10 @@ func (s *Server) registerDefaultTools() {
 	}, s.toolStartNamingAudit)
 
 	s.registerTool(authweb.ScopeOperate, ToolDefinition{
-		Name:        "deck_create_download_task",
-		Description: "受控创建带 SHA-1 校验与 Range 断点续传的补全下载任务（支持 file / dir / compare_remote_only，严格受 /downloads 物理隔离约束，严禁覆盖同名异哈希文件；需 operate 权限）。",
-		InputSchema: objectSchema(map[string]any{
-			"account_id":          propString("115 账号 ID（compare_remote_only 可自动从比对批次继承）"),
-			"source_type":         propEnum("下载来源类型", []string{"file", "dir", "compare_remote_only"}),
-			"name":                propString("可选任务名称"),
-			"pick_code":           propString("单文件下载必填 115 pick_code"),
-			"file_id":             propString("可选云端文件 ID"),
-			"file_name":           propString("单文件下载建议提供的文件名"),
-			"remote_path":         propString("可选远端相对路径"),
-			"expected_size":       propInt("可选预期文件字节数", 0),
-			"expected_sha1":       propString("可选预期 40 位十六进制 SHA-1"),
-			"remote_cid":          propString("目录递归下载必填远端目录 CID"),
-			"remote_path_display": propString("可选远端目录展示路径"),
-			"use_cache":           propBool("目录递归下载是否优先复用新鲜元数据缓存，默认 true"),
-			"compare_run_id":      propString("compare_remote_only 模式必填比对批次 ID"),
-			"item_ids":            propIntArray("compare_remote_only 模式可选限定条目 ID 列表"),
-			"dest_subdir":         propString("相对 /downloads 的目标子目录（禁止绝对路径、.. 与 /sources）"),
-			"conflict_policy":     propEnum("同名异哈希冲突策略，默认 skip_and_record（严禁覆盖）", []string{"skip_and_record", "rename_with_suffix"}),
-			"concurrency":         propInt("低风控并发数（1..4），默认 1", 1),
-			"rate_limit_kbps":     propInt("下行限速 KiB/s，0 表示不限速", 0),
-		}, []string{"source_type"}),
+		Name: "deck_create_download_task",
+		Description: "创建支持 SHA-1 校验与 Range 断点续传的补全下载任务（需 operate 权限，限独立 /downloads 卷，禁止覆盖同名异哈希文件）。" +
+			"source_type 为 file 时必填 account_id、pick_code 和 file_name，为 dir 时必填 account_id 和 remote_cid，为 compare_remote_only 时必填 compare_run_id。",
+		InputSchema: downloadTaskSchema(),
 		Annotations: operateHints,
 	}, s.toolCreateDownloadTask)
 
@@ -287,6 +269,42 @@ func (s *Server) registerDefaultTools() {
 		}, []string{"account_id"}),
 		Annotations: operateHints,
 	}, s.toolSubmitOfflineTask)
+}
+
+func downloadTaskSchema() map[string]any {
+	schema := objectSchema(map[string]any{
+		"account_id":          propString("115 账号 ID（file 和 dir 必填，compare_remote_only 可从比对批次继承）"),
+		"source_type":         propEnum("下载来源类型", []string{download.SourceTypeFile, download.SourceTypeDir, download.SourceTypeCompareRemoteOnly}),
+		"name":                propString("可选任务名称"),
+		"pick_code":           propString("115 文件 pick_code（file 必填）"),
+		"file_id":             propString("可选云端文件 ID"),
+		"file_name":           propString("文件名（file 必填，不能为空或包含路径分隔符）"),
+		"remote_path":         propString("可选远端相对路径"),
+		"expected_size":       propInt("可选预期文件字节数", 0),
+		"expected_sha1":       propString("可选预期 40 位十六进制 SHA-1"),
+		"remote_cid":          propString("远端目录 CID（dir 必填）"),
+		"remote_path_display": propString("可选远端目录展示路径"),
+		"use_cache":           propBool("目录递归下载是否优先复用新鲜元数据缓存，默认 true"),
+		"compare_run_id":      propString("比对批次 ID（compare_remote_only 必填）"),
+		"item_ids":            propIntArray("compare_remote_only 模式可选限定条目 ID 列表"),
+		"dest_subdir":         propString("相对 /downloads 的目标子目录（禁止绝对路径、.. 与 /sources）"),
+		"conflict_policy":     propEnum("同名异哈希冲突策略，默认 skip_and_record（严禁覆盖）", []string{"skip_and_record", "rename_with_suffix"}),
+		"concurrency":         propInt("低风控并发数（1..4），默认 1", 1),
+		"rate_limit_kbps":     propInt("下行限速 KiB/s，0 表示不限速", 0),
+	}, []string{"source_type"})
+	// 与 OpenAPI 的 CreateDownloadTaskRequest 一致，只有 source_type 在所有模式下必填。
+	branch := func(source string, required ...string) map[string]any {
+		return map[string]any{
+			"properties": map[string]any{"source_type": map[string]any{"const": source}},
+			"required":   required,
+		}
+	}
+	schema["oneOf"] = []map[string]any{
+		branch(download.SourceTypeFile, "account_id", "pick_code", "file_name"),
+		branch(download.SourceTypeDir, "account_id", "remote_cid"),
+		branch(download.SourceTypeCompareRemoteOnly, "compare_run_id"),
+	}
+	return schema
 }
 
 // --- 只读工具实现 ---
