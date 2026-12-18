@@ -13,6 +13,12 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.DataDir != DefaultDataDir {
 		t.Fatalf("expected DataDir %q, got %q", DefaultDataDir, cfg.DataDir)
 	}
+	if DefaultDownloadDir != "/downloads" {
+		t.Fatalf("expected DefaultDownloadDir %q, got %q", "/downloads", DefaultDownloadDir)
+	}
+	if cfg.DownloadDir != "" {
+		t.Fatalf("expected DownloadDir to be empty by default (opt-in), got %q", cfg.DownloadDir)
+	}
 	if cfg.ListenAddr != DefaultListenAddr {
 		t.Fatalf("expected ListenAddr %q, got %q", DefaultListenAddr, cfg.ListenAddr)
 	}
@@ -30,6 +36,7 @@ func TestLoadDefaults(t *testing.T) {
 func TestLoadCustomValues(t *testing.T) {
 	env := map[string]string{
 		"DECK_DATA_DIR":            "/var/lib/115deck",
+		"DECK_DOWNLOAD_DIR":        "  /downloads  ",
 		"DECK_LISTEN_ADDR":         "0.0.0.0:9115",
 		"DECK_ALLOW_INSECURE_HTTP": "true",
 		"DECK_ADMIN_USER":          "admin",
@@ -44,7 +51,7 @@ func TestLoadCustomValues(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load custom failed: %v", err)
 	}
-	if cfg.DataDir != "/var/lib/115deck" || !cfg.AllowInsecureHTTP || cfg.ShutdownTimeout != 30*time.Second || cfg.LogLevel != "debug" {
+	if cfg.DataDir != "/var/lib/115deck" || cfg.DownloadDir != "/downloads" || !cfg.AllowInsecureHTTP || cfg.ShutdownTimeout != 30*time.Second || cfg.LogLevel != "debug" {
 		t.Fatalf("unexpected config: %+v", cfg)
 	}
 	if cfg.HealthcheckURL() != "http://127.0.0.1:9115/api/v1/health" {

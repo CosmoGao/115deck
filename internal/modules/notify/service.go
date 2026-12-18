@@ -422,6 +422,12 @@ func (s *Service) eventToAlert(ev events.Event) (Alert, bool) {
 	case BusEventInsightsPatrolCompleted, BusEventInsightsPatrolFailed:
 		return buildInsightsPatrolAlert(ev.Type, ev.Payload, ts), true
 
+	case BusEventDownloadTaskCompleted, BusEventDownloadTaskFailed:
+		return buildDownloadTaskAlert(ev.Type, ev.Payload, ts), true
+
+	case BusEventOfflineTaskCompleted, BusEventOfflineTaskFailed:
+		return buildOfflineTaskAlert(ev.Type, ev.Payload, ts), true
+
 	default:
 		return Alert{}, false
 	}
@@ -517,6 +523,188 @@ func buildInsightsPatrolAlert(busEventType string, payload any, ts time.Time) Al
 		Message:    fmt.Sprintf("巡检状态：%s；总文件数：%d；重复组数：%d（可回收冗余：%s / %d B）；本地独有：%d；同名冲突：%d；命名异常：%d。", status, totalFiles, duplicateGroups, reclaimableHuman, reclaimableBytes, localOnlyCount, conflictCount, namingIssueCount),
 		AccountID:  accountID,
 		RunID:      runID,
+		OccurredAt: ts,
+		Details:    details,
+	}
+}
+
+func buildDownloadTaskAlert(busEventType string, payload any, ts time.Time) Alert {
+	var m map[string]any
+	_ = remarshal(payload, &m)
+
+	sensitiveHints := collectSensitiveHints(m)
+	sanitize := func(raw string) string {
+		if strings.TrimSpace(raw) == "" {
+			return ""
+		}
+		return redact.SanitizeHostPaths(raw, sensitiveHints...)
+	}
+
+	taskID := strings.TrimSpace(nonEmpty(stringFromMap(m, "task_id"), stringFromMap(m, "id")))
+	rawTaskName := nonEmpty(stringFromMap(m, "task_name"), nonEmpty(stringFromMap(m, "name"), taskID))
+	taskName := sanitize(rawTaskName)
+	if taskName == "" {
+		taskName = "校验补全下载任务"
+	}
+
+	accountID := strings.TrimSpace(stringFromMap(m, "account_id"))
+	totalFiles := int64FromMap(m, "total_files")
+	completedFiles := int64FromMap(m, "completed_files")
+	skippedFiles := int64FromMap(m, "skipped_files")
+	conflictFiles := int64FromMap(m, "conflict_files")
+	failedFiles := int64FromMap(m, "failed_files")
+	downloadedBytes := int64FromMap(m, "downloaded_bytes")
+	if downloadedBytes < 0 {
+		downloadedBytes = 0
+	}
+	downloadedHuman := formatHumanBytes(downloadedBytes)
+
+	isFailed := busEventType == BusEventDownloadTaskFailed
+	status := strings.TrimSpace(stringFromMap(m, "status"))
+	if status == "" {
+		if isFailed {
+			status = "failed"
+		} else if conflictFiles > 0 || failedFiles > 0 {
+			status = "completed_with_issues"
+		} else {
+			status = "completed"
+		}
+	}
+
+	details := map[string]any{
+		"task_name":        taskName,
+		"status":           status,
+		"total_files":      totalFiles,
+		"completed_files":  completedFiles,
+		"skipped_files":    skippedFiles,
+		"conflict_files":   conflictFiles,
+		"failed_files":     failedFiles,
+		"downloaded_bytes": downloadedBytes,
+		"downloaded_human": downloadedHuman,
+	}
+	if taskID != "" {
+		details["task_id"] = taskID
+	}
+
+	if isFailed {
+		errSummary := sanitize(nonEmpty(stringFromMap(m, "error_message"), stringFromMap(m, "error_summary")))
+		if errSummary == "" {
+			errSummary = "下载任务执行异常，请前往 115Deck 面板查看详情"
+		}
+		details["error_summary"] = errSummary
+		return Alert{
+			EventType:  EventDownloadTask,
+			Severity:   "error",
+			Title:      fmt.Sprintf("校验补全下载「%s」执行失败", taskName),
+			Message:    fmt.Sprintf("任务状态：%s；总文件数：%d；已完成：%d；已跳过：%d；冲突：%d；失败：%d；已下载：%s。摘要：%s", status, totalFiles, completedFiles, skippedFiles, conflictFiles, failedFiles, downloadedHuman, errSummary),
+			AccountID:  accountID,
+			RunID:      taskID,
+			OccurredAt: ts,
+			Details:    details,
+		}
+	}
+
+	severity := "info"
+	title := fmt.Sprintf("校验补全下载「%s」已完成", taskName)
+	if conflictFiles > 0 || failedFiles > 0 || status == "completed_with_issues" {
+		severity = "warning"
+		title = fmt.Sprintf("校验补全下载「%s」完成（存在冲突或失败项）", taskName)
+	}
+	return Alert{
+		EventType:  EventDownloadTask,
+		Severity:   severity,
+		Title:      title,
+		Message:    fmt.Sprintf("任务状态：%s；总文件数：%d；已完成：%d；已跳过：%d；冲突：%d；失败：%d；已下载：%s。", status, totalFiles, completedFiles, skippedFiles, conflictFiles, failedFiles, downloadedHuman),
+		AccountID:  accountID,
+		RunID:      taskID,
+		OccurredAt: ts,
+		Details:    details,
+	}
+}
+
+func buildOfflineTaskAlert(busEventType string, payload any, ts time.Time) Alert {
+	var m map[string]any
+	_ = remarshal(payload, &m)
+
+	sensitiveHints := collectSensitiveHints(m)
+	sanitize := func(raw string) string {
+		if strings.TrimSpace(raw) == "" {
+			return ""
+		}
+		return redact.SanitizeHostPaths(raw, sensitiveHints...)
+	}
+
+	taskID := strings.TrimSpace(nonEmpty(stringFromMap(m, "task_id"), stringFromMap(m, "id")))
+	accountID := strings.TrimSpace(stringFromMap(m, "account_id"))
+	urlScheme := strings.ToLower(strings.TrimSpace(stringFromMap(m, "url_scheme")))
+	sizeBytes := int64FromMap(m, "size_bytes")
+	if sizeBytes < 0 {
+		sizeBytes = 0
+	}
+	sizeHuman := formatHumanBytes(sizeBytes)
+	completedCount := int64FromMap(m, "completed_count")
+	failedCount := int64FromMap(m, "failed_count")
+	progress := float64FromMap(m, "progress_percent")
+	if progress < 0 {
+		progress = 0
+	} else if progress > 100 {
+		progress = 100
+	}
+
+	isFailed := busEventType == BusEventOfflineTaskFailed
+	status := strings.TrimSpace(stringFromMap(m, "status"))
+	if status == "" {
+		if isFailed {
+			status = "failed"
+		} else {
+			status = "completed"
+		}
+	}
+
+	details := map[string]any{
+		"status":           status,
+		"progress_percent": progress,
+		"size_bytes":       sizeBytes,
+		"size_human":       sizeHuman,
+	}
+	if taskID != "" {
+		details["task_id"] = taskID
+	}
+	if urlScheme != "" {
+		details["url_scheme"] = urlScheme
+	}
+	if completedCount > 0 {
+		details["completed_count"] = completedCount
+	}
+	if failedCount > 0 {
+		details["failed_count"] = failedCount
+	}
+
+	if isFailed {
+		errSummary := sanitize(nonEmpty(stringFromMap(m, "error_message"), stringFromMap(m, "error_summary")))
+		if errSummary == "" {
+			errSummary = "离线下载任务执行异常，请前往 115Deck 面板查看详情"
+		}
+		details["error_summary"] = errSummary
+		return Alert{
+			EventType:  EventOfflineTask,
+			Severity:   "error",
+			Title:      "115 离线下载任务执行失败",
+			Message:    fmt.Sprintf("任务状态：%s；协议：%s；进度：%.1f%%；摘要：%s", status, nonEmpty(urlScheme, "unknown"), progress, errSummary),
+			AccountID:  accountID,
+			RunID:      taskID,
+			OccurredAt: ts,
+			Details:    details,
+		}
+	}
+
+	return Alert{
+		EventType:  EventOfflineTask,
+		Severity:   "info",
+		Title:      "115 离线下载任务已完成",
+		Message:    fmt.Sprintf("任务状态：%s；协议：%s；进度：%.1f%%；体积：%s。", status, nonEmpty(urlScheme, "unknown"), progress, sizeHuman),
+		AccountID:  accountID,
+		RunID:      taskID,
 		OccurredAt: ts,
 		Details:    details,
 	}
@@ -710,13 +898,36 @@ func int64FromMap(m map[string]any, key string) int64 {
 	return 0
 }
 
+func float64FromMap(m map[string]any, key string) float64 {
+	if m == nil {
+		return 0
+	}
+	switch v := m[key].(type) {
+	case float64:
+		return v
+	case float32:
+		return float64(v)
+	case int64:
+		return float64(v)
+	case int:
+		return float64(v)
+	case json.Number:
+		if fv, err := v.Float64(); err == nil {
+			return fv
+		}
+	}
+	return 0
+}
+
 func collectSensitiveHints(m map[string]any) []string {
 	if len(m) == 0 {
 		return nil
 	}
 	keys := []string{
-		"local_root", "source_path", "host_path",
+		"local_root", "source_path", "host_path", "download_dir", "dest_subdir",
 		"file_name", "filename", "rel_path", "file_path", "remote_path", "local_path",
+		"part_rel_path", "final_rel_path", "remote_name",
+		"download_url", "source_url", "url", "api_key", "secret_key",
 	}
 	hints := make([]string, 0, len(keys))
 	for _, k := range keys {

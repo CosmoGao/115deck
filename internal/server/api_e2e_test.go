@@ -1571,11 +1571,11 @@ func TestV01ToV02UpgradeMigrationServerE2E(t *testing.T) {
 		return tsSrv, stop
 	}
 
-	// 2. 首次以 v0.2 启动并验证升级无损与新功能可用。
+	// 2. 首次启动并验证前向迁移无损（schema_version=3）与既有功能可用。
 	ts1, stop1 := startV02()
 	resp, raw := doAPIReq(t, http.MethodGet, ts1.URL+"/api/v1/health", nil, nil)
-	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"schema_version":2`) {
-		t.Fatalf("expected upgraded health schema_version=2, got %d %s", resp.StatusCode, string(raw))
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"schema_version":3`) {
+		t.Fatalf("expected upgraded health schema_version=3, got %d %s", resp.StatusCode, string(raw))
 	}
 
 	resp, raw = doAPIReq(t, http.MethodPost, ts1.URL+"/api/v1/auth/login", nil, map[string]string{

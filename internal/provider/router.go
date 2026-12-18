@@ -212,10 +212,10 @@ func (r *Router) AccountStatus() AccountStatus {
 }
 
 // Capabilities 返回当前路由策略下精准聚合的能力声明。
-//   - openapi_only：仅返回 OpenAPI 能力（ExportDir=false）；
-//   - cookie_only：仅返回 Cookie 能力（已配置时 ExportDir=true）；
-//   - openapi_preferred：当前走 OpenAPI 且 allow_cookie_fallback=true 且 Cookie 具备 ExportDir 能力时，
-//     精准将 ExportDir 置为 true，反映只读目录树导出可定向路由至 Cookie 通道。
+//   - openapi_only：仅返回 OpenAPI 能力（ExportDir=false，DownloadURL/OfflineTask 取决于 OpenAPI 通道）；
+//   - cookie_only：仅返回 Cookie 能力；
+//   - openapi_preferred：当前走 OpenAPI 且 allow_cookie_fallback=true 且 Cookie 具备某项扩展能力时，
+//     精准合入 ExportDir / DownloadURL / OfflineTask，反映可选扩展能力可按策略路由至 Cookie 通道。
 func (r *Router) Capabilities() Capabilities {
 	r.mu.Lock()
 	mode := r.mode
@@ -242,8 +242,17 @@ func (r *Router) Capabilities() Capabilities {
 		}
 		if openAPI != nil {
 			caps := openAPI.Capabilities()
-			if allowFallback && ck != nil && ck.Capabilities().ExportDir {
-				caps.ExportDir = true
+			if allowFallback && ck != nil {
+				ckCaps := ck.Capabilities()
+				if ckCaps.ExportDir {
+					caps.ExportDir = true
+				}
+				if ckCaps.DownloadURL {
+					caps.DownloadURL = true
+				}
+				if ckCaps.OfflineTask {
+					caps.OfflineTask = true
+				}
 			}
 			return caps
 		}
@@ -450,7 +459,303 @@ func (r *Router) UploadResumeToken(ctx context.Context, req ResumeTokenRequest) 
 	return out, nil
 }
 
-var _ DirTreeExporter = (*Router)(nil)
+var (
+	_ DirTreeExporter     = (*Router)(nil)
+	_ DownloadURLProvider = (*Router)(nil)
+	_ OfflineTaskProvider = (*Router)(nil)
+)
+
+// GetDownloadURL 按双模策略与全局风控守卫获取绑定 User-Agent 的临时下载直链。
+func (r *Router) GetDownloadURL(ctx context.Context, pickCode string) (*DownloadURLResult, error) {
+	var out *DownloadURLResult
+	ch, err := r.executeCapability(
+		ctx,
+		"downloadURL",
+		func(p CloudProvider) bool {
+			_, ok := p.(DownloadURLProvider)
+			return ok && p.Capabilities().DownloadURL
+		},
+		func(p CloudProvider) error {
+			dp := p.(DownloadURLProvider)
+			res, callErr := dp.GetDownloadURL(ctx, pickCode)
+			if callErr != nil {
+				return callErr
+			}
+			out = res
+			return nil
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	if out != nil {
+		out.ChannelUsed = ch
+	}
+	return out, nil
+}
+
+// AddOfflineTasks 按双模策略与全局风控守卫批量提交离线下载链接（严格零云端删改）。
+func (r *Router) AddOfflineTasks(ctx context.Context, req AddOfflineTasksRequest) (*AddOfflineTasksResult, error) {
+	var out *AddOfflineTasksResult
+	ch, err := r.executeCapability(
+		ctx,
+		"offlineAddTasks",
+		func(p CloudProvider) bool {
+			_, ok := p.(OfflineTaskProvider)
+			return ok && p.Capabilities().OfflineTask
+		},
+		func(p CloudProvider) error {
+			op := p.(OfflineTaskProvider)
+			res, callErr := op.AddOfflineTasks(ctx, req)
+			if callErr != nil {
+				return callErr
+			}
+			out = res
+			return nil
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	if out != nil {
+		out.ChannelUsed = ch
+	}
+	return out, nil
+}
+
+// ListOfflineTasks 按双模策略与全局风控守卫分页只读查询远端离线任务列表。
+func (r *Router) ListOfflineTasks(ctx context.Context, page int) (*OfflineTaskList, error) {
+	var out *OfflineTaskList
+	ch, err := r.executeCapability(
+		ctx,
+		"offlineListTasks",
+		func(p CloudProvider) bool {
+			_, ok := p.(OfflineTaskProvider)
+			return ok && p.Capabilities().OfflineTask
+		},
+		func(p CloudProvider) error {
+			op := p.(OfflineTaskProvider)
+			res, callErr := op.ListOfflineTasks(ctx, page)
+			if callErr != nil {
+				return callErr
+			}
+			out = res
+			return nil
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	if out != nil {
+		out.ChannelUsed = ch
+	}
+	return out, nil
+}
+
+// OfflineQuota 按双模策略与全局风控守卫只读查询远端离线下载配额。
+func (r *Router) OfflineQuota(ctx context.Context) (*OfflineQuotaInfo, error) {
+	var out *OfflineQuotaInfo
+	ch, err := r.executeCapability(
+		ctx,
+		"offlineQuota",
+		func(p CloudProvider) bool {
+			_, ok := p.(OfflineTaskProvider)
+			return ok && p.Capabilities().OfflineTask
+		},
+		func(p CloudProvider) error {
+			op := p.(OfflineTaskProvider)
+			res, callErr := op.OfflineQuota(ctx)
+			if callErr != nil {
+				return callErr
+			}
+			out = res
+			return nil
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	if out != nil {
+		out.ChannelUsed = ch
+	}
+	return out, nil
+}
+
+func (r *Router) executeCapability(
+	ctx context.Context,
+	op string,
+	supports func(CloudProvider) bool,
+	fn func(CloudProvider) error,
+) (ChannelType, error) {
+	// 严格经由全局单账号风控守卫限流与熔断检查，绝不绕过 internal/risk。
+	if err := r.waitRiskQuota(ctx); err != nil {
+		return "", err
+	}
+
+	r.mu.Lock()
+	mode := r.mode
+	allowFallback := r.allowFallback
+	degraded := r.degraded
+	now := r.now()
+	shouldProbe := degraded && mode == RoutingOpenAPIPreferred && r.openAPI != nil &&
+		r.probeInterval > 0 && now.Sub(r.lastProbeAt) >= r.probeInterval
+	if shouldProbe {
+		r.lastProbeAt = now
+	}
+	r.mu.Unlock()
+
+	if shouldProbe {
+		_, probeErr := r.ProbeOpenAPIRecovery(ctx)
+		if probeErr != nil {
+			if IsRiskTrigger(probeErr) || errors.Is(probeErr, risk.ErrCircuitOpen) || ctx.Err() != nil {
+				return ChannelOpenAPI, probeErr
+			}
+		}
+		if r.riskGuard != nil {
+			if circuitErr := r.riskGuard.CheckCircuit(r.accountID); circuitErr != nil {
+				r.transitionTo(StatusRiskPaused, ChannelOpenAPI, circuitErr.Error())
+				return ChannelOpenAPI, circuitErr
+			}
+		}
+		r.mu.Lock()
+		mode = r.mode
+		allowFallback = r.allowFallback
+		degraded = r.degraded
+		r.mu.Unlock()
+	}
+
+	switch mode {
+	case RoutingOpenAPIOnly:
+		if r.openAPI == nil {
+			return "", ErrChannelNotConfigured
+		}
+		if !supports(r.openAPI) {
+			return ChannelOpenAPI, &APIError{
+				Sentinel:  ErrUnsupportedCapability,
+				Channel:   ChannelOpenAPI,
+				Operation: op,
+				Message:   "openapi provider does not support " + op,
+			}
+		}
+		return r.execStrictOpenAPI(fn)
+
+	case RoutingCookieOnly:
+		if r.cookie == nil {
+			return "", ErrChannelNotConfigured
+		}
+		if !supports(r.cookie) {
+			return ChannelCookie, &APIError{
+				Sentinel:  ErrUnsupportedCapability,
+				Channel:   ChannelCookie,
+				Operation: op,
+				Message:   "cookie provider does not support " + op,
+			}
+		}
+		return r.execStrictCookie(fn)
+
+	case RoutingOpenAPIPreferred:
+		if degraded {
+			if !allowFallback || r.cookie == nil {
+				return "", ErrChannelNotConfigured
+			}
+			if !supports(r.cookie) {
+				return ChannelCookie, &APIError{
+					Sentinel:  ErrUnsupportedCapability,
+					Channel:   ChannelCookie,
+					Operation: op,
+					Message:   "cookie provider does not support " + op,
+				}
+			}
+			return r.execDegradedCookie(fn)
+		}
+
+		if r.openAPI == nil {
+			if allowFallback && r.cookie != nil {
+				if !supports(r.cookie) {
+					return ChannelCookie, &APIError{
+						Sentinel:  ErrUnsupportedCapability,
+						Channel:   ChannelCookie,
+						Operation: op,
+						Message:   "cookie provider does not support " + op,
+					}
+				}
+				r.enterDegraded("openapi provider not configured; degraded to cookie")
+				return r.execDegradedCookie(fn)
+			}
+			return "", ErrChannelNotConfigured
+		}
+
+		if supports(r.openAPI) {
+			err := fn(r.openAPI)
+			if err == nil {
+				r.recordSuccess(ChannelOpenAPI, StatusActiveOpenAPI)
+				return ChannelOpenAPI, nil
+			}
+			// 风控 405/429/验证码属于账号级限制，严禁切换 Cookie 规避，立即全局熔断。
+			if r.handleRiskIfNeeded(err) {
+				return ChannelOpenAPI, err
+			}
+			if IsOpenAPIUnavailable(err) {
+				r.mu.Lock()
+				r.consecOpenAPIFail++
+				fails := r.consecOpenAPIFail
+				threshold := r.unavailThreshold
+				r.mu.Unlock()
+				if !allowFallback || r.cookie == nil || !supports(r.cookie) {
+					return ChannelOpenAPI, err
+				}
+				if fails >= threshold {
+					r.enterDegraded("openapi consecutive unavailability reached threshold")
+					if waitErr := r.waitRiskQuota(ctx); waitErr != nil {
+						return ChannelCookie, waitErr
+					}
+					return r.execDegradedCookie(fn)
+				}
+				return ChannelOpenAPI, err
+			}
+			if IsAuthExpired(err) {
+				if allowFallback && r.cookie != nil && supports(r.cookie) {
+					r.enterDegraded("openapi auth expired; degraded to cookie fallback")
+					if waitErr := r.waitRiskQuota(ctx); waitErr != nil {
+						return ChannelCookie, waitErr
+					}
+					return r.execDegradedCookie(fn)
+				}
+				r.transitionTo(StatusAuthExpired, ChannelOpenAPI, "openapi auth expired without fallback")
+				return ChannelOpenAPI, err
+			}
+			return ChannelOpenAPI, err
+		}
+
+		// OpenAPI 未实现该可选能力时，按策略决定是否单次定向路由至 Cookie。
+		if !allowFallback {
+			return ChannelOpenAPI, &APIError{
+				Sentinel:  ErrFallbackDisabled,
+				Channel:   ChannelOpenAPI,
+				Operation: op,
+				Message:   op + " requires cookie fallback, which is disabled for this account",
+			}
+		}
+		if r.cookie == nil || !supports(r.cookie) {
+			return ChannelOpenAPI, &APIError{
+				Sentinel:  ErrUnsupportedCapability,
+				Channel:   ChannelOpenAPI,
+				Operation: op,
+				Message:   op + " is unsupported on configured channels",
+			}
+		}
+		err := fn(r.cookie)
+		if err == nil {
+			r.recordTargetedCookieSuccess()
+			return ChannelCookie, nil
+		}
+		r.handleRiskIfNeeded(err)
+		return ChannelCookie, err
+
+	default:
+		return "", ErrChannelNotConfigured
+	}
+}
 
 // StartExportDir 按双模路由策略与全局风控守卫执行只读目录树异步导出。
 // 在 openapi_preferred 且开启 allow_cookie_fallback 时，仅本次只读能力调用定向路由至 Cookie 通道，

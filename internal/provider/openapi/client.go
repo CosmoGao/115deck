@@ -116,6 +116,8 @@ func (c *Client) Capabilities() provider.Capabilities {
 		UploadOSS:       true,
 		UploadResume:    true,
 		ExportDir:       false,
+		DownloadURL:     true,
+		OfflineTask:     true,
 	}
 }
 

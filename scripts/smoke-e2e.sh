@@ -156,8 +156,8 @@ def snapshot_host_tree(root_dir: str):
     return snap
 
 
-def verify_health_and_webui(min_schema: int = 2):
-    # 1. Public health check: WAL mode + schema_version >= 2 + flock held
+def verify_health_and_webui(min_schema: int = 3):
+    # 1. Public health check: WAL mode + schema_version >= 3 + flock held
     st, _, body = req_raw("GET", "/api/v1/health", use_cookies=False)
     assert st == 200, f"GET /api/v1/health expected 200, got {st}: {body!r}"
     health = json.loads(body.decode("utf-8"))
@@ -226,7 +226,7 @@ def verify_storage_endpoints(account_id: str):
 
 
 before_tree = snapshot_host_tree(host_source_dir)
-verify_health_and_webui(min_schema=2)
+verify_health_and_webui(min_schema=3)
 
 # ==============================================================================
 # MODE: post-restart (cold-start container restarted)
@@ -395,7 +395,7 @@ if mode == "upgrade-v01":
     assert st == 200
     diag_text = body.decode("utf-8")
     diag = json.loads(diag_text)
-    assert diag.get("sanitized") is True and diag["db"]["schema_version"] == 2
+    assert diag.get("sanitized") is True and diag["db"]["schema_version"] == 3
     for secret in (
         source_dir,
         host_source_dir,
@@ -677,7 +677,7 @@ assert "attachment" in hdrs.get("Content-Disposition", ""), f"missing attachment
 diag_text = body.decode("utf-8")
 diag = json.loads(diag_text)
 assert diag.get("sanitized") is True, "diagnostics must report sanitized=true"
-assert int(diag.get("db", {}).get("schema_version", 0)) >= 2, diag.get("db")
+assert int(diag.get("db", {}).get("schema_version", 0)) >= 3, diag.get("db")
 insights_diag = diag.get("insights", {})
 assert len(insights_diag.get("patrol_schedules", [])) == 1, insights_diag
 assert len(insights_diag.get("recent_compare_runs", [])) >= 1, insights_diag

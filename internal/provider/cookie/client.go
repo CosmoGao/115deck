@@ -26,6 +26,7 @@ const (
 	DefaultMyBaseURL       = "https://my.115.com"
 	DefaultProAPIBaseURL   = "https://proapi.115.com"
 	DefaultUplbBaseURL     = "https://uplb.115.com"
+	DefaultWebBaseURL      = "https://115.com"
 	DefaultOSSEndpoint     = "https://oss-cn-shenzhen.aliyuncs.com"
 	DefaultAppVersion      = "27.0.5.7"
 	DefaultUserAgent       = "Mozilla/5.0 115Browser/27.0.5.7"
@@ -83,20 +84,24 @@ type QRCodePollResult struct {
 
 // Config 配置 115 独立端 Cookie 协议适配器。
 type Config struct {
-	QRCodeBaseURL       string
-	PassportBaseURL     string
-	WebAPIBaseURL       string
-	MyBaseURL           string
-	ProAPIBaseURL       string
-	UplbBaseURL         string
-	DefaultOSSEndpoint  string
-	AppVersion          string
-	UserAgent           string
-	HTTPClient          *http.Client
-	CookieSource        CookieSource
-	DisableUploadCrypto bool
-	Cipher              *TransportCipher
-	Clock               func() time.Time
+	QRCodeBaseURL         string
+	PassportBaseURL       string
+	WebAPIBaseURL         string
+	MyBaseURL             string
+	ProAPIBaseURL         string
+	UplbBaseURL           string
+	WebBaseURL            string
+	DefaultOSSEndpoint    string
+	AppVersion            string
+	UserAgent             string
+	HTTPClient            *http.Client
+	CookieSource          CookieSource
+	DisableUploadCrypto   bool
+	DisableDownloadCrypto bool
+	UseWebAPIDownload     bool
+	Cipher                *TransportCipher
+	M115Cipher            *M115Cipher
+	Clock                 func() time.Time
 }
 
 type uploadUserInfo struct {
@@ -106,25 +111,32 @@ type uploadUserInfo struct {
 	userHash  string
 }
 
-// Client 实现 115 独立端扫码认证接口与完整 CloudProvider v0.1 原子能力。
+// Client 实现 115 独立端扫码认证接口与完整 CloudProvider 原子能力及 v0.2/v0.3 协议扩展。
 type Client struct {
-	qrcodeBaseURL      string
-	passportBaseURL    string
-	webapiBaseURL      string
-	myBaseURL          string
-	proapiBaseURL      string
-	uplbBaseURL        string
-	defaultOSSEndpoint string
-	appVersion         string
-	userAgent          string
-	httpClient         *http.Client
-	cookieSource       CookieSource
-	disableCrypto      bool
-	now                func() time.Time
+	qrcodeBaseURL         string
+	passportBaseURL       string
+	webapiBaseURL         string
+	myBaseURL             string
+	proapiBaseURL         string
+	uplbBaseURL           string
+	webBaseURL            string
+	defaultOSSEndpoint    string
+	appVersion            string
+	userAgent             string
+	httpClient            *http.Client
+	cookieSource          CookieSource
+	disableCrypto         bool
+	disableDownloadCrypto bool
+	useWebAPIDownload     bool
+	now                   func() time.Time
 
 	cipherOnce sync.Once
 	cipher     *TransportCipher
 	cipherErr  error
+
+	m115Once   sync.Once
+	m115Cipher *M115Cipher
+	m115Err    error
 
 	uploadMu   sync.Mutex
 	uploadInfo *uploadUserInfo
@@ -141,25 +153,29 @@ func NewClient(cfg Config) *Client {
 		clock = func() time.Time { return time.Now().UTC() }
 	}
 	c := &Client{
-		qrcodeBaseURL:      fallbackURL(cfg.QRCodeBaseURL, DefaultQRCodeBaseURL),
-		passportBaseURL:    fallbackURL(cfg.PassportBaseURL, DefaultPassportBaseURL),
-		webapiBaseURL:      fallbackURL(cfg.WebAPIBaseURL, DefaultWebAPIBaseURL),
-		myBaseURL:          fallbackURL(cfg.MyBaseURL, DefaultMyBaseURL),
-		proapiBaseURL:      fallbackURL(cfg.ProAPIBaseURL, DefaultProAPIBaseURL),
-		uplbBaseURL:        fallbackURL(cfg.UplbBaseURL, DefaultUplbBaseURL),
-		defaultOSSEndpoint: fallbackURL(cfg.DefaultOSSEndpoint, DefaultOSSEndpoint),
-		appVersion:         fallbackStr(cfg.AppVersion, DefaultAppVersion),
-		userAgent:          fallbackStr(cfg.UserAgent, DefaultUserAgent),
-		httpClient:         hc,
-		cookieSource:       cfg.CookieSource,
-		disableCrypto:      cfg.DisableUploadCrypto,
-		cipher:             cfg.Cipher,
-		now:                clock,
+		qrcodeBaseURL:         fallbackURL(cfg.QRCodeBaseURL, DefaultQRCodeBaseURL),
+		passportBaseURL:       fallbackURL(cfg.PassportBaseURL, DefaultPassportBaseURL),
+		webapiBaseURL:         fallbackURL(cfg.WebAPIBaseURL, DefaultWebAPIBaseURL),
+		myBaseURL:             fallbackURL(cfg.MyBaseURL, DefaultMyBaseURL),
+		proapiBaseURL:         fallbackURL(cfg.ProAPIBaseURL, DefaultProAPIBaseURL),
+		uplbBaseURL:           fallbackURL(cfg.UplbBaseURL, DefaultUplbBaseURL),
+		webBaseURL:            fallbackURL(cfg.WebBaseURL, DefaultWebBaseURL),
+		defaultOSSEndpoint:    fallbackURL(cfg.DefaultOSSEndpoint, DefaultOSSEndpoint),
+		appVersion:            fallbackStr(cfg.AppVersion, DefaultAppVersion),
+		userAgent:             fallbackStr(cfg.UserAgent, DefaultUserAgent),
+		httpClient:            hc,
+		cookieSource:          cfg.CookieSource,
+		disableCrypto:         cfg.DisableUploadCrypto,
+		disableDownloadCrypto: cfg.DisableDownloadCrypto,
+		useWebAPIDownload:     cfg.UseWebAPIDownload,
+		cipher:                cfg.Cipher,
+		m115Cipher:            cfg.M115Cipher,
+		now:                   clock,
 	}
 	return c
 }
 
-// Capabilities 声明 Cookie 通道能力集合（v0.2 支持 export_dir）。
+// Capabilities 声明 Cookie 通道能力集合（支持 export_dir、download_url 与 offline_task）。
 func (c *Client) Capabilities() provider.Capabilities {
 	return provider.Capabilities{
 		Channel:         provider.ChannelCookie,
@@ -171,6 +187,8 @@ func (c *Client) Capabilities() provider.Capabilities {
 		UploadOSS:       true,
 		UploadResume:    true,
 		ExportDir:       true,
+		DownloadURL:     true,
+		OfflineTask:     true,
 	}
 }
 
