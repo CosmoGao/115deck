@@ -36,10 +36,11 @@ func (r *runner) runMCP(ctx context.Context, args []string) error {
 		return newUsageError("%v", err)
 	}
 
-	hc := r.io.HTTPClient
-	if hc == nil {
-		hc = &http.Client{Timeout: r.globals.Timeout}
+	hc := http.Client{Timeout: r.globals.Timeout}
+	if r.io.HTTPClient != nil {
+		hc = *r.io.HTTPClient
 	}
+	hc.Transport = mcpTransport{next: hc.Transport, key: apiKey, stderr: r.io.Stderr}
 
 	stdin := r.io.Stdin
 	if ctx != nil && ctx.Done() != nil {
@@ -71,7 +72,7 @@ func (r *runner) runMCP(ctx context.Context, args []string) error {
 	bridge, err := mcp.NewStdioBridge(mcp.StdioBridgeConfig{
 		ServerURL:  baseURL,
 		APIKey:     apiKey,
-		HTTPClient: hc,
+		HTTPClient: &hc,
 		Stdin:      stdin,
 		Stdout:     r.io.Stdout,
 		Stderr:     r.io.Stderr,

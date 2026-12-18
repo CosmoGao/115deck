@@ -140,6 +140,7 @@ func downloadHelpText() string {
   create       --account <id> --source file|dir [--pick-code <pc>] [--file-name <name>] [--cid <cid>] [--dest-subdir <dir>] [--conflict-policy skip_and_record|rename_with_suffix] [--rate-limit-kbps 0] [--concurrency 0] [--name <name>]
                                                                        创建单文件或云端目录校验补全下载任务 (operate)
   from-compare --run <compare_run_id> [--dest-subdir <dir>] [--conflict-policy skip_and_record|rename_with_suffix] [--rate-limit-kbps 0] [--concurrency 0] [--account <id>] [--name <name>] [--item-id <id>]
+    省略 --item-id 时下载整批云端独有项。指定时须为正整数，可重复或用逗号分隔，不能留空。
                                                                        基于离线比对 remote_only 项创建批量补全下载任务 (operate)
   pause        --id <task_id>                                          暂停运行中的下载任务（保留 .115deck.part 断点） (operate)
   resume       --id <task_id>                                          从断点恢复暂停/中断/失败的下载任务 (operate)

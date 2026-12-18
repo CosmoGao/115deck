@@ -174,11 +174,63 @@ func (c *Client) DoJSONWithAllowedStatuses(
 	}
 
 	if dst != nil && len(bytes.TrimSpace(rawResp)) > 0 {
+		// 在表格截断和结构化输出之前统一处理回显的密钥，普通响应直接解码。
+		if bytes.IndexByte(rawResp, '\\') >= 0 || bytes.Contains(rawResp, []byte("dk_live_")) ||
+			(c.apiKey != "" && bytes.Contains(rawResp, []byte(c.apiKey))) {
+			value, err := decodeResponse(rawResp)
+			if err != nil {
+				return resp.StatusCode, err
+			}
+			rawResp, err = json.Marshal(redactResponse(value, c.apiKey))
+			if err != nil {
+				return resp.StatusCode, err
+			}
+		}
 		if err := json.Unmarshal(rawResp, dst); err != nil {
 			return resp.StatusCode, fmt.Errorf("解析服务端 JSON 响应失败: %s", c.sanitize(err.Error()))
 		}
 	}
 	return resp.StatusCode, nil
+}
+
+// decodeResponse 仅接受一个完整的 JSON 值。保留数字原文，避免大文件大小或请求 ID 丢失精度。
+func decodeResponse(raw []byte) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var value any
+	if err := dec.Decode(&value); err != nil || len(bytes.TrimSpace(raw[dec.InputOffset():])) != 0 {
+		return nil, errors.New("服务端响应不是有效的单个 JSON 值")
+	}
+	return value, nil
+}
+
+func redactKey(s, key string) string {
+	if key != "" {
+		s = strings.ReplaceAll(s, key, "[REDACTED]")
+	}
+	if strings.Contains(s, "dk_live_") {
+		s = cliAPIKeyPattern.ReplaceAllString(s, "dk_live_[REDACTED]")
+	}
+	return s
+}
+
+// redactResponse 只在解码后的字符串上替换密钥，避免转义绕过及破坏 JSON 语法。
+func redactResponse(value any, key string) any {
+	switch v := value.(type) {
+	case string:
+		return redactKey(v, key)
+	case []any:
+		for i, item := range v {
+			v[i] = redactResponse(item, key)
+		}
+	case map[string]any:
+		safe := make(map[string]any, len(v))
+		for name, item := range v {
+			safe[redactKey(name, key)] = redactResponse(item, key)
+		}
+		return safe
+	}
+	return value
 }
 
 func (c *Client) parseAPIError(status int, body []byte) error {

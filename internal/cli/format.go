@@ -117,7 +117,7 @@ func (f *int64SliceFlag) Set(raw string) error {
 	for _, seg := range strings.Split(raw, ",") {
 		trimmed := strings.TrimSpace(seg)
 		if trimmed == "" {
-			continue
+			return fmt.Errorf("明细 ID 不能为空，如需下载整批请省略 --item-id")
 		}
 		v, err := strconv.ParseInt(trimmed, 10, 64)
 		if err != nil || v <= 0 {
