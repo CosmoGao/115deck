@@ -2,6 +2,7 @@ package provider
 
 import (
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -60,6 +61,8 @@ type Capabilities struct {
 	UploadOSS       bool        `json:"upload_oss"`
 	UploadResume    bool        `json:"upload_resume"`
 	ExportDir       bool        `json:"export_dir"`
+	DownloadURL     bool        `json:"download_url"`
+	OfflineTask     bool        `json:"offline_task"`
 }
 
 // UserInfo 表示 115 账号基础信息与空间配额。
@@ -229,4 +232,132 @@ type ExportedTreeNode struct {
 	ParentRelPath string `json:"parent_rel_path"`
 	Depth         int    `json:"depth"`
 	IsDir         bool   `json:"is_dir"`
+}
+
+// DownloadURLResult 封装获取到的 115 文件临时下载直链与下载器所需请求头。
+// Headers 包含与 CDN 签名强绑定的 User-Agent（及 Cookie 通道按需附带的 Cookie），
+// 通过 json:"-" 确保其仅驻留进程内存，严禁序列化落盘或写入日志。
+type DownloadURLResult struct {
+	URL         string            `json:"url"`
+	FileID      string            `json:"file_id,omitempty"`
+	FileName    string            `json:"file_name,omitempty"`
+	FileSize    int64             `json:"file_size,omitempty"`
+	SHA1        string            `json:"sha1,omitempty"`
+	PickCode    string            `json:"pick_code,omitempty"`
+	Headers     map[string]string `json:"-"`
+	ExpiresAt   time.Time         `json:"expires_at,omitempty"`
+	ChannelUsed ChannelType       `json:"channel_used,omitempty"`
+}
+
+// ParseDownloadURLExpiry 尝试从 115 CDN 下载直链查询参数中提取 Unix 秒级过期时间。
+// 若链接未包含有效过期时间戳则返回零值 time.Time{}。
+func ParseDownloadURLExpiry(rawURL string) time.Time {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return time.Time{}
+	}
+	q := u.Query()
+	for _, key := range []string{"t", "Expires", "expires", "expire"} {
+		val := strings.TrimSpace(q.Get(key))
+		if val == "" {
+			continue
+		}
+		secs, err := strconv.ParseInt(val, 10, 64)
+		if err != nil {
+			continue
+		}
+		// 仅接受合理的 Unix 秒级时间戳（2001 年之后且非毫秒级）或将毫秒级折算为秒。
+		if secs > 1_000_000_000_000 {
+			secs /= 1000
+		}
+		if secs > 1_000_000_000 {
+			return time.Unix(secs, 0).UTC()
+		}
+	}
+	return time.Time{}
+}
+
+// OfflineTaskStatus 表示规范化后的远端离线下载任务状态枚举。
+type OfflineTaskStatus string
+
+const (
+	OfflineStatusPending     OfflineTaskStatus = "pending"
+	OfflineStatusDownloading OfflineTaskStatus = "downloading"
+	OfflineStatusCompleted   OfflineTaskStatus = "completed"
+	OfflineStatusFailed      OfflineTaskStatus = "failed"
+	OfflineStatusUnknown     OfflineTaskStatus = "unknown"
+)
+
+// NormalizeOfflineStatus 将 115 远端离线任务整型状态码归一化为标准状态枚举。
+// 115 约定：0=等待/分配中，1=下载中，2=已完成，-1=失败。
+func NormalizeOfflineStatus(code int) OfflineTaskStatus {
+	switch code {
+	case 0:
+		return OfflineStatusPending
+	case 1:
+		return OfflineStatusDownloading
+	case 2:
+		return OfflineStatusCompleted
+	case -1:
+		return OfflineStatusFailed
+	default:
+		return OfflineStatusUnknown
+	}
+}
+
+// AddOfflineTasksRequest 为批量提交离线下载链接请求参数。
+type AddOfflineTasksRequest struct {
+	URLs      []string `json:"urls"`
+	TargetCID string   `json:"target_cid,omitempty"`
+}
+
+// OfflineTaskSubmitItem 表示批量提交离线下载中单条链接的上游响应结果。
+type OfflineTaskSubmitItem struct {
+	URL      string `json:"url"`
+	State    bool   `json:"state"`
+	Code     int64  `json:"code,omitempty"`
+	Message  string `json:"message,omitempty"`
+	InfoHash string `json:"info_hash,omitempty"`
+	Name     string `json:"name,omitempty"`
+}
+
+// AddOfflineTasksResult 封装批量提交离线任务的逐条结果与实际使用通道。
+type AddOfflineTasksResult struct {
+	Items       []OfflineTaskSubmitItem `json:"items"`
+	ChannelUsed ChannelType             `json:"channel_used,omitempty"`
+}
+
+// OfflineTask 表示 115 远端离线任务列表中的单条任务只读快照。
+type OfflineTask struct {
+	InfoHash    string            `json:"info_hash"`
+	Name        string            `json:"name"`
+	Size        int64             `json:"size"`
+	URL         string            `json:"url,omitempty"`
+	TargetCID   string            `json:"target_cid,omitempty"`
+	FileID      string            `json:"file_id,omitempty"`
+	StatusCode  int               `json:"status_code"`
+	Status      OfflineTaskStatus `json:"status"`
+	PercentDone float64           `json:"percent_done"`
+	AddedAt     time.Time         `json:"added_at,omitempty"`
+	UpdatedAt   time.Time         `json:"updated_at,omitempty"`
+}
+
+// OfflineTaskList 表示分页只读查询得到的远端离线任务列表。
+type OfflineTaskList struct {
+	Page        int           `json:"page"`
+	PageCount   int           `json:"page_count"`
+	PageSize    int           `json:"page_size"`
+	Total       int           `json:"total"`
+	QuotaTotal  int           `json:"quota_total,omitempty"`
+	QuotaRemain int           `json:"quota_remain,omitempty"`
+	Tasks       []OfflineTask `json:"tasks"`
+	ChannelUsed ChannelType   `json:"channel_used,omitempty"`
+}
+
+// OfflineQuotaInfo 表示 115 账号当前离线下载配额只读快照。
+type OfflineQuotaInfo struct {
+	Total       int         `json:"total"`
+	Used        int         `json:"used"`
+	Remain      int         `json:"remain"`
+	ChannelUsed ChannelType `json:"channel_used,omitempty"`
 }

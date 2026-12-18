@@ -77,12 +77,15 @@ func isSensitiveDetailKey(lk string) bool {
 	switch lk {
 	case "cookie", "uid", "cid", "seid", "kid",
 		"access_token", "refresh_token", "token",
+		"api_key", "apikey", "secret_key",
 		"app_id", "appid", "client_id", "secret", "password",
-		"local_root", "source_path", "host_path", "webhook_url", "authorization",
-		"file_name", "filename", "rel_path", "file_path", "remote_path", "local_path":
+		"local_root", "source_path", "host_path", "download_dir", "dest_subdir",
+		"webhook_url", "download_url", "source_url", "authorization",
+		"file_name", "filename", "rel_path", "file_path", "remote_path", "local_path",
+		"part_rel_path", "final_rel_path", "remote_name":
 		return true
 	default:
-		return strings.Contains(lk, "secret") || strings.Contains(lk, "token") || strings.Contains(lk, "cookie") || strings.Contains(lk, "password")
+		return strings.Contains(lk, "secret") || strings.Contains(lk, "token") || strings.Contains(lk, "cookie") || strings.Contains(lk, "password") || strings.Contains(lk, "api_key")
 	}
 }
 

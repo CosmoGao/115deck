@@ -667,3 +667,249 @@ func TestRouter_ExportDirEnforcesRiskQuotaAndCircuitBreaker(t *testing.T) {
 		t.Fatalf("expected StatusRiskPaused after captcha, got %s", router.AccountStatus())
 	}
 }
+
+type mockDownloadOfflineProvider struct {
+	mockCloudProvider
+	supportDownload bool
+	supportOffline  bool
+
+	dlCalls    atomic.Int32
+	addCalls   atomic.Int32
+	listCalls  atomic.Int32
+	quotaCalls atomic.Int32
+
+	muCap  sync.Mutex
+	capErr error
+}
+
+func (m *mockDownloadOfflineProvider) setCapErr(err error) {
+	m.muCap.Lock()
+	m.capErr = err
+	m.muCap.Unlock()
+}
+
+func (m *mockDownloadOfflineProvider) nextCapErr() error {
+	m.muCap.Lock()
+	defer m.muCap.Unlock()
+	return m.capErr
+}
+
+func (m *mockDownloadOfflineProvider) Capabilities() Capabilities {
+	caps := m.mockCloudProvider.Capabilities()
+	caps.DownloadURL = m.supportDownload
+	caps.OfflineTask = m.supportOffline
+	return caps
+}
+
+func (m *mockDownloadOfflineProvider) GetDownloadURL(_ context.Context, pickCode string) (*DownloadURLResult, error) {
+	m.dlCalls.Add(1)
+	if err := m.nextCapErr(); err != nil {
+		return nil, err
+	}
+	return &DownloadURLResult{
+		URL:         "https://cdn.example.com/file?t=1789000000",
+		PickCode:    pickCode,
+		Headers:     map[string]string{"User-Agent": "TestUA"},
+		ChannelUsed: m.channel,
+	}, nil
+}
+
+func (m *mockDownloadOfflineProvider) AddOfflineTasks(_ context.Context, req AddOfflineTasksRequest) (*AddOfflineTasksResult, error) {
+	m.addCalls.Add(1)
+	if err := m.nextCapErr(); err != nil {
+		return nil, err
+	}
+	items := make([]OfflineTaskSubmitItem, 0, len(req.URLs))
+	for _, u := range req.URLs {
+		items = append(items, OfflineTaskSubmitItem{URL: u, State: true, InfoHash: "hash-1"})
+	}
+	return &AddOfflineTasksResult{Items: items, ChannelUsed: m.channel}, nil
+}
+
+func (m *mockDownloadOfflineProvider) ListOfflineTasks(_ context.Context, page int) (*OfflineTaskList, error) {
+	m.listCalls.Add(1)
+	if err := m.nextCapErr(); err != nil {
+		return nil, err
+	}
+	return &OfflineTaskList{
+		Page:        page,
+		PageCount:   1,
+		Total:       1,
+		Tasks:       []OfflineTask{{InfoHash: "hash-1", StatusCode: 2, Status: OfflineStatusCompleted, PercentDone: 100}},
+		ChannelUsed: m.channel,
+	}, nil
+}
+
+func (m *mockDownloadOfflineProvider) OfflineQuota(_ context.Context) (*OfflineQuotaInfo, error) {
+	m.quotaCalls.Add(1)
+	if err := m.nextCapErr(); err != nil {
+		return nil, err
+	}
+	return &OfflineQuotaInfo{Total: 100, Used: 10, Remain: 90, ChannelUsed: m.channel}, nil
+}
+
+func TestRouter_DownloadAndOfflineCapabilitiesAndRouting(t *testing.T) {
+	oaFull := &mockDownloadOfflineProvider{
+		mockCloudProvider: mockCloudProvider{channel: ChannelOpenAPI},
+		supportDownload:   true,
+		supportOffline:    true,
+	}
+	ckFull := &mockDownloadOfflineProvider{
+		mockCloudProvider: mockCloudProvider{channel: ChannelCookie},
+		supportDownload:   true,
+		supportOffline:    true,
+	}
+	oaNoV03 := &mockCloudProvider{channel: ChannelOpenAPI}
+
+	// 1. Capabilities 矩阵：按 routing_mode 与 allow_cookie_fallback 精确聚合 DownloadURL / OfflineTask。
+	capCases := []struct {
+		name          string
+		mode          RoutingMode
+		allowFallback bool
+		openAPI       CloudProvider
+		cookie        CloudProvider
+		wantDL        bool
+		wantOffline   bool
+	}{
+		{"openapi_only_full", RoutingOpenAPIOnly, false, oaFull, ckFull, true, true},
+		{"openapi_only_without_v03_never_leaks_cookie", RoutingOpenAPIOnly, true, oaNoV03, ckFull, false, false},
+		{"cookie_only_full", RoutingCookieOnly, false, oaNoV03, ckFull, true, true},
+		{"preferred_oa_full_no_fallback", RoutingOpenAPIPreferred, false, oaFull, ckFull, true, true},
+		{"preferred_oa_no_v03_fallback_disabled", RoutingOpenAPIPreferred, false, oaNoV03, ckFull, false, false},
+		{"preferred_oa_no_v03_fallback_enabled", RoutingOpenAPIPreferred, true, oaNoV03, ckFull, true, true},
+		{"preferred_cookie_only_fallback_enabled", RoutingOpenAPIPreferred, true, nil, ckFull, true, true},
+		{"preferred_cookie_only_fallback_disabled", RoutingOpenAPIPreferred, false, nil, ckFull, false, false},
+	}
+	for _, tc := range capCases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := NewRouter(RouterConfig{
+				AccountID:           "acc-v03-cap",
+				RoutingMode:         tc.mode,
+				AllowCookieFallback: tc.allowFallback,
+				OpenAPI:             tc.openAPI,
+				Cookie:              tc.cookie,
+			})
+			caps := r.Capabilities()
+			if caps.DownloadURL != tc.wantDL || caps.OfflineTask != tc.wantOffline {
+				t.Fatalf("Capabilities()=%+v, want download_url=%v offline_task=%v", caps, tc.wantDL, tc.wantOffline)
+			}
+		})
+	}
+
+	// 2. openapi_preferred 正常走 OpenAPI；OpenAPI 连续不可用且开启 fallback 时显式降级至 Cookie。
+	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	rDual := NewRouter(RouterConfig{
+		AccountID:            "acc-v03-dual",
+		RoutingMode:          RoutingOpenAPIPreferred,
+		AllowCookieFallback:  true,
+		OpenAPI:              oaFull,
+		Cookie:               ckFull,
+		UnavailableThreshold: 1,
+		RecoveryProbeEvery:   5 * time.Minute,
+		Clock:                func() time.Time { return now },
+	})
+
+	dlRes, err := rDual.GetDownloadURL(context.Background(), "pc-1")
+	if err != nil || dlRes.ChannelUsed != ChannelOpenAPI {
+		t.Fatalf("expected OpenAPI download URL, got res=%+v err=%v", dlRes, err)
+	}
+	addRes, err := rDual.AddOfflineTasks(context.Background(), AddOfflineTasksRequest{URLs: []string{"magnet:?xt=urn:btih:abc"}})
+	if err != nil || addRes.ChannelUsed != ChannelOpenAPI {
+		t.Fatalf("expected OpenAPI AddOfflineTasks, got res=%+v err=%v", addRes, err)
+	}
+	listRes, err := rDual.ListOfflineTasks(context.Background(), 1)
+	if err != nil || listRes.ChannelUsed != ChannelOpenAPI {
+		t.Fatalf("expected OpenAPI ListOfflineTasks, got res=%+v err=%v", listRes, err)
+	}
+	quotaRes, err := rDual.OfflineQuota(context.Background())
+	if err != nil || quotaRes.ChannelUsed != ChannelOpenAPI {
+		t.Fatalf("expected OpenAPI OfflineQuota, got res=%+v err=%v", quotaRes, err)
+	}
+
+	// OpenAPI 不可用 -> 自动降级至 Cookie 并完成调用。
+	oaFull.setCapErr(ErrOpenAPIUnavailable)
+	dlFallback, err := rDual.GetDownloadURL(context.Background(), "pc-2")
+	if err != nil || dlFallback.ChannelUsed != ChannelCookie || rDual.AccountStatus() != StatusDegradedCookie {
+		t.Fatalf("expected degraded cookie fallback, got res=%+v err=%v status=%s", dlFallback, err, rDual.AccountStatus())
+	}
+
+	// 3. openapi_only 遇不支持能力返回 ErrUnsupportedCapability 且绝不触碰 Cookie。
+	ckCallsBefore := ckFull.dlCalls.Load()
+	rUnsupported := NewRouter(RouterConfig{
+		AccountID:           "acc-unsup",
+		RoutingMode:         RoutingOpenAPIOnly,
+		AllowCookieFallback: true,
+		OpenAPI:             oaNoV03,
+		Cookie:              ckFull,
+	})
+	if _, err := rUnsupported.GetDownloadURL(context.Background(), "pc-x"); !IsUnsupportedCapability(err) {
+		t.Fatalf("expected ErrUnsupportedCapability, got %v", err)
+	}
+	if _, err := rUnsupported.OfflineQuota(context.Background()); !IsUnsupportedCapability(err) {
+		t.Fatalf("expected ErrUnsupportedCapability for OfflineQuota, got %v", err)
+	}
+	if ckFull.dlCalls.Load() != ckCallsBefore {
+		t.Fatalf("openapi_only must never call cookie provider")
+	}
+}
+
+func TestRouter_DownloadAndOfflineEnforceRiskCircuitNeverFallbackOn405Or429(t *testing.T) {
+	oa := &mockDownloadOfflineProvider{
+		mockCloudProvider: mockCloudProvider{channel: ChannelOpenAPI},
+		supportDownload:   true,
+		supportOffline:    true,
+	}
+	ck := &mockDownloadOfflineProvider{
+		mockCloudProvider: mockCloudProvider{channel: ChannelCookie},
+		supportDownload:   true,
+		supportOffline:    true,
+	}
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	guard := risk.NewGuard(risk.Config{
+		RequestsPerSecond: 1000,
+		Burst:             100,
+		Clock:             func() time.Time { return now },
+	})
+
+	router := NewRouter(RouterConfig{
+		AccountID:            "acc-v03-risk",
+		RoutingMode:          RoutingOpenAPIPreferred,
+		AllowCookieFallback:  true,
+		OpenAPI:              oa,
+		Cookie:               ck,
+		RiskGuard:            guard,
+		UnavailableThreshold: 1,
+		Clock:                func() time.Time { return now },
+	})
+
+	// 1. GetDownloadURL 遇 429 严禁偷偷切 Cookie，立即熔断。
+	oa.setCapErr(ErrRateLimited)
+	if _, err := router.GetDownloadURL(context.Background(), "pc-rate"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("expected ErrRateLimited, got %v", err)
+	}
+	if ck.dlCalls.Load() != 0 {
+		t.Fatalf("GetDownloadURL rate limit must NOT fall back to cookie, got %d calls", ck.dlCalls.Load())
+	}
+	if router.AccountStatus() != StatusRiskPaused {
+		t.Fatalf("expected StatusRiskPaused after GetDownloadURL 429, got %s", router.AccountStatus())
+	}
+
+	// 2. 熔断期内离线查询同样被全局风险守卫直接阻断，零上游调用。
+	oaListBefore := oa.listCalls.Load()
+	if _, err := router.ListOfflineTasks(context.Background(), 1); !errors.Is(err, risk.ErrCircuitOpen) {
+		t.Fatalf("expected risk.ErrCircuitOpen during pause, got %v", err)
+	}
+	if oa.listCalls.Load() != oaListBefore || ck.listCalls.Load() != 0 {
+		t.Fatalf("ListOfflineTasks must not hit upstream while circuit is open")
+	}
+
+	// 3. 人工解除熔断后，AddOfflineTasks 遇 911 验证码同样立即全局熔断且不切 Cookie。
+	router.ResumeFromRisk()
+	oa.setCapErr(ErrCaptchaRequired)
+	if _, err := router.AddOfflineTasks(context.Background(), AddOfflineTasksRequest{URLs: []string{"magnet:?xt=urn:btih:abcd"}}); !errors.Is(err, ErrCaptchaRequired) {
+		t.Fatalf("expected ErrCaptchaRequired, got %v", err)
+	}
+	if ck.addCalls.Load() != 0 || router.AccountStatus() != StatusRiskPaused {
+		t.Fatalf("AddOfflineTasks captcha must NOT fall back to cookie and must open circuit, ckCalls=%d status=%s", ck.addCalls.Load(), router.AccountStatus())
+	}
+}

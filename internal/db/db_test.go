@@ -47,11 +47,11 @@ func TestOpenPragmasAndMigrateIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SchemaVersion failed: %v", err)
 	}
-	if ver != 2 {
-		t.Fatalf("expected schema version == 2, got %d", ver)
+	if ver != 3 {
+		t.Fatalf("expected schema version == 3, got %d", ver)
 	}
 
-	// 校验 001_init.sql + 002_insights.sql 全部核心表已创建。
+	// 校验 001_init.sql + 002_insights.sql + 003_v03_tasks.sql 全部核心表已创建。
 	expectedTables := []string{
 		"accounts",
 		"auth_credentials",
@@ -75,12 +75,34 @@ func TestOpenPragmasAndMigrateIdempotent(t *testing.T) {
 		"naming_audit_items",
 		"patrol_schedules",
 		"patrol_runs",
+		"download_tasks",
+		"download_items",
+		"offline_tasks",
 	}
 	for _, tbl := range expectedTables {
 		var name string
 		err := d.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name=?`, tbl).Scan(&name)
 		if err != nil {
 			t.Fatalf("expected table %q to exist: %v", tbl, err)
+		}
+	}
+
+	// 校验 003_v03_tasks.sql 全部索引已创建（含 api_keys 补齐索引）。
+	expectedIndexes := []string{
+		"idx_download_tasks_account_created",
+		"idx_download_tasks_status",
+		"idx_download_items_queue",
+		"idx_download_items_status",
+		"idx_offline_tasks_account_submitted",
+		"idx_offline_tasks_account_infohash",
+		"idx_offline_tasks_status",
+		"idx_api_keys_active",
+	}
+	for _, idx := range expectedIndexes {
+		var name string
+		err := d.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='index' AND name=?`, idx).Scan(&name)
+		if err != nil {
+			t.Fatalf("expected index %q to exist: %v", idx, err)
 		}
 	}
 
@@ -167,17 +189,17 @@ func TestForwardUpgradeV01ToV02PreservesAllDataAndEnforcesConstraints(t *testing
 		}
 	}
 
-	// 3. 执行前向迁移升级至 v0.2（并重复执行验证幂等性）。
+	// 3. 执行前向迁移升级至 v0.3（并重复执行验证幂等性）。
 	if err := d.Migrate(ctx); err != nil {
-		t.Fatalf("upgrade Migrate (001 -> 002) failed: %v", err)
+		t.Fatalf("upgrade Migrate (001 -> 003) failed: %v", err)
 	}
 	if err := d.Migrate(ctx); err != nil {
 		t.Fatalf("repeated Migrate after upgrade must be idempotent, got: %v", err)
 	}
 
 	verAfter, err := d.SchemaVersion(ctx)
-	if err != nil || verAfter != 2 {
-		t.Fatalf("expected upgraded schema version == 2, got %d err=%v", verAfter, err)
+	if err != nil || verAfter != 3 {
+		t.Fatalf("expected upgraded schema version == 3, got %d err=%v", verAfter, err)
 	}
 
 	// 4. 断言全部既有 v0.1 数据完整保留无损，且 remote_tree_cache 新列带空字符串默认值。
@@ -397,16 +419,16 @@ func TestForwardUpgradeV01ToV02FullFixtureAndReopen(t *testing.T) {
 		t.Fatalf("close v0.1 db: %v", err)
 	}
 
-	// 2. 模拟 v0.2 容器冷启动打开既有 v0.1 库并自动迁移至 schema_version = 2。
+	// 2. 模拟 v0.3 容器冷启动打开既有 v0.1 库并自动迁移至 schema_version = 3。
 	d2, err := Open(ctx, dbPath)
 	if err != nil {
-		t.Fatalf("reopen db for v0.2 upgrade: %v", err)
+		t.Fatalf("reopen db for v0.3 upgrade: %v", err)
 	}
 	if err := d2.Migrate(ctx); err != nil {
-		t.Fatalf("v0.2 Migrate failed: %v", err)
+		t.Fatalf("v0.3 Migrate failed: %v", err)
 	}
-	if ver, err := d2.SchemaVersion(ctx); err != nil || ver != 2 {
-		t.Fatalf("expected schema_version == 2 after upgrade, got %d err=%v", ver, err)
+	if ver, err := d2.SchemaVersion(ctx); err != nil || ver != 3 {
+		t.Fatalf("expected schema_version == 3 after upgrade, got %d err=%v", ver, err)
 	}
 	if err := d2.Close(); err != nil {
 		t.Fatalf("close upgraded db: %v", err)
@@ -435,7 +457,7 @@ func TestForwardUpgradeV01ToV02FullFixtureAndReopen(t *testing.T) {
 		"notification_channels": 1,
 		"audit_events":          1,
 		"app_settings":          1,
-		"schema_migrations":     2,
+		"schema_migrations":     3,
 	}
 	for table, want := range expectedCounts {
 		var got int
@@ -455,5 +477,171 @@ func TestForwardUpgradeV01ToV02FullFixtureAndReopen(t *testing.T) {
 	}
 	if nonEmptyDefaults != 0 {
 		t.Fatalf("expected all migrated v0.1 remote_tree_cache rows to default to empty snapshot_id/rel_path, got %d", nonEmptyDefaults)
+	}
+}
+
+func TestForwardUpgradeV02ToV03PreservesAllDataAndEnforcesV03Constraints(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "upgrade_v02_to_v03.db")
+
+	// 1. 以真实 001_init.sql + 002_insights.sql 构造 v0.2 存量数据库（schema_version=2）。
+	d1, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open v0.2 db failed: %v", err)
+	}
+	sql001, err := fs.ReadFile(migrationFiles, "migrations/001_init.sql")
+	if err != nil {
+		t.Fatalf("read 001_init.sql: %v", err)
+	}
+	sql002, err := fs.ReadFile(migrationFiles, "migrations/002_insights.sql")
+	if err != nil {
+		t.Fatalf("read 002_insights.sql: %v", err)
+	}
+	if _, err := d1.ExecContext(ctx, `
+		CREATE TABLE schema_migrations (
+			version INTEGER PRIMARY KEY,
+			name TEXT NOT NULL,
+			applied_at TEXT NOT NULL
+		);`); err != nil {
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	if _, err := d1.ExecContext(ctx, string(sql001)); err != nil {
+		t.Fatalf("apply 001_init.sql: %v", err)
+	}
+	if _, err := d1.ExecContext(ctx, string(sql002)); err != nil {
+		t.Fatalf("apply 002_insights.sql: %v", err)
+	}
+	if _, err := d1.ExecContext(ctx, `
+		INSERT INTO schema_migrations (version, name, applied_at) VALUES
+			(1, '001_init.sql', '2026-06-01T00:00:00Z'),
+			(2, '002_insights.sql', '2026-09-01T00:00:00Z')`); err != nil {
+		t.Fatalf("record v0.2 migrations: %v", err)
+	}
+
+	ts := "2026-09-01T01:00:00Z"
+	v02Seeds := []string{
+		`INSERT INTO accounts (id, name, user_id_115, app_id, routing_mode, allow_cookie_fallback, status, space_total, space_used, created_at, updated_at)
+		 VALUES ('acc-v02', 'NAS v02', '20086', '999002', 'openapi_preferred', 1, 'active_openapi', 5000000, 1000000, '` + ts + `', '` + ts + `')`,
+		`INSERT INTO api_keys (id, name, key_prefix, key_hash, scopes_json, created_at)
+		 VALUES ('key-v02', 'Legacy Read Key', 'dk_live_legacy01', 'hash-v02-key', '["read"]', '` + ts + `')`,
+		`INSERT INTO tree_snapshots (id, account_id, root_cid, mode_requested, strategy_used, channel_used, status, page_size, started_at, updated_at)
+		 VALUES ('snap-v02', 'acc-v02', '0', 'auto', 'paged_bfs', 'openapi', 'completed', 1000, '` + ts + `', '` + ts + `')`,
+		`INSERT INTO compare_runs (id, account_id, snapshot_id, local_root, source_mount_status, source_writable_warning, status, remote_only_count, started_at, updated_at)
+		 VALUES ('cmp-v02', 'acc-v02', 'snap-v02', '/sources/media', 'ro', 0, 'completed', 1, '` + ts + `', '` + ts + `')`,
+		`INSERT INTO compare_items (run_id, category, rel_path, remote_path, remote_size, remote_sha1, remote_file_id, remote_pick_code)
+		 VALUES ('cmp-v02', 'remote_only', 'movies/demo.mkv', '/movies/demo.mkv', 8192, 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 'rf-201', 'pc-201')`,
+	}
+	for _, stmt := range v02Seeds {
+		if _, err := d1.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("seed v0.2 fixture failed: %v\nsql: %s", err, stmt)
+		}
+	}
+	if ver, err := d1.SchemaVersion(ctx); err != nil || ver != 2 {
+		t.Fatalf("expected v0.2 schema_version == 2, got %d err=%v", ver, err)
+	}
+	if err := d1.Close(); err != nil {
+		t.Fatalf("close v0.2 db: %v", err)
+	}
+
+	// 2. 重新打开并自动前向迁移至 v0.3（schema_version == 3），重复执行保持幂等。
+	d2, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("reopen db for v0.3 upgrade: %v", err)
+	}
+	defer func() { _ = d2.Close() }()
+	if err := d2.Migrate(ctx); err != nil {
+		t.Fatalf("upgrade Migrate (002 -> 003) failed: %v", err)
+	}
+	if err := d2.Migrate(ctx); err != nil {
+		t.Fatalf("repeated Migrate (v0.3) must be idempotent: %v", err)
+	}
+	if ver, err := d2.SchemaVersion(ctx); err != nil || ver != 3 {
+		t.Fatalf("expected upgraded schema_version == 3, got %d err=%v", ver, err)
+	}
+
+	// 3. 断言所有 v0.2 既有表记录（含 api_keys 与 compare_runs/items）100% 无损保留。
+	var cmpRemoteOnly int
+	if err := d2.QueryRowContext(ctx, `SELECT remote_only_count FROM compare_runs WHERE id = 'cmp-v02'`).Scan(&cmpRemoteOnly); err != nil || cmpRemoteOnly != 1 {
+		t.Fatalf("v0.2 compare_runs corrupted after upgrade: count=%d err=%v", cmpRemoteOnly, err)
+	}
+	var keyName string
+	if err := d2.QueryRowContext(ctx, `SELECT name FROM api_keys WHERE id = 'key-v02'`).Scan(&keyName); err != nil || keyName != "Legacy Read Key" {
+		t.Fatalf("v0.2 api_keys corrupted after upgrade: name=%q err=%v", keyName, err)
+	}
+
+	// 4. 验证 download_tasks 约束：严禁 overwrite，拒绝非法 source_type / concurrency / status / FK。
+	badDownloadTasks := []string{
+		`INSERT INTO download_tasks (id, account_id, name, source_type, conflict_policy, created_at, updated_at) VALUES ('dl-overwrite', 'acc-v02', 'bad', 'file', 'overwrite', '` + ts + `', '` + ts + `')`,
+		`INSERT INTO download_tasks (id, account_id, name, source_type, created_at, updated_at) VALUES ('dl-bad-src', 'acc-v02', 'bad', 'unknown', '` + ts + `', '` + ts + `')`,
+		`INSERT INTO download_tasks (id, account_id, name, source_type, concurrency, created_at, updated_at) VALUES ('dl-bad-c0', 'acc-v02', 'bad', 'file', 0, '` + ts + `', '` + ts + `')`,
+		`INSERT INTO download_tasks (id, account_id, name, source_type, concurrency, created_at, updated_at) VALUES ('dl-bad-c5', 'acc-v02', 'bad', 'file', 5, '` + ts + `', '` + ts + `')`,
+		`INSERT INTO download_tasks (id, account_id, name, source_type, status, created_at, updated_at) VALUES ('dl-bad-st', 'acc-v02', 'bad', 'file', 'bogus', '` + ts + `', '` + ts + `')`,
+		`INSERT INTO download_tasks (id, account_id, name, source_type, created_at, updated_at) VALUES ('dl-bad-fk', 'missing-acc', 'bad', 'file', '` + ts + `', '` + ts + `')`,
+	}
+	for _, stmt := range badDownloadTasks {
+		if _, err := d2.ExecContext(ctx, stmt); err == nil {
+			t.Fatalf("expected constraint violation for download_tasks insert: %s", stmt)
+		}
+	}
+
+	// 合法写入 download_tasks（含 rename_with_suffix 与联动 compare_run_id）。
+	if _, err := d2.ExecContext(ctx, `
+		INSERT INTO download_tasks (id, account_id, name, source_type, compare_run_id, dest_subdir, conflict_policy, concurrency, status, created_at, updated_at)
+		VALUES ('dl-1', 'acc-v02', 'Fill Remote Only', 'compare_remote_only', 'cmp-v02', 'batch-1', 'rename_with_suffix', 2, 'pending', ?, ?)`, ts, ts); err != nil {
+		t.Fatalf("valid download_tasks insert failed: %v", err)
+	}
+
+	// 5. 验证 download_items 约束：UNIQUE(task_id, rel_path)、status CHECK 与 CASCADE 删除。
+	if _, err := d2.ExecContext(ctx, `
+		INSERT INTO download_items (id, task_id, account_id, remote_file_id, remote_pick_code, remote_path, file_name, rel_path, expected_size, expected_sha1, status, created_at, updated_at)
+		VALUES ('dli-1', 'dl-1', 'acc-v02', 'rf-201', 'pc-201', '/movies/demo.mkv', 'demo.mkv', 'movies/demo.mkv', 8192, 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 'pending', ?, ?)`, ts, ts); err != nil {
+		t.Fatalf("valid download_items insert failed: %v", err)
+	}
+	if _, err := d2.ExecContext(ctx, `
+		INSERT INTO download_items (id, task_id, account_id, remote_pick_code, file_name, rel_path, created_at, updated_at)
+		VALUES ('dli-dup', 'dl-1', 'acc-v02', 'pc-201', 'demo.mkv', 'movies/demo.mkv', ?, ?)`, ts, ts); err == nil {
+		t.Fatalf("expected UNIQUE(task_id, rel_path) violation on download_items")
+	}
+	if _, err := d2.ExecContext(ctx, `
+		INSERT INTO download_items (id, task_id, account_id, remote_pick_code, file_name, rel_path, status, created_at, updated_at)
+		VALUES ('dli-bad-st', 'dl-1', 'acc-v02', 'pc-202', 'b.mkv', 'b.mkv', 'overwritten', ?, ?)`, ts, ts); err == nil {
+		t.Fatalf("expected CHECK violation on download_items.status")
+	}
+
+	// 验证 compare_runs 删除时 download_tasks.compare_run_id 自动 ON DELETE SET NULL。
+	if _, err := d2.ExecContext(ctx, `DELETE FROM compare_runs WHERE id = 'cmp-v02'`); err != nil {
+		t.Fatalf("delete compare_runs failed: %v", err)
+	}
+	var cmpID *string
+	if err := d2.QueryRowContext(ctx, `SELECT compare_run_id FROM download_tasks WHERE id = 'dl-1'`).Scan(&cmpID); err != nil || cmpID != nil {
+		t.Fatalf("expected download_tasks.compare_run_id SET NULL after compare_runs delete, got %v err=%v", cmpID, err)
+	}
+
+	// 验证 download_tasks 删除时 download_items 自动 ON DELETE CASCADE。
+	if _, err := d2.ExecContext(ctx, `DELETE FROM download_tasks WHERE id = 'dl-1'`); err != nil {
+		t.Fatalf("delete download_tasks failed: %v", err)
+	}
+	var itemCount int
+	if err := d2.QueryRowContext(ctx, `SELECT COUNT(*) FROM download_items WHERE task_id = 'dl-1'`).Scan(&itemCount); err != nil || itemCount != 0 {
+		t.Fatalf("expected download_items cascaded delete, got count=%d err=%v", itemCount, err)
+	}
+
+	// 6. 验证 offline_tasks 约束：status、progress_percent [0,100]、notify_sent IN (0,1)、FK。
+	badOfflineTasks := []string{
+		`INSERT INTO offline_tasks (id, account_id, source_url_masked, source_url_hash, status, submitted_at, updated_at) VALUES ('off-bad-st', 'acc-v02', 'magnet:?xt=urn:btih:abc', 'h1', 'deleted', '` + ts + `', '` + ts + `')`,
+		`INSERT INTO offline_tasks (id, account_id, source_url_masked, source_url_hash, progress_percent, submitted_at, updated_at) VALUES ('off-bad-p1', 'acc-v02', 'magnet:?xt=urn:btih:abc', 'h2', -1, '` + ts + `', '` + ts + `')`,
+		`INSERT INTO offline_tasks (id, account_id, source_url_masked, source_url_hash, progress_percent, submitted_at, updated_at) VALUES ('off-bad-p2', 'acc-v02', 'magnet:?xt=urn:btih:abc', 'h3', 100.5, '` + ts + `', '` + ts + `')`,
+		`INSERT INTO offline_tasks (id, account_id, source_url_masked, source_url_hash, notify_sent, submitted_at, updated_at) VALUES ('off-bad-ns', 'acc-v02', 'magnet:?xt=urn:btih:abc', 'h4', 2, '` + ts + `', '` + ts + `')`,
+		`INSERT INTO offline_tasks (id, account_id, source_url_masked, source_url_hash, submitted_at, updated_at) VALUES ('off-bad-fk', 'missing-acc', 'magnet:?xt=urn:btih:abc', 'h5', '` + ts + `', '` + ts + `')`,
+	}
+	for _, stmt := range badOfflineTasks {
+		if _, err := d2.ExecContext(ctx, stmt); err == nil {
+			t.Fatalf("expected constraint violation for offline_tasks insert: %s", stmt)
+		}
+	}
+	if _, err := d2.ExecContext(ctx, `
+		INSERT INTO offline_tasks (id, account_id, source_url_masked, source_url_hash, url_scheme, target_cid, target_path_display, remote_info_hash, status, progress_percent, channel_used, notify_sent, submitted_at, updated_at)
+		VALUES ('off-1', 'acc-v02', 'magnet:?xt=urn:btih:0123456789abcdef', 'sha256-hash', 'magnet', '0', '/', '0123456789abcdef', 'downloading', 42.5, 'openapi', 0, ?, ?)`, ts, ts); err != nil {
+		t.Fatalf("valid offline_tasks insert failed: %v", err)
 	}
 }

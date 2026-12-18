@@ -16,6 +16,8 @@ const (
 	EventSyncFailed     = "sync_failed"
 	EventSyncConflict   = "sync_conflict"
 	EventInsightsPatrol = "insights_patrol"
+	EventDownloadTask   = "download_task"
+	EventOfflineTask    = "offline_task"
 	EventTest           = "test"
 
 	// 进程内同步模块向事件总线广播的告警事件类型。
@@ -25,6 +27,12 @@ const (
 	// 进程内盘库治理模块向事件总线广播的巡检脱敏摘要事件类型。
 	BusEventInsightsPatrolCompleted = "insights.patrol_completed"
 	BusEventInsightsPatrolFailed    = "insights.patrol_failed"
+
+	// 进程内下载与离线模块向事件总线广播的脱敏摘要事件类型（v0.3）。
+	BusEventDownloadTaskCompleted = "download.task_completed"
+	BusEventDownloadTaskFailed    = "download.task_failed"
+	BusEventOfflineTaskCompleted  = "offline.task_completed"
+	BusEventOfflineTaskFailed     = "offline.task_failed"
 
 	utcTimestampLayout = "2006-01-02T15:04:05.000000000Z"
 )
@@ -122,6 +130,37 @@ type InsightsPatrolEventPayload struct {
 	ErrorMessage     string `json:"error_message,omitempty"`
 }
 
+// DownloadTaskEventPayload 为校验补全下载任务完成/失败时发布至事件总线的脱敏摘要载荷。
+// 仅承载任务名与聚合统计，严禁写入宿主机绝对路径、隐私文件名、带签名直链 URL、Cookie 或 API Key。
+type DownloadTaskEventPayload struct {
+	TaskID          string `json:"task_id,omitempty"`
+	TaskName        string `json:"task_name,omitempty"`
+	AccountID       string `json:"account_id,omitempty"`
+	Status          string `json:"status,omitempty"`
+	TotalFiles      int64  `json:"total_files"`
+	CompletedFiles  int64  `json:"completed_files"`
+	SkippedFiles    int64  `json:"skipped_files"`
+	ConflictFiles   int64  `json:"conflict_files"`
+	FailedFiles     int64  `json:"failed_files"`
+	TotalBytes      int64  `json:"total_bytes,omitempty"`
+	DownloadedBytes int64  `json:"downloaded_bytes,omitempty"`
+	ErrorMessage    string `json:"error_message,omitempty"`
+}
+
+// OfflineTaskEventPayload 为离线下载编排任务完成/失败时发布至事件总线的脱敏摘要载荷。
+// 仅承载任务标识、状态与聚合统计，严禁写入原始离线链接、私有 tracker passkey、隐私文件名或凭据。
+type OfflineTaskEventPayload struct {
+	TaskID          string  `json:"task_id,omitempty"`
+	AccountID       string  `json:"account_id,omitempty"`
+	Status          string  `json:"status,omitempty"`
+	URLScheme       string  `json:"url_scheme,omitempty"`
+	ProgressPercent float64 `json:"progress_percent,omitempty"`
+	SizeBytes       int64   `json:"size_bytes,omitempty"`
+	CompletedCount  int64   `json:"completed_count,omitempty"`
+	FailedCount     int64   `json:"failed_count,omitempty"`
+	ErrorMessage    string  `json:"error_message,omitempty"`
+}
+
 // ValidateChannelType 校验渠道类型。
 func ValidateChannelType(t string) (string, error) {
 	norm := strings.ToLower(strings.TrimSpace(t))
@@ -159,7 +198,7 @@ func NormalizeEvents(raw []string) ([]string, error) {
 			continue
 		}
 		switch norm {
-		case EventAuthExpired, EventRiskCircuit, EventSyncFailed, EventSyncConflict, EventInsightsPatrol:
+		case EventAuthExpired, EventRiskCircuit, EventSyncFailed, EventSyncConflict, EventInsightsPatrol, EventDownloadTask, EventOfflineTask:
 		default:
 			return nil, errors.New("unsupported alert event type: " + ev)
 		}

@@ -12,6 +12,7 @@ import (
 
 const (
 	DefaultDataDir         = "/data"
+	DefaultDownloadDir     = "/downloads"
 	DefaultListenAddr      = ":8115"
 	DefaultShutdownTimeout = 15 * time.Second
 	DefaultLogLevel        = "info"
@@ -20,6 +21,7 @@ const (
 // Config 保存 115Deck 服务端运行时配置。
 type Config struct {
 	DataDir           string
+	DownloadDir       string
 	ListenAddr        string
 	MasterKey         string
 	AllowInsecureHTTP bool
@@ -45,6 +47,10 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 
 	if v, ok := lookup("DECK_DATA_DIR"); ok && strings.TrimSpace(v) != "" {
 		cfg.DataDir = strings.TrimSpace(v)
+	}
+	// DECK_DOWNLOAD_DIR 采用显式 opt-in 策略：未配置或仅为空白时保持空字符串，默认禁用下载落盘。
+	if v, ok := lookup("DECK_DOWNLOAD_DIR"); ok {
+		cfg.DownloadDir = strings.TrimSpace(v)
 	}
 	if v, ok := lookup("DECK_LISTEN_ADDR"); ok && strings.TrimSpace(v) != "" {
 		cfg.ListenAddr = strings.TrimSpace(v)

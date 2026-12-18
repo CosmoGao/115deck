@@ -33,3 +33,42 @@ func TestTextRedactsSecretsAndPaths(t *testing.T) {
 		t.Fatalf("unexpected masked URL in %q", got)
 	}
 }
+
+func TestTextRedactsAPIKeyDownloadPathAndSignedDownloadURL(t *testing.T) {
+	raw := `api auth failed for key dk_live_AbCdEf0123456789_-xyz ` +
+		`and {"secret_key":"dk_live_SecondKey_98765"} ` +
+		`and Authorization: Bearer dk_live_BearerKey_54321 ` +
+		`saving to /downloads/private/family-video.mkv ` +
+		`from https://cdn115.example.com/down/private-movie-2026.mkv?t=1789000000&u=998877&s=sign_secret_abcdef&k=key_secret_999`
+
+	got := Text(raw)
+
+	forbidden := []string{
+		"AbCdEf0123456789_-xyz",
+		"SecondKey_98765",
+		"BearerKey_54321",
+		"/downloads/private/family-video.mkv",
+		"private-movie-2026",
+		"sign_secret_abcdef",
+		"key_secret_999",
+		"t=1789000000",
+	}
+	for _, needle := range forbidden {
+		if strings.Contains(got, needle) {
+			t.Fatalf("expected %q to be redacted from %q", needle, got)
+		}
+	}
+	if !strings.Contains(got, "dk_live_[REDACTED]") {
+		t.Fatalf("expected dk_live_[REDACTED] marker in %q", got)
+	}
+	if !strings.Contains(got, "Bearer [REDACTED]") {
+		t.Fatalf("expected Bearer [REDACTED] marker in %q", got)
+	}
+	if !strings.Contains(got, "https://cdn115.example.com/down/***.mkv?[REDACTED]") {
+		t.Fatalf("expected masked signed download URL in %q", got)
+	}
+	// 验证幂等：二次脱敏不破坏已脱敏占位符。
+	if again := Text(got); again != got {
+		t.Fatalf("expected Text to be idempotent: first=%q second=%q", got, again)
+	}
+}

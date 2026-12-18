@@ -9,14 +9,15 @@ import (
 var (
 	cookieKVPattern   = regexp.MustCompile(`(?i)\b(UID|CID|SEID|KID)\s*=\s*[^;\s,'"]+`)
 	bearerPattern     = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+`)
+	apiKeyPattern     = regexp.MustCompile(`dk_live_[A-Za-z0-9_-]+`)
 	jsonSecretPattern = regexp.MustCompile(`(?i)"(access_token|refresh_token|app_id|appid|client_id|secret|password|cookie|authorization|token|webhook_url)"\s*:\s*"[^"]*"`)
 	kvSecretPattern   = regexp.MustCompile(`(?i)\b(access_token|refresh_token|app_id|appid|client_id|secret|password|cookie|token)\s*[:=]\s*[^\s;,&"']+`)
-	unixPathPattern   = regexp.MustCompile(`(?:^|[\s"'(=:,])(/(?:sources|data|mnt|share|volume\d*|media|srv|var|tmp|opt|etc|root|home|Users|proc|private)(?:/[^\s"'(),;<>|]+)+)`)
+	unixPathPattern   = regexp.MustCompile(`(?:^|[\s"'(=:,])(/(?:sources|downloads|data|mnt|share|volume\d*|media|srv|var|tmp|opt|etc|root|home|Users|proc|private)(?:/[^\s"'(),;<>|]+)+)`)
 	winPathPattern    = regexp.MustCompile(`(?i)\b[A-Z]:\\(?:[^\s"'(),;<>|]+\\)*[^\s"'(),;<>|]*`)
 	webhookURLPattern = regexp.MustCompile(`https?://[^\s"'<>]+`)
 )
 
-// Text 对通知文本、错误摘要与诊断日志执行严格脱敏，移除 Cookie、Token、AppID、Secret、Webhook 凭据与宿主机路径。
+// Text 对通知文本、错误摘要与诊断日志执行严格脱敏，移除 Cookie、Token、API Key、AppID、Secret、Webhook/下载直链凭据与宿主机路径。
 func Text(input string) string {
 	if strings.TrimSpace(input) == "" {
 		return ""
@@ -24,6 +25,7 @@ func Text(input string) string {
 	out := input
 	out = cookieKVPattern.ReplaceAllString(out, "$1=[REDACTED]")
 	out = bearerPattern.ReplaceAllString(out, "Bearer [REDACTED]")
+	out = apiKeyPattern.ReplaceAllString(out, "dk_live_[REDACTED]")
 	out = jsonSecretPattern.ReplaceAllString(out, `"$1":"[REDACTED]"`)
 	out = kvSecretPattern.ReplaceAllString(out, "$1=[REDACTED]")
 	out = webhookURLPattern.ReplaceAllStringFunc(out, func(raw string) string {

@@ -427,3 +427,206 @@ func TestInsightsPatrolEventsRedactedForFeishuAndWebhook(t *testing.T) {
 		t.Fatalf("unexpected typed patrol alert: ok=%v alert=%+v", ok, alert)
 	}
 }
+
+func TestDownloadAndOfflineTaskEventsRedactedForFeishuAndWebhook(t *testing.T) {
+	_, _, bus, svc := setupNotifyTest(t)
+	ctx := context.Background()
+
+	// 1. 验证 NormalizeEvents 放行 download_task 与 offline_task 并去重。
+	norm, err := NormalizeEvents([]string{" download_task ", EventOfflineTask, EventDownloadTask})
+	if err != nil {
+		t.Fatalf("NormalizeEvents failed: %v", err)
+	}
+	if len(norm) != 2 || norm[0] != EventDownloadTask || norm[1] != EventOfflineTask {
+		t.Fatalf("unexpected normalized events: %+v", norm)
+	}
+
+	var (
+		mu             sync.Mutex
+		feishuBodies   []string
+		webhookBodies  []string
+		webhookStructs []map[string]any
+	)
+	feishuSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		feishuBodies = append(feishuBodies, string(b))
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"code":0,"msg":"success"}`))
+	}))
+	defer feishuSrv.Close()
+
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var m map[string]any
+		_ = json.Unmarshal(b, &m)
+		mu.Lock()
+		webhookBodies = append(webhookBodies, string(b))
+		webhookStructs = append(webhookStructs, m)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer whSrv.Close()
+
+	feishuSecret := "feishu-v03-secret-111"
+	webhookSecret := "webhook-v03-secret-222"
+
+	if _, err := svc.CreateChannel(ctx, CreateChannelInput{
+		Name:        "Feishu Tasks",
+		ChannelType: ChannelFeishu,
+		WebhookURL:  feishuSrv.URL + "/open-apis/bot/v2/hook/v03-hook",
+		Secret:      feishuSecret,
+		Events:      []string{EventDownloadTask, EventOfflineTask},
+	}); err != nil {
+		t.Fatalf("CreateChannel feishu: %v", err)
+	}
+	if _, err := svc.CreateChannel(ctx, CreateChannelInput{
+		Name:        "Webhook Tasks",
+		ChannelType: ChannelWebhook,
+		WebhookURL:  whSrv.URL + "/tasks-hook",
+		Secret:      webhookSecret,
+		Events:      []string{EventDownloadTask, EventOfflineTask},
+	}); err != nil {
+		t.Fatalf("CreateChannel webhook: %v", err)
+	}
+
+	subCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	svc.Start(subCtx)
+
+	// 2. 发布下载完成（含冲突）与下载失败（混入宿主机路径、隐私文件名、签名直链、Cookie、API Key）事件。
+	bus.Publish(events.Event{
+		Type: BusEventDownloadTaskCompleted,
+		Payload: map[string]any{
+			"task_id":          "dl-100",
+			"task_name":        "云端独有补全批次",
+			"account_id":       "acc-v03-1",
+			"status":           "completed_with_issues",
+			"total_files":      int64(10),
+			"completed_files":  int64(8),
+			"skipped_files":    int64(1),
+			"conflict_files":   int64(1),
+			"failed_files":     int64(0),
+			"downloaded_bytes": int64(512 * 1024 * 1024),
+			"download_dir":     "/downloads/family-vault",
+			"file_name":        "private-wedding-2026.mkv",
+			"download_url":     "https://cdn115.example.com/down/private-wedding-2026.mkv?t=1789000000&s=cdn_secret_sig",
+			"api_key":          "dk_live_SuperSecretApiKey_001",
+		},
+	})
+	bus.Publish(events.Event{
+		Type: BusEventDownloadTaskFailed,
+		Payload: map[string]any{
+			"task_id":          "dl-101",
+			"task_name":        "单文件补全下载",
+			"account_id":       "acc-v03-1",
+			"status":           "failed",
+			"total_files":      int64(1),
+			"completed_files":  int64(0),
+			"failed_files":     int64(1),
+			"downloaded_bytes": int64(1024),
+			"file_name":        "secret-contract.pdf",
+			"error_message":    "write /downloads/family-vault/secret-contract.pdf failed using dk_live_LeakKey_999 from https://cdn115.example.com/dl/secret-contract.pdf?t=1789000000&sig=signed_val_abc UID=100_A1_1; CID=cid_v03; SEID=seid_v03",
+		},
+	})
+
+	// 3. 发布离线任务完成与失败事件（混入私有 tracker passkey 与隐私文件名）。
+	bus.Publish(events.Event{
+		Type: BusEventOfflineTaskCompleted,
+		Payload: OfflineTaskEventPayload{
+			TaskID:          "off-200",
+			AccountID:       "acc-v03-1",
+			Status:          "completed",
+			URLScheme:       "magnet",
+			ProgressPercent: 100,
+			SizeBytes:       1024 * 1024 * 1024,
+			CompletedCount:  1,
+		},
+	})
+	bus.Publish(events.Event{
+		Type: BusEventOfflineTaskFailed,
+		Payload: map[string]any{
+			"task_id":          "off-201",
+			"account_id":       "acc-v03-1",
+			"status":           "failed",
+			"url_scheme":       "https",
+			"progress_percent": 15.5,
+			"remote_name":      "private-medical-record.zip",
+			"source_url":       "https://tracker.example.com/dl/private-medical-record.zip?passkey=pt_secret_pass_888",
+			"error_message":    "fetch https://tracker.example.com/dl/private-medical-record.zip?passkey=pt_secret_pass_888 failed with dk_live_OfflineLeak_777",
+		},
+	})
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		done := len(feishuBodies) >= 4 && len(webhookBodies) >= 4
+		mu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(feishuBodies) != 4 || len(webhookBodies) != 4 {
+		t.Fatalf("expected 4 feishu and 4 webhook notifications, got feishu=%d webhook=%d", len(feishuBodies), len(webhookBodies))
+	}
+
+	// 验证事件类型与严重度分级。
+	if webhookStructs[0]["event_type"] != EventDownloadTask || webhookStructs[0]["severity"] != "warning" {
+		t.Fatalf("expected download completed_with_issues warning, got %+v", webhookStructs[0])
+	}
+	if webhookStructs[1]["event_type"] != EventDownloadTask || webhookStructs[1]["severity"] != "error" {
+		t.Fatalf("expected download failed error, got %+v", webhookStructs[1])
+	}
+	if webhookStructs[2]["event_type"] != EventOfflineTask || webhookStructs[2]["severity"] != "info" {
+		t.Fatalf("expected offline completed info, got %+v", webhookStructs[2])
+	}
+	if webhookStructs[3]["event_type"] != EventOfflineTask || webhookStructs[3]["severity"] != "error" {
+		t.Fatalf("expected offline failed error, got %+v", webhookStructs[3])
+	}
+
+	// 严格断言：全量通知载体绝不泄露任何宿主机路径、隐私文件名、直链签名、passkey、Cookie、API Key 或加签密钥。
+	forbidden := []string{
+		"/downloads/family-vault",
+		"private-wedding-2026.mkv",
+		"cdn_secret_sig",
+		"SuperSecretApiKey_001",
+		"secret-contract.pdf",
+		"LeakKey_999",
+		"signed_val_abc",
+		"cid_v03",
+		"seid_v03",
+		"private-medical-record.zip",
+		"pt_secret_pass_888",
+		"OfflineLeak_777",
+		feishuSecret,
+		webhookSecret,
+	}
+	allBodies := append(append([]string{}, feishuBodies...), webhookBodies...)
+	for i, body := range allBodies {
+		for _, leaked := range forbidden {
+			if strings.Contains(body, leaked) {
+				t.Fatalf("sensitive literal %q leaked into v0.3 notification body[%d]: %s", leaked, i, body)
+			}
+		}
+	}
+
+	// 验证强类型 DownloadTaskEventPayload 无冲突/失败时 severity == info。
+	cleanAlert, ok := svc.eventToAlert(events.Event{
+		Type: BusEventDownloadTaskCompleted,
+		Payload: DownloadTaskEventPayload{
+			TaskID:          "dl-clean",
+			TaskName:        "纯净补全批次",
+			AccountID:       "acc-clean",
+			TotalFiles:      3,
+			CompletedFiles:  3,
+			DownloadedBytes: 4096,
+		},
+	})
+	if !ok || cleanAlert.EventType != EventDownloadTask || cleanAlert.Severity != "info" {
+		t.Fatalf("unexpected clean typed download alert: ok=%v alert=%+v", ok, cleanAlert)
+	}
+}

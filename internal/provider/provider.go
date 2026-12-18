@@ -33,3 +33,23 @@ type DirTreeExporter interface {
 	// PollExportDir 轮询指定 exportID 的目录树导出状态与结果元信息。
 	PollExportDir(ctx context.Context, exportID string) (*ExportDirStatus, error)
 }
+
+// DownloadURLProvider 定义可选的 115 文件临时下载直链获取协议扩展接口（v0.3）。
+// 严禁在此接口或底层适配器扩展任何云端删除、移动、覆盖或重命名方法。
+type DownloadURLProvider interface {
+	// GetDownloadURL 根据文件 PickCode 获取绑定 User-Agent 的临时下载直链。
+	GetDownloadURL(ctx context.Context, pickCode string) (*DownloadURLResult, error)
+}
+
+// OfflineTaskProvider 定义可选的 115 离线下载任务新增与只读查询协议扩展接口（v0.3）。
+// 恪守云端零删改红线：仅允许新增任务、查询列表与查询配额，严禁声明任何删除/清空云端任务或文件的方法。
+type OfflineTaskProvider interface {
+	// AddOfflineTasks 向指定云端目标目录提交一条或多条离线下载链接。
+	AddOfflineTasks(ctx context.Context, req AddOfflineTasksRequest) (*AddOfflineTasksResult, error)
+
+	// ListOfflineTasks 分页只读查询远端离线任务列表与进度。
+	ListOfflineTasks(ctx context.Context, page int) (*OfflineTaskList, error)
+
+	// OfflineQuota 只读查询当前账号的离线下载配额信息。
+	OfflineQuota(ctx context.Context) (*OfflineQuotaInfo, error)
+}
