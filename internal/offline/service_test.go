@@ -999,3 +999,252 @@ func TestService_RouterRiskCircuitIntegration(t *testing.T) {
 		t.Fatalf("expected 0 upstream calls while risk circuit is open")
 	}
 }
+
+func TestService_RouterRiskCircuitExpiryAutoRecovery(t *testing.T) {
+	ctx := context.Background()
+	database := openTestDB(t)
+	insertTestAccount(t, database, "acc-recover", string(provider.StatusActiveOpenAPI), nil)
+
+	var (
+		clockMu sync.Mutex
+		now     = time.Date(2026, 12, 18, 14, 0, 0, 0, time.UTC)
+	)
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	rg := risk.NewGuard(risk.Config{
+		RequestsPerSecond: 100,
+		Burst:             100,
+		FileInterval:      0,
+		FileJitter:        0,
+		BackoffLadder:     []time.Duration{5 * time.Minute},
+		Clock:             getNow,
+		OnStateChange: func(state risk.AccountState) {
+			// 模拟真实 accounts.Manager.HandleRiskStateChange 同步 DB 风控态与过期时间。
+			if state.Paused {
+				var untilVal any
+				if state.PausedUntil != nil {
+					untilVal = formatTS(*state.PausedUntil)
+				}
+				_, _ = database.ExecContext(context.Background(), `
+					UPDATE accounts SET status = ?, risk_paused_until = ?, updated_at = ? WHERE id = ?`,
+					string(provider.StatusRiskPaused), untilVal, formatTS(getNow()), state.AccountID,
+				)
+				return
+			}
+			_, _ = database.ExecContext(context.Background(), `
+				UPDATE accounts SET status = ?, risk_paused_until = NULL, updated_at = ? WHERE id = ?`,
+				string(provider.StatusActiveOpenAPI), formatTS(getNow()), state.AccountID,
+			)
+		},
+	})
+
+	var rateLimitActive atomic.Bool
+	rateLimitActive.Store(true)
+
+	fp := &fakeOfflineProvider{
+		caps: provider.Capabilities{Channel: provider.ChannelOpenAPI, OfflineTask: true},
+		addFn: func(_ context.Context, req provider.AddOfflineTasksRequest) (*provider.AddOfflineTasksResult, error) {
+			if rateLimitActive.Load() {
+				return nil, &provider.APIError{
+					Sentinel:   provider.ErrRateLimited,
+					Channel:    provider.ChannelOpenAPI,
+					HTTPStatus: http.StatusTooManyRequests,
+					Message:    "temporary 429 rate limited",
+				}
+			}
+			return &provider.AddOfflineTasksResult{
+				ChannelUsed: provider.ChannelOpenAPI,
+				Items: []provider.OfflineTaskSubmitItem{
+					{URL: req.URLs[0], State: true, InfoHash: "5555555555555555555555555555555555555555"},
+				},
+			}, nil
+		},
+		listFn: func(_ context.Context, page int) (*provider.OfflineTaskList, error) {
+			return &provider.OfflineTaskList{
+				Page:        page,
+				PageCount:   1,
+				Total:       1,
+				ChannelUsed: provider.ChannelOpenAPI,
+				Tasks: []provider.OfflineTask{
+					{
+						InfoHash:    "5555555555555555555555555555555555555555",
+						Name:        "recovered.iso",
+						Size:        1024,
+						StatusCode:  2,
+						Status:      provider.OfflineStatusCompleted,
+						PercentDone: 100,
+					},
+				},
+			}, nil
+		},
+	}
+
+	router := provider.NewRouter(provider.RouterConfig{
+		AccountID:   "acc-recover",
+		RoutingMode: provider.RoutingOpenAPIOnly,
+		OpenAPI:     fp,
+		RiskGuard:   rg,
+		Clock:       getNow,
+	})
+
+	rt := &fakeAccountRuntime{
+		db:        database,
+		riskGuard: rg,
+		providers: map[string]provider.CloudProvider{"acc-recover": router},
+	}
+	svc := NewService(ServiceConfig{
+		DB:           database,
+		Accounts:     rt,
+		Clock:        getNow,
+		PollInterval: -1,
+	})
+
+	// 1. 首次提交命中 429：开启 5 分钟熔断并置 router 状态为 StatusRiskPaused。
+	if _, err := svc.SubmitTasks(ctx, SubmitInput{
+		AccountID: "acc-recover",
+		URL:       "https://example.com/hit-429.iso",
+	}); !errors.Is(err, provider.ErrRateLimited) {
+		t.Fatalf("expected ErrRateLimited, got %v", err)
+	}
+	if router.AccountStatus() != provider.StatusRiskPaused {
+		t.Fatalf("expected router status risk_paused, got %q", router.AccountStatus())
+	}
+
+	// 2. 推进时钟 +1m（仍在退避期内）：拦截并返回 risk.ErrCircuitOpen，且零上游请求。
+	advance(1 * time.Minute)
+	beforeBlockedCalls := fp.addCalls.Load()
+	if _, err := svc.SubmitTasks(ctx, SubmitInput{
+		AccountID: "acc-recover",
+		URL:       "https://example.com/still-blocked.iso",
+	}); !errors.Is(err, risk.ErrCircuitOpen) {
+		t.Fatalf("expected risk.ErrCircuitOpen during backoff, got %v", err)
+	}
+	if fp.addCalls.Load() != beforeBlockedCalls {
+		t.Fatalf("expected 0 upstream calls during backoff window")
+	}
+
+	// 3. 推进时钟 +5m（退避窗口期满）：上游恢复后自动放行试探请求成功，且 router 恢复为 StatusActiveOpenAPI。
+	advance(5 * time.Minute)
+	rateLimitActive.Store(false)
+	if err := rg.CheckCircuit("acc-recover"); err != nil {
+		t.Fatalf("expected CheckCircuit == nil after backoff expiry, got %v", err)
+	}
+
+	res, err := svc.SubmitTasks(ctx, SubmitInput{
+		AccountID: "acc-recover",
+		URL:       "magnet:?xt=urn:btih:5555555555555555555555555555555555555555",
+	})
+	if err != nil {
+		t.Fatalf("expected auto-recovery after circuit backoff expired, got error: %v (router status=%s)", err, router.AccountStatus())
+	}
+	if res.SubmittedCount != 1 {
+		t.Fatalf("expected 1 submitted task after recovery, got %+v", res)
+	}
+	if router.AccountStatus() != provider.StatusActiveOpenAPI {
+		t.Fatalf("expected router status restored to active_openapi, got %q", router.AccountStatus())
+	}
+
+	// 4. 随后 SyncAccount 也能顺利拉取远端完成对账。
+	syncRes, err := svc.SyncAccount(ctx, "acc-recover")
+	if err != nil {
+		t.Fatalf("SyncAccount after recovery: %v", err)
+	}
+	if syncRes.CompletedCount != 1 || syncRes.NotifiedCount != 1 {
+		t.Fatalf("expected synced completion after recovery, got %+v", syncRes)
+	}
+}
+
+func TestService_SyncAccount_ConcurrentLocalDeleteSkipsGhostUpdatesAndSSE(t *testing.T) {
+	ctx := context.Background()
+	database := openTestDB(t)
+	insertTestAccount(t, database, "acc-race-del", string(provider.StatusActiveOpenAPI), nil)
+
+	bus := events.NewMemoryBus()
+	hashHex := "6666666666666666666666666666666666666666"
+
+	var (
+		svc        *Service
+		taskIDToRm string
+	)
+
+	fp := &fakeOfflineProvider{
+		caps: provider.Capabilities{Channel: provider.ChannelOpenAPI, OfflineTask: true},
+		addFn: func(_ context.Context, req provider.AddOfflineTasksRequest) (*provider.AddOfflineTasksResult, error) {
+			return &provider.AddOfflineTasksResult{
+				ChannelUsed: provider.ChannelOpenAPI,
+				Items: []provider.OfflineTaskSubmitItem{
+					{URL: req.URLs[0], State: true, InfoHash: hashHex},
+				},
+			}, nil
+		},
+		listFn: func(listCtx context.Context, page int) (*provider.OfflineTaskList, error) {
+			// 在对账拉取远端列表的窗口内模拟并发 DeleteLocalTask 删除本地记录。
+			if err := svc.DeleteLocalTask(listCtx, taskIDToRm); err != nil {
+				t.Errorf("concurrent DeleteLocalTask failed: %v", err)
+			}
+			return &provider.OfflineTaskList{
+				Page:        page,
+				PageCount:   1,
+				Total:       1,
+				ChannelUsed: provider.ChannelOpenAPI,
+				Tasks: []provider.OfflineTask{
+					{
+						InfoHash:    hashHex,
+						Name:        "deleted-locally.iso",
+						Size:        4096,
+						StatusCode:  2,
+						Status:      provider.OfflineStatusCompleted,
+						PercentDone: 100,
+					},
+				},
+			}, nil
+		},
+	}
+
+	rt := &fakeAccountRuntime{
+		db:        database,
+		providers: map[string]provider.CloudProvider{"acc-race-del": fp},
+	}
+	svc = NewService(ServiceConfig{
+		DB:           database,
+		Accounts:     rt,
+		EventBus:     bus,
+		PollInterval: -1,
+	})
+
+	sub, err := svc.SubmitTasks(ctx, SubmitInput{
+		AccountID: "acc-race-del",
+		URL:       "magnet:?xt=urn:btih:" + hashHex,
+	})
+	if err != nil {
+		t.Fatalf("SubmitTasks: %v", err)
+	}
+	taskIDToRm = sub.Tasks[0].ID
+
+	// 在 SyncAccount 前订阅总线，确认不会对已并发删除的记录发出任何幽灵 SSE 或通知事件。
+	evCh, cancelEv := bus.Subscribe(ctx, 16)
+	defer cancelEv()
+
+	syncRes, err := svc.SyncAccount(ctx, "acc-race-del")
+	if err != nil {
+		t.Fatalf("SyncAccount: %v", err)
+	}
+	if syncRes.UpdatedCount != 0 || syncRes.CompletedCount != 0 || syncRes.FailedCount != 0 || syncRes.NotifiedCount != 0 {
+		t.Fatalf("expected 0 counts for concurrently deleted local task, got %+v", syncRes)
+	}
+
+	select {
+	case ev := <-evCh:
+		t.Fatalf("expected no ghost SSE/notify event for deleted task, got %+v", ev)
+	case <-time.After(100 * time.Millisecond):
+	}
+}

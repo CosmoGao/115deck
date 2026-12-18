@@ -558,7 +558,7 @@ func (s *Service) SyncAccount(ctx context.Context, accountID string) (*SyncResul
 		if updated.CompletedAt != nil {
 			completedAtVal = formatTS(*updated.CompletedAt)
 		}
-		if _, err := s.db.ExecContext(ctx, `
+		execRes, err := s.db.ExecContext(ctx, `
 			UPDATE offline_tasks
 			SET remote_info_hash = ?, remote_file_id = ?, remote_name = ?, size_bytes = ?,
 			    status = ?, remote_status_code = ?, progress_percent = ?, channel_used = ?,
@@ -567,8 +567,13 @@ func (s *Service) SyncAccount(ctx context.Context, accountID string) (*SyncResul
 			updated.RemoteInfoHash, updated.RemoteFileID, updated.RemoteName, updated.SizeBytes,
 			updated.Status, updated.RemoteStatusCode, updated.ProgressPercent, updated.ChannelUsed,
 			updated.ErrorMessage, nowStr, completedAtVal, nowStr, updated.ID,
-		); err != nil {
+		)
+		if err != nil {
 			return nil, fmt.Errorf("update offline task %s during sync: %w", updated.ID, err)
+		}
+		if affected, affErr := execRes.RowsAffected(); affErr == nil && affected == 0 {
+			// 本地记录在对账拉取远端列表期间已被并发 DeleteLocalTask 删除，跳过计数、通知与幽灵 SSE 广播。
+			continue
 		}
 
 		if updated.Status == StatusCompleted && local.Status != StatusCompleted {
@@ -944,11 +949,10 @@ func (s *Service) resolveOfflineProvider(ctx context.Context, accountID string) 
 	}
 
 	if router, ok := prov.(*provider.Router); ok {
-		switch router.AccountStatus() {
-		case provider.StatusAuthExpired:
+		// 仅拦截内存态认证失效；风控熔断窗口已由 RiskGuard.CheckCircuit、DB risk_paused_until
+		// 及 Router.waitRiskQuota 三重守卫精确控制，退避期满后必须允许试探请求透传以自动恢复。
+		if router.AccountStatus() == provider.StatusAuthExpired {
 			return nil, nil, fmt.Errorf("%w: 115 account credentials expired; please re-authorize", provider.ErrAuthExpired)
-		case provider.StatusRiskPaused:
-			return nil, nil, risk.ErrCircuitOpen
 		}
 	}
 
