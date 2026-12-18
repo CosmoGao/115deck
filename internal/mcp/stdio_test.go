@@ -14,14 +14,13 @@ import (
 	"github.com/CosmoGao/115deck/internal/mcp"
 )
 
-func TestStdioBridgeEndToEndWithHTTPServer(t *testing.T) {
-	ctx := context.Background()
-	env := newMCPTestEnv(t)
+func newMCPHTTPServer(t *testing.T, env *mcpTestEnv) (*httptest.Server, string, string) {
+	t.Helper()
+	ctx := t.Context()
 
-	// 签发真实的 read Key 与 operate Key。
+	// 不指定 scope，验证默认只读权限。
 	_, readKey, err := env.authSvc.CreateAPIKey(ctx, authweb.CreateAPIKeyInput{
-		Name:   "MCP Read Bridge Key",
-		Scopes: []authweb.Scope{authweb.ScopeRead},
+		Name: "MCP Read Bridge Key",
 	})
 	if err != nil {
 		t.Fatalf("CreateAPIKey(read): %v", err)
@@ -41,7 +40,14 @@ func TestStdioBridgeEndToEndWithHTTPServer(t *testing.T) {
 		r.Post("/mcp", env.srv.HandleHTTP)
 	})
 	ts := httptest.NewServer(router)
-	defer ts.Close()
+	t.Cleanup(ts.Close)
+	return ts, readKey, operateKey
+}
+
+func TestStdioBridgeEndToEndWithHTTPServer(t *testing.T) {
+	ctx := context.Background()
+	env := newMCPTestEnv(t)
+	ts, readKey, operateKey := newMCPHTTPServer(t, env)
 
 	// 1. 使用 read Key 端到端跑通 initialize -> notifications/initialized -> ping -> tools/list -> tools/call(read) -> tools/call(operate denied)。
 	inLines := strings.Join([]string{
