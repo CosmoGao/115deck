@@ -16,6 +16,7 @@ import (
 	"github.com/CosmoGao/115deck/internal/auth"
 	"github.com/CosmoGao/115deck/internal/authweb"
 	"github.com/CosmoGao/115deck/internal/buildinfo"
+	"github.com/CosmoGao/115deck/internal/cli"
 	"github.com/CosmoGao/115deck/internal/config"
 	"github.com/CosmoGao/115deck/internal/crypto"
 	"github.com/CosmoGao/115deck/internal/db"
@@ -43,19 +44,30 @@ import (
 )
 
 func main() {
-	if len(os.Args) > 1 {
-		switch os.Args[1] {
-		case "healthcheck":
-			os.Exit(runHealthcheck())
-		case "version":
-			fmt.Println(buildinfo.Current().String())
-			return
+	if len(os.Args) <= 1 {
+		if err := runServer(); err != nil {
+			fmt.Fprintf(os.Stderr, "115deck fatal: %v\n", err)
+			os.Exit(1)
 		}
+		return
 	}
 
-	if err := runServer(); err != nil {
-		fmt.Fprintf(os.Stderr, "115deck fatal: %v\n", err)
-		os.Exit(1)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	code := cli.Run(ctx, os.Args[1:], cli.IO{
+		Stdin:  os.Stdin,
+		Stdout: os.Stdout,
+		Stderr: os.Stderr,
+		Getenv: os.Getenv,
+		ServeFunc: func() error {
+			stop()
+			return runServer()
+		},
+		HealthcheckFunc: runHealthcheck,
+	})
+	if code != 0 {
+		os.Exit(code)
 	}
 }
 
