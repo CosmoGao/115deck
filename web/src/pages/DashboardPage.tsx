@@ -1,12 +1,20 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, type AccountView, type HealthResponse, type InsightsSummary, type SyncSummary } from "../api";
-import { IconInsights, IconLink, IconRefresh, IconShield, IconSync } from "../components/Icons";
+import {
+  api,
+  type AccountView,
+  type HealthResponse,
+  type InsightsSummary,
+  type SyncSummary,
+} from "../api";
+import { IconCloudDownload, IconInsights, IconLink, IconRefresh, IconShield, IconSync } from "../components/Icons";
+import { useTaskQuery } from "../components/tasks/useTaskQuery";
 import { useToast } from "../components/Toast";
 import { AlertBanner, Badge, Button, EmptyState, ProgressBar } from "../components/ui";
 import type { AppRoute } from "../router";
 import { useLiveStream } from "../sse";
 import {
   accountStatusBadge,
+  downloadPhaseLabel,
   formatBytes,
   formatChannelName,
   formatCookieClientChannel,
@@ -23,11 +31,15 @@ export function DashboardPage({
   health,
   syncEnabled,
   insightsEnabled,
+  downloadEnabled,
+  offlineEnabled,
   onNavigate,
 }: {
   health: HealthResponse | null;
   syncEnabled: boolean;
   insightsEnabled: boolean;
+  downloadEnabled: boolean;
+  offlineEnabled: boolean;
   onNavigate: (route: AppRoute, query?: Record<string, string | undefined>) => void;
 }) {
   const { pushToast } = useToast();
@@ -36,6 +48,11 @@ export function DashboardPage({
   const [accounts, setAccounts] = useState<AccountView[]>([]);
   const [summary, setSummary] = useState<SyncSummary | null>(null);
   const [insightsSummary, setInsightsSummary] = useState<InsightsSummary | null>(null);
+  const [refreshSignal, setRefreshSignal] = useState(0);
+  const download = useTaskQuery(downloadEnabled ? api.getDownloadSummary : null, refreshSignal, stream.tasksVersion);
+  const offline = useTaskQuery(offlineEnabled ? api.getOfflineSummary : null, refreshSignal, stream.tasksVersion);
+  const downloadSummary = download.data;
+  const offlineSummary = offline.data;
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -75,7 +92,11 @@ export function DashboardPage({
   }, [loadData]);
 
   useEffect(() => {
-    if (stream.syncVersion > 0 || stream.accountVersion > 0 || stream.insightsVersion > 0) {
+    if (
+      stream.syncVersion > 0 ||
+      stream.accountVersion > 0 ||
+      stream.insightsVersion > 0
+    ) {
       void loadData(true);
     }
   }, [stream.syncVersion, stream.accountVersion, stream.insightsVersion, loadData]);
@@ -145,9 +166,12 @@ export function DashboardPage({
           <Badge tone={sseBadgeTone}>{sseBadgeText}</Badge>
           <Button
             variant="secondary"
-            loading={loading || refreshing}
+            loading={loading || refreshing || download.loading || offline.loading}
             loadingText="刷新中…"
-            onClick={() => void loadData(true)}
+            onClick={() => {
+              setRefreshSignal((prev) => prev + 1);
+              void loadData(true);
+            }}
           >
             <IconRefresh size={16} />
             <span>刷新数据</span>
@@ -420,6 +444,142 @@ export function DashboardPage({
         </section>
       ) : null}
 
+      {/* 下载与离线（Tasks）紧凑摘要卡（仅当 capabilities 启用 download 或 offline 时渲染） */}
+      {downloadEnabled || offlineEnabled ? (
+        <section
+          className="deck-card flex flex-col gap-4"
+          aria-labelledby="dashboard-tasks-heading"
+          aria-busy={download.loading || offline.loading}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 id="dashboard-tasks-heading" className="deck-section-title">
+                  下载与离线（Tasks）
+                </h2>
+                {downloadEnabled && downloadSummary?.storage ? (
+                  downloadSummary.storage.configured &&
+                  downloadSummary.storage.enabled &&
+                  downloadSummary.storage.isolated &&
+                  downloadSummary.storage.mount_status !== "ro" ? (
+                    <Badge tone="success">/downloads 卷隔离就绪</Badge>
+                  ) : !downloadSummary.storage.configured ? (
+                    <Badge tone="warning">/downloads 未配置（安全禁用）</Badge>
+                  ) : (
+                    <Badge tone="danger">/downloads 隔离或只读异常</Badge>
+                  )
+                ) : null}
+                <Badge tone="info">云端零删改</Badge>
+              </div>
+              <p className="mt-1 mb-0 deck-small-text deck-text-muted">
+                独立卷 SHA-1 校验断点补全下载队列与 115 云端离线任务编排状态摘要。
+              </p>
+            </div>
+            <Button variant="secondary" compact onClick={() => onNavigate("tasks")}>
+              <IconCloudDownload size={16} />
+              <span>前往下载与离线</span>
+            </Button>
+          </div>
+
+          {(download.loading && !downloadSummary) || (offline.loading && !offlineSummary) ? (
+            <span className="deck-text-muted" role="status">正在读取任务摘要…</span>
+          ) : null}
+          {download.error ? (
+            <AlertBanner
+              tone="warning"
+              title="下载摘要读取失败"
+              actions={<Button variant="secondary" compact onClick={download.retry}>重试下载摘要</Button>}
+            >
+              下载队列、卷隔离状态与文件冲突数量暂时未知。
+            </AlertBanner>
+          ) : null}
+          {offline.error ? (
+            <AlertBanner
+              tone="warning"
+              title="离线摘要读取失败"
+              actions={<Button variant="secondary" compact onClick={offline.retry}>重试离线摘要</Button>}
+            >
+              离线任务的数量与进度暂时未知。
+            </AlertBanner>
+          ) : null}
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {downloadEnabled && downloadSummary ? (
+              <button
+                type="button"
+                className="deck-subpanel deck-card-interactive flex flex-col gap-1"
+                onClick={() => onNavigate("tasks", { tab: "download" })}
+              >
+                <div className="flex items-center justify-between gap-2 w-full">
+                  <span className="deck-small-text deck-text-muted font-medium">活跃 / 待处理下载</span>
+                  {downloadSummary.active_tasks > 0 ? (
+                    <Badge tone="info">运行中</Badge>
+                  ) : (
+                    <Badge tone="neutral">空闲</Badge>
+                  )}
+                </div>
+                <div className="text-xl font-semibold font-mono-code tabular-nums">
+                  {downloadSummary.active_tasks} / {downloadSummary.pending_tasks}
+                </div>
+                <span className="deck-small-text deck-text-muted tabular-nums">
+                  暂停/中断 {downloadSummary.paused_tasks} · 共 {downloadSummary.total_tasks} 个下载任务
+                </span>
+              </button>
+            ) : null}
+
+            {downloadEnabled && downloadSummary ? (
+              <button
+                type="button"
+                className="deck-subpanel deck-card-interactive flex flex-col gap-1"
+                onClick={() => onNavigate("tasks", { tab: "download" })}
+              >
+                <div className="flex items-center justify-between gap-2 w-full">
+                  <span className="deck-small-text deck-text-muted font-medium">校验落盘与冲突</span>
+                  {downloadSummary.failed_files > 0 ? (
+                    <Badge tone="danger">{downloadSummary.failed_files} 失败</Badge>
+                  ) : downloadSummary.conflict_files > 0 ? (
+                    <Badge tone="warning">{downloadSummary.conflict_files} 冲突</Badge>
+                  ) : (
+                    <Badge tone="neutral">正常</Badge>
+                  )}
+                </div>
+                <div className="text-xl font-semibold font-mono-code tabular-nums">
+                  {downloadSummary.completed_files} 文件
+                </div>
+                <span className="deck-small-text deck-text-muted tabular-nums">
+                  已下载 {formatBytes(downloadSummary.downloaded_bytes)} · 跳过{" "}
+                  {downloadSummary.skipped_files}
+                </span>
+              </button>
+            ) : null}
+
+            {offlineEnabled && offlineSummary ? (
+              <button
+                type="button"
+                className="deck-subpanel deck-card-interactive flex flex-col gap-1"
+                onClick={() => onNavigate("tasks", { tab: "offline" })}
+              >
+                <div className="flex items-center justify-between gap-2 w-full">
+                  <span className="deck-small-text deck-text-muted font-medium">进行中离线任务</span>
+                  {offlineSummary.active_tasks > 0 ? (
+                    <Badge tone="info">同步监控中</Badge>
+                  ) : (
+                    <Badge tone="neutral">空闲</Badge>
+                  )}
+                </div>
+                <div className="text-xl font-semibold font-mono-code tabular-nums">
+                  {offlineSummary.active_tasks}
+                </div>
+                <span className="deck-small-text deck-text-muted tabular-nums">
+                  已完成 {offlineSummary.completed_tasks} · 失败 {offlineSummary.failed_tasks} · 共{" "}
+                  {offlineSummary.total_tasks} 条记录
+                </span>
+              </button>
+            ) : null}
+          </div>
+        </section>
+      ) : null}
+
       {/* 实时传输速率与 SSE 事件监控 */}
       <section className="deck-card flex flex-col gap-4" aria-labelledby="live-transfer-heading">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -484,6 +644,36 @@ export function DashboardPage({
             <span className="font-mono-code tabular-nums deck-text-muted">0 B/s</span>
           </div>
         )}
+
+        {Object.values(stream.downloadProgressByTask).length > 0 ? (
+          <div className="flex flex-col gap-2">
+            {Object.values(stream.downloadProgressByTask).map((dp) => (
+              <div key={dp.task_id} className="deck-subpanel flex flex-col gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <Badge tone="info">校验补全下载 · {downloadPhaseLabel(dp.phase)}</Badge>
+                    {dp.channel ? <Badge tone="neutral">通道：{formatChannelName(dp.channel)}</Badge> : null}
+                    <span className="font-mono-code deck-small-text break-all">{dp.rel_path}</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono-code font-semibold tabular-nums">
+                      {formatSpeed(dp.bytes_per_second)}
+                    </span>
+                    <Button variant="secondary" compact onClick={() => onNavigate("tasks", { tab: "download" })}>
+                      查看下载队列
+                    </Button>
+                  </div>
+                </div>
+                <ProgressBar
+                  value={dp.downloaded_bytes}
+                  max={Math.max(1, dp.expected_size)}
+                  label={`下载进度：${dp.rel_path}`}
+                  tone={dp.phase === "completed" ? "success" : "primary"}
+                />
+              </div>
+            ))}
+          </div>
+        ) : null}
 
         {Object.values(stream.activeSnapshotByAccount).length > 0 ? (
           <div className="flex flex-col gap-2">

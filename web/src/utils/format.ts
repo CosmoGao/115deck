@@ -194,6 +194,10 @@ export function notifyEventLabel(ev: string): string {
       return "冲突/命名拦截";
     case "insights_patrol":
       return "盘库巡检摘要";
+    case "download_task":
+      return "校验补全下载通知";
+    case "offline_task":
+      return "离线下载编排通知";
     default:
       return ev;
   }
@@ -208,6 +212,16 @@ export const ALL_NOTIFY_EVENTS: ReadonlyArray<{ value: string; label: string; de
     value: "insights_patrol",
     label: "盘库巡检摘要",
     description: "定时盘库巡检完成或失败时发送脱敏聚合指标（不含真实路径或文件名）",
+  },
+  {
+    value: "download_task",
+    label: "校验补全下载通知",
+    description: "补全下载任务完成或失败时发送脱敏聚合统计（不含本地路径、文件名或签名直链）",
+  },
+  {
+    value: "offline_task",
+    label: "离线下载编排通知",
+    description: "115 离线下载任务完成或失败时发送脱敏状态通知（不含原始链接或私密参数）",
   },
 ];
 
@@ -441,6 +455,129 @@ export function temperatureBucketLabel(bucket: string, fallbackLabel?: string): 
     default:
       return fallbackLabel || bucket || "未知";
   }
+}
+
+export function downloadTaskStatusBadge(status: string): { label: string; tone: BadgeTone } {
+  switch (status) {
+    case "running":
+      return { label: "下载中", tone: "info" };
+    case "pending":
+      return { label: "排队中", tone: "neutral" };
+    case "paused":
+      return { label: "已暂停", tone: "warning" };
+    case "paused_risk":
+      return { label: "风控暂停", tone: "danger" };
+    case "interrupted":
+      return { label: "重启中断", tone: "warning" };
+    case "completed":
+      return { label: "已完成", tone: "success" };
+    case "completed_with_issues":
+      return { label: "完成（含冲突/失败）", tone: "warning" };
+    case "failed":
+      return { label: "执行失败", tone: "danger" };
+    case "cancelled":
+      return { label: "已取消", tone: "neutral" };
+    default:
+      return { label: status || "未知", tone: "neutral" };
+  }
+}
+
+export function downloadItemStatusBadge(status: string): { label: string; tone: BadgeTone } {
+  switch (status) {
+    case "pending":
+      return { label: "等待下载", tone: "neutral" };
+    case "downloading":
+      return { label: "断点下载中", tone: "info" };
+    case "verifying":
+      return { label: "SHA-1 校验中", tone: "info" };
+    case "completed":
+      return { label: "校验落盘", tone: "success" };
+    case "skipped_verified":
+      return { label: "已存在且校验一致", tone: "success" };
+    case "conflict":
+      return { label: "同名异哈希冲突", tone: "warning" };
+    case "paused":
+      return { label: "已暂停", tone: "warning" };
+    case "cancelled":
+      return { label: "已取消", tone: "neutral" };
+    case "failed":
+      return { label: "失败", tone: "danger" };
+    default:
+      return { label: status || "未知", tone: "neutral" };
+  }
+}
+
+export function downloadSourceTypeLabel(sourceType: string | undefined): string {
+  switch (sourceType) {
+    case "file":
+      return "单文件";
+    case "dir":
+      return "云端目录递归";
+    case "compare_remote_only":
+      return "离线比对云端独有";
+    default:
+      return sourceType || "—";
+  }
+}
+
+export function downloadConflictPolicyLabel(policy: string | undefined): string {
+  switch (policy) {
+    case "skip_and_record":
+      return "跳过并记录冲突（默认安全）";
+    case "rename_with_suffix":
+      return "冲突后缀保留副本";
+    default:
+      return policy || "—";
+  }
+}
+
+export function downloadPhaseLabel(phase: string | undefined): string {
+  switch (phase) {
+    case "fetching_url":
+      return "获取直链";
+    case "downloading":
+      return "Range 下载中";
+    case "verifying":
+      return "SHA-1 校验中";
+    case "committing":
+      return "原子落盘中";
+    case "completed":
+      return "单文件完成";
+    default:
+      return phase || "处理中";
+  }
+}
+
+export function offlineStatusBadge(status: string): { label: string; tone: BadgeTone } {
+  switch (status) {
+    case "submitted":
+      return { label: "已提交", tone: "info" };
+    case "pending":
+      return { label: "云端排队中", tone: "neutral" };
+    case "downloading":
+      return { label: "云端下载中", tone: "info" };
+    case "completed":
+      return { label: "已完成", tone: "success" };
+    case "failed":
+      return { label: "失败", tone: "danger" };
+    case "unknown":
+    default:
+      return { label: status === "unknown" ? "待同步" : status || "未知", tone: "neutral" };
+  }
+}
+
+export function apiKeyStatusBadge(item: {
+  active: boolean;
+  revoked_at?: string | null;
+  expires_at?: string | null;
+}): { label: string; tone: BadgeTone } {
+  if (item.revoked_at) {
+    return { label: "已吊销", tone: "danger" };
+  }
+  if (!item.active) {
+    return { label: "已过期", tone: "warning" };
+  }
+  return { label: "生效中", tone: "success" };
 }
 
 export function triggerBlobDownload(blob: Blob, filename: string): void {

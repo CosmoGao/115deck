@@ -18,7 +18,7 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
   );
 }
 
-const overlayStack: symbol[] = [];
+const overlayStack: { returnFocus: HTMLElement | null }[] = [];
 
 function setAppShellInert(inert: boolean) {
   const shell = document.getElementById("deck-app-shell");
@@ -49,11 +49,11 @@ function useOverlayFocusManagement({
   useEffect(() => {
     if (!open) return;
 
-    const token = Symbol("overlay");
+    const token = {
+      returnFocus: document.activeElement instanceof HTMLElement ? document.activeElement : null,
+    };
     overlayStack.push(token);
     setAppShellInert(true);
-
-    const previousActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
     const frame = window.requestAnimationFrame(() => {
       if (overlayStack[overlayStack.length - 1] !== token) return;
@@ -111,17 +111,69 @@ function useOverlayFocusManagement({
       window.cancelAnimationFrame(frame);
       document.removeEventListener("keydown", onKeyDown, true);
       const idx = overlayStack.lastIndexOf(token);
-      if (idx !== -1) {
-        overlayStack.splice(idx, 1);
+      if (idx === -1) return;
+      overlayStack.splice(idx, 1);
+      // 抽屉与其确认框同时关闭时，下层可能先卸载。让上层在解除 inert 后负责回焦。
+      if (overlayStack[idx]) {
+        overlayStack[idx].returnFocus = token.returnFocus;
+        return;
       }
       if (overlayStack.length === 0) {
         setAppShellInert(false);
       }
-      if (previousActive && document.contains(previousActive)) {
-        previousActive.focus();
+      if (token.returnFocus?.isConnected) {
+        token.returnFocus.focus();
       }
     };
   }, [open, containerRef, initialFocusRef]);
+}
+
+function OverlayContent({
+  titleId,
+  title,
+  descId,
+  description,
+  closeLabel,
+  onClose,
+  children,
+}: {
+  titleId: string;
+  title: string;
+  descId: string;
+  description?: string;
+  closeLabel: string;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <div
+      className="deck-overlay-content"
+      onFocus={(event) => {
+        // 短视口中浏览器可能只滚动到插入点，确保多行输入的整个焦点环可见。
+        if (event.target instanceof HTMLTextAreaElement && event.currentTarget.clientHeight) {
+          event.target.scrollIntoView({ block: "nearest" });
+        }
+      }}
+    >
+      <div className="deck-overlay-header">
+        <div className="min-w-0">
+          <h2 id={titleId} className="deck-section-title">
+            {title}
+          </h2>
+          {description ? (
+            <p id={descId} className="mt-1 mb-0 deck-text-muted">
+              {description}
+            </p>
+          ) : null}
+        </div>
+        <Button variant="ghost" iconOnly onClick={onClose} aria-label={closeLabel}>
+          <IconClose size={20} />
+        </Button>
+      </div>
+
+      <div className="deck-overlay-body">{children}</div>
+    </div>
+  );
 }
 
 export function Modal({
@@ -169,24 +221,16 @@ export function Modal({
         aria-describedby={description ? descId : undefined}
         tabIndex={-1}
       >
-        <div className="deck-overlay-header">
-          <div className="min-w-0">
-            <h2 id={titleId} className="deck-section-title">
-              {title}
-            </h2>
-            {description ? (
-              <p id={descId} className="mt-1 mb-0 deck-text-muted">
-                {description}
-              </p>
-            ) : null}
-          </div>
-          <Button variant="ghost" iconOnly onClick={onClose} aria-label="关闭弹窗">
-            <IconClose size={20} />
-          </Button>
-        </div>
-
-        <div className="deck-overlay-body">{children}</div>
-
+        <OverlayContent
+          titleId={titleId}
+          title={title}
+          descId={descId}
+          description={description}
+          closeLabel="关闭弹窗"
+          onClose={onClose}
+        >
+          {children}
+        </OverlayContent>
         {footer ? <div className="deck-overlay-footer">{footer}</div> : null}
       </div>
     </div>,
@@ -299,24 +343,16 @@ export function Drawer({
         aria-describedby={description ? descId : undefined}
         tabIndex={-1}
       >
-        <div className="deck-overlay-header">
-          <div className="min-w-0">
-            <h2 id={titleId} className="deck-section-title">
-              {title}
-            </h2>
-            {description ? (
-              <p id={descId} className="mt-1 mb-0 deck-text-muted">
-                {description}
-              </p>
-            ) : null}
-          </div>
-          <Button variant="ghost" iconOnly onClick={onClose} aria-label="关闭抽屉">
-            <IconClose size={20} />
-          </Button>
-        </div>
-
-        <div className="deck-overlay-body">{children}</div>
-
+        <OverlayContent
+          titleId={titleId}
+          title={title}
+          descId={descId}
+          description={description}
+          closeLabel="关闭抽屉"
+          onClose={onClose}
+        >
+          {children}
+        </OverlayContent>
         {footer ? <div className="deck-overlay-footer">{footer}</div> : null}
       </div>
     </div>,

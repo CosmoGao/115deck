@@ -1,5 +1,13 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
-import type { CompareRun, PatrolRun, RiskAccountState, SyncRun, TreeSnapshot } from "./api";
+import type {
+  CompareRun,
+  DownloadTask,
+  OfflineTask,
+  PatrolRun,
+  RiskAccountState,
+  SyncRun,
+  TreeSnapshot,
+} from "./api";
 
 export interface TransferProgressPayload {
   job_id: string;
@@ -84,6 +92,36 @@ export interface PatrolUpdatedPayload {
   run?: PatrolRun;
 }
 
+export interface DownloadProgressPayload {
+  task_id: string;
+  item_id: string;
+  account_id: string;
+  rel_path: string;
+  phase: "fetching_url" | "downloading" | "verifying" | "committing" | "completed" | string;
+  channel?: string;
+  downloaded_bytes: number;
+  expected_size: number;
+  task_downloaded_bytes: number;
+  task_total_bytes: number;
+  bytes_per_second: number;
+  resumed?: boolean;
+  timestamp: string;
+}
+
+export interface DownloadTaskUpdatedPayload {
+  task_id: string;
+  account_id: string;
+  status: string;
+  task?: DownloadTask;
+}
+
+export interface OfflineTaskUpdatedPayload {
+  task_id: string;
+  account_id: string;
+  status: string;
+  task?: OfflineTask;
+}
+
 export interface LiveEventRecord {
   id: string;
   type: string;
@@ -100,11 +138,14 @@ export interface LiveStreamState {
   snapshotProgressById: Record<string, SnapshotProgressPayload>;
   /** 每个账号当前运行中的云端快照进度（按 account_id 索引） */
   activeSnapshotByAccount: Record<string, SnapshotProgressPayload>;
+  /** 活跃校验补全下载 SSE 实时进度（按 task_id 索引） */
+  downloadProgressByTask: Record<string, DownloadProgressPayload>;
   recentEvents: LiveEventRecord[];
   /** 单调递增的版本号，供页面按需触发轻量局部刷新 */
   syncVersion: number;
   accountVersion: number;
   insightsVersion: number;
+  tasksVersion: number;
 }
 
 const initialStreamState: LiveStreamState = {
@@ -114,10 +155,12 @@ const initialStreamState: LiveStreamState = {
   activeTransfer: null,
   snapshotProgressById: {},
   activeSnapshotByAccount: {},
+  downloadProgressByTask: {},
   recentEvents: [],
   syncVersion: 0,
   accountVersion: 0,
   insightsVersion: 0,
+  tasksVersion: 0,
 };
 
 const LiveStreamContext = createContext<LiveStreamState>(initialStreamState);
@@ -142,6 +185,13 @@ const BUS_EVENT_TYPES = [
   "insights.patrol_updated",
   "insights.patrol_completed",
   "insights.patrol_failed",
+  "download.progress",
+  "download.task_updated",
+  "download.task_completed",
+  "download.task_failed",
+  "offline.task_updated",
+  "offline.task_completed",
+  "offline.task_failed",
 ] as const;
 
 interface Envelope {
@@ -217,6 +267,34 @@ function summarizeEvent(type: string, payload: unknown): string {
       return `定时盘库巡检完成：${String(p.schedule_name ?? p.schedule_id ?? "计划")}（文件 ${String(p.total_files ?? 0)}，异常 ${String(p.naming_issue_count ?? 0)}）`;
     case "insights.patrol_failed":
       return `定时盘库巡检失败：${String(p.schedule_name ?? p.schedule_id ?? "计划")} ${String(p.error_message ?? "")}`.trim();
+    case "download.progress": {
+      const dp = payload as DownloadProgressPayload;
+      const dlPhaseMap: Record<string, string> = {
+        fetching_url: "获取下载直链",
+        downloading: "断点下载中",
+        verifying: "SHA-1 校验中",
+        committing: "原子落盘中",
+        completed: "校验落盘完成",
+      };
+      return `${dlPhaseMap[dp.phase] ?? dp.phase}：${dp.rel_path}`;
+    }
+    case "download.task_updated": {
+      const du = payload as DownloadTaskUpdatedPayload;
+      return `补全下载任务更新：${du.task?.name ?? du.task_id ?? "下载任务"}（${du.status || "更新"}）`;
+    }
+    case "download.task_completed":
+      return `补全下载完成：${String(p.task_name ?? p.task_id ?? "下载任务")}（完成 ${String(p.completed_files ?? 0)}/${String(p.total_files ?? 0)}，冲突 ${String(p.conflict_files ?? 0)}）`;
+    case "download.task_failed":
+      return `补全下载失败：${String(p.task_name ?? p.task_id ?? "下载任务")} ${String(p.error_message ?? "")}`.trim();
+    case "offline.task_updated": {
+      const ou = payload as OfflineTaskUpdatedPayload;
+      const label = ou.task?.remote_name || ou.task?.source_url_masked || ou.task_id || "离线任务";
+      return `离线任务更新：${label}（${ou.status || "更新"}）`;
+    }
+    case "offline.task_completed":
+      return `离线下载完成（${String(p.url_scheme ?? "link")} · ${String(p.progress_percent ?? 100)}%）`;
+    case "offline.task_failed":
+      return `离线下载失败（${String(p.url_scheme ?? "link")}）${String(p.error_message ?? "")}`.trim();
     default:
       return type;
   }
@@ -293,13 +371,23 @@ export function LiveStreamProvider({ enabled, children }: { enabled: boolean; ch
           const nextTransfers = { ...prev.transfersByJob };
           const nextSnapById = { ...prev.snapshotProgressById };
           const nextSnapByAcc = { ...prev.activeSnapshotByAccount };
+          const nextDownloadByTask = { ...prev.downloadProgressByTask };
           let activeTransfer = prev.activeTransfer;
           let syncVersion = prev.syncVersion;
           let accountVersion = prev.accountVersion;
           let insightsVersion = prev.insightsVersion;
+          let tasksVersion = prev.tasksVersion;
           let pushRecord = true;
 
-          const terminalStatuses = ["completed", "failed", "cancelled", "paused", "paused_risk", "interrupted"];
+          const terminalStatuses = [
+            "completed",
+            "completed_with_issues",
+            "failed",
+            "cancelled",
+            "paused",
+            "paused_risk",
+            "interrupted",
+          ];
 
           if (eventType === "sync.transfer_progress" && payload && typeof payload === "object") {
             const tp = payload as TransferProgressPayload;
@@ -373,6 +461,34 @@ export function LiveStreamProvider({ enabled, children }: { enabled: boolean; ch
                 }
               }
             }
+          } else if (eventType === "download.progress" && payload && typeof payload === "object") {
+            const dp = payload as DownloadProgressPayload;
+            if (dp.task_id) {
+              nextDownloadByTask[dp.task_id] = dp;
+            }
+            if (dp.phase === "downloading" || dp.phase === "fetching_url" || dp.phase === "verifying") {
+              pushRecord = false;
+            }
+            if (dp.phase === "completed") {
+              tasksVersion += 1;
+            }
+          } else if (eventType.startsWith("download.")) {
+            tasksVersion += 1;
+            if (payload && typeof payload === "object") {
+              const dpObj = payload as Record<string, unknown>;
+              const taskId = typeof dpObj.task_id === "string" ? dpObj.task_id : "";
+              const status = typeof dpObj.status === "string" ? dpObj.status : "";
+              if (
+                taskId &&
+                (eventType === "download.task_completed" ||
+                  eventType === "download.task_failed" ||
+                  terminalStatuses.includes(status))
+              ) {
+                delete nextDownloadByTask[taskId];
+              }
+            }
+          } else if (eventType.startsWith("offline.")) {
+            tasksVersion += 1;
           } else if (
             eventType.startsWith("provider.") ||
             eventType.startsWith("auth.") ||
@@ -400,10 +516,12 @@ export function LiveStreamProvider({ enabled, children }: { enabled: boolean; ch
             activeTransfer,
             snapshotProgressById: nextSnapById,
             activeSnapshotByAccount: nextSnapByAcc,
+            downloadProgressByTask: nextDownloadByTask,
             recentEvents,
             syncVersion,
             accountVersion,
             insightsVersion,
+            tasksVersion,
           };
         });
       };
