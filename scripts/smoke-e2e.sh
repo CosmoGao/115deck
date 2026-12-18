@@ -95,10 +95,13 @@ if [[ -n "$IMAGE" ]]; then
   args=(--user 10001:10001 --dns 127.0.0.1 --sysctl net.ipv4.ip_unprivileged_port_start=0 -p 127.0.0.1::8115 -e DECK_ALLOW_INSECURE_HTTP=true
         -v "$src:/sources/sample:ro" --add-host proapi.115.com:127.0.0.1)
   export SMOKE_DOWNLOADS=0
+  volume_args=()
   if [[ "$MODE" == downloads || "$MODE" == upgrade-v02 ]]; then
     mkdir "$work/downloads"
     chmod 777 "$work/downloads"
-    args+=(-v "$work/downloads:/downloads" -e DECK_DOWNLOAD_DIR=/downloads)
+    dl_dir=/downloads
+    if [[ "$MODE" == downloads ]]; then dl_dir="/custom downloads"; fi
+    volume_args=(-v "$work/downloads:$dl_dir" -e "DECK_DOWNLOAD_DIR=$dl_dir")
     export SMOKE_DOWNLOADS=1
   fi
   if [[ "$MODE" == upgrade-* ]]; then
@@ -114,7 +117,7 @@ if [[ -n "$IMAGE" ]]; then
       -keyout "$work/fixture/key.pem" -out "$work/fixture/cert.pem"
     args+=(-e SSL_CERT_FILE=/fixture/cert.pem)
   fi
-  cid="$(docker create "${args[@]}" "$IMAGE")"
+  cid="$(docker create "${args[@]}" "${volume_args[@]}" "$IMAGE")"
   if [[ "$MODE" == upgrade-* ]]; then
     # 只在复制入容器时指定 UID/GID，保留原始数据库作逐列比对基准。
     tar --owner=10001 --group=10001 -C "$work/seed" -cf - . | docker cp -a - "$cid:/data"
@@ -175,6 +178,14 @@ CHECKDB
     bash "$0" --base-url "$BASE_URL" --host-source-dir "$src" --expect-mount-status ro \
       --expect-naming-issues 1 --mode "$1"
   }
+  start_fixture() {
+    docker exec -d "$cid" /fixture/upstream --serve
+    for _ in {1..10}; do
+      if docker exec "$cid" wget -qO- https://proapi.115.com/audit >/dev/null; then break; fi
+      sleep 1
+    done
+    test "$(docker exec "$cid" wget -qO- https://proapi.115.com/requests)" = 0
+  }
   start_service
   if second="$(timeout 10 docker exec "$cid" /usr/local/bin/115deck 2>&1)"; then
     echo "second instance unexpectedly started" >&2
@@ -183,12 +194,7 @@ CHECKDB
   grep -qi "already locked" <<<"$second"
   echo "[container:$MODE] non-root, healthcheck, master key and flock OK"
   if [[ "$MODE" == upgrade-v02 ]]; then
-    docker exec -d "$cid" /fixture/upstream --serve
-    for _ in {1..10}; do
-      if docker exec "$cid" wget -qO- https://proapi.115.com/audit >/dev/null; then break; fi
-      sleep 1
-    done
-    test "$(docker exec "$cid" wget -qO- https://proapi.115.com/audit)" = 0
+    start_fixture
     docker exec "$cid" sh -ec '
       printf "hello " > /downloads/sample.txt.115deck.part
       printf "wrong " > /downloads/corrupt.txt.115deck.part
@@ -197,12 +203,13 @@ CHECKDB
     '
   fi
   if [[ "$SMOKE_DOWNLOADS" == 1 ]]; then
-    docker exec "$cid" ln -s /data /downloads/data-link
-    docker exec "$cid" ln -s /sources/sample /downloads/source-link
+    docker exec "$cid" ln -s /data "$dl_dir/data-link"
+    docker exec "$cid" ln -s /sources/sample "$dl_dir/source-link"
   fi
   run_checks "$MODE"
   if [[ "$MODE" == upgrade-v02 ]]; then
     test "$(docker exec "$cid" wget -qO- https://proapi.115.com/audit)" = 0
+    test "$(docker exec "$cid" wget -qO- https://proapi.115.com/requests)" -gt 0
     cmp "$work/downloads/sample.txt" "$src/sample.txt"
     cmp "$work/downloads/explicit.txt" "$src/sample.txt"
     test ! -e "$work/downloads/sample.txt.115deck.part"
@@ -215,6 +222,34 @@ CHECKDB
   start_service
   if [[ "$MODE" == upgrade-* ]]; then run_checks "$MODE-post-restart"; else run_checks post-restart; fi
   stop_service
+  if [[ "$MODE" == upgrade-v02 ]]; then
+    # 使用同一停机快照中的可恢复任务，检查漏挂卷、系统挂载、只读卷及运行用户无写权限。
+    docker cp -a "$cid:/data/." - > "$work/recovery.tar"
+    mkdir "$work/empty" "$work/volume-check"
+    chmod 555 "$work/empty"
+    for scenario in unmounted system readonly denied; do
+      docker rm -fv "$cid" >/dev/null
+      volume_args=(-e DECK_DOWNLOAD_DIR=/tmp/volume-check)
+      case "$scenario" in
+        system) volume_args=(-e DECK_DOWNLOAD_DIR=/dev/shm) ;;
+        readonly) volume_args+=(-v "$work/empty:/tmp/volume-check:ro") ;;
+        denied) volume_args+=(-v "$work/empty:/tmp/volume-check:rw") ;;
+      esac
+      cid="$(docker create "${args[@]}" "${volume_args[@]}" "$IMAGE")"
+      docker cp -a - "$cid:/data" < "$work/recovery.tar"
+      tar --owner=10001 --group=10001 -C "$work" -cf - fixture | docker cp -a - "$cid:/"
+      if [[ "$scenario" == unmounted ]]; then
+        tar --owner=10001 --group=10001 -C "$work" -cf - volume-check | docker cp -a - "$cid:/tmp"
+      fi
+      start_service
+      start_fixture
+      SMOKE_CONTAINER="$cid" SMOKE_DOWNLOADS=0 run_checks "upgrade-v02-$scenario"
+      test "$(docker exec "$cid" wget -qO- https://proapi.115.com/requests)" = 0
+      docker exec "$cid" sh -ec 'files=$(ls -A "$DECK_DOWNLOAD_DIR"); test -z "$files"'
+      stop_service
+      echo "[container:$scenario] no upstream requests, no partial or final files"
+    done
+  fi
   exit 0
 fi
 
@@ -475,6 +510,8 @@ def verify_mcp(key, scopes):
 def verify_transfers(account_id, read, operate):
     path = "/modules/download/tasks"
     storage = api("/modules/download/storage-status", key=read)
+    assert storage == api("/capabilities", key=read)["download_storage"]
+    assert storage == api("/modules/download/summary", key=read)["storage"]
     assert storage["configured"] is downloads_enabled and storage["enabled"] is downloads_enabled
     task = {"source_type": "file", "account_id": account_id, "pick_code": "pc-v01-match", "file_name": "sample.txt"}
     if not downloads_enabled:
@@ -489,7 +526,7 @@ def verify_transfers(account_id, read, operate):
     for dest in forbidden:
         api(path, "POST", dict(task, dest_subdir=dest), operate, 400, "path_isolation_violation")
     assert api(path, key=read)["total"] == 0
-    print(f"[smoke:{mode}] /downloads isolated, /sources, traversal and /data rejected OK")
+    print(f"[smoke:{mode}] independent download mount, /sources, traversal and /data rejected OK")
     if mode != "upgrade-v02" or not container:
         return {}
 
@@ -648,6 +685,25 @@ def verify_v02_fixture():
 
 before_tree = snapshot_host_tree(host_source_dir)
 verify_health_and_webui()
+
+if mode in ("upgrade-v02-unmounted", "upgrade-v02-system", "upgrade-v02-readonly", "upgrade-v02-denied"):
+    api("/auth/login", "POST", {"username": admin_user, "password": admin_pass})
+    storage = api("/modules/download/storage-status")
+    assert storage == verify_capabilities()["download_storage"] == api("/modules/download/summary")["storage"]
+    assert storage["configured"] and not storage["enabled"] and storage["reason"]
+    readonly = mode == "upgrade-v02-readonly"
+    assert storage["mount_status"] == ("ro" if readonly else "unknown")
+    code = "download_dir_read_only" if readonly else "download_dir_unavailable"
+    path = "/modules/download/tasks"
+    before = api(path)
+    task_id = next(t["id"] for t in before["items"] if t["resumable"])
+    task = {"source_type": "file", "account_id": "acc-v01", "pick_code": "pc-v01-match", "file_name": "sample.txt"}
+    create = api(path, "POST", task, expected=409, code=code)
+    resume = api(f"{path}/{task_id}/resume", "POST", expected=409, code=code)
+    check_redaction([storage, create, resume], ["volume-check", "/dev/shm", host_source_dir])
+    assert api(path) == before
+    print(f"[smoke:{mode}] disabled with redacted reason, create and resume rejected, queue unchanged")
+    sys.exit(0)
 
 # ==============================================================================
 # MODE: post-restart (cold-start container restarted)

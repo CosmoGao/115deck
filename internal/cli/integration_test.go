@@ -488,10 +488,11 @@ func setupCLIIntegrationEnv(t *testing.T) *cliIntegrationEnv {
 		DataDir:     dataDir,
 		CheckMountFunc: func(path string) syncmod.MountCheckResult {
 			return syncmod.MountCheckResult{
-				Path:   path,
-				Exists: true,
-				IsDir:  true,
-				Status: "rw",
+				Path:       path,
+				MountPoint: path,
+				Exists:     true,
+				IsDir:      true,
+				Status:     "rw",
 			}
 		},
 		Sleep: func(context.Context, time.Duration) error { return nil },

@@ -372,7 +372,7 @@ func newMCPTestEnv(t *testing.T) *mcpTestEnv {
 		DownloadDir: downloadDir,
 		DataDir:     dataDir,
 		CheckMountFunc: func(p string) syncmod.MountCheckResult {
-			return syncmod.MountCheckResult{Path: p, Exists: true, IsDir: true, Status: "rw", ReadOnly: false}
+			return syncmod.MountCheckResult{Path: p, MountPoint: p, Exists: true, IsDir: true, Status: "rw", ReadOnly: false}
 		},
 	})
 	dlMod := downloadmod.NewModule(dlSvc)

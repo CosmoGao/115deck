@@ -113,7 +113,7 @@ func mockRW(p string) syncmod.MountCheckResult {
 	if err != nil {
 		return syncmod.MountCheckResult{Path: p, Exists: false, Status: "unknown"}
 	}
-	return syncmod.MountCheckResult{Path: p, Exists: true, IsDir: info.IsDir(), Status: "rw"}
+	return syncmod.MountCheckResult{Path: p, MountPoint: p, Exists: true, IsDir: info.IsDir(), Status: "rw"}
 }
 
 func doJSONReq(t *testing.T, handler http.Handler, method, url string, body any) *httptest.ResponseRecorder {
@@ -373,7 +373,7 @@ func TestDownloadModuleErrorStatusMappings(t *testing.T) {
 		DownloadDir: dlDir,
 		DataDir:     t.TempDir(),
 		CheckMountFunc: func(p string) syncmod.MountCheckResult {
-			return syncmod.MountCheckResult{Path: p, Exists: true, IsDir: true, Status: "ro", ReadOnly: true}
+			return syncmod.MountCheckResult{Path: p, MountPoint: p, Exists: true, IsDir: true, Status: "ro", ReadOnly: true}
 		},
 	})
 	rRO := chi.NewRouter()
