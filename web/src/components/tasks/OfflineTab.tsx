@@ -3,8 +3,6 @@ import {
   api,
   ApiError,
   type AccountView,
-  type OfflineQuota,
-  type OfflineRemoteTaskList,
   type OfflineTask,
 } from "../../api";
 import type { AppRoute } from "../../router";
@@ -26,6 +24,8 @@ import {
 } from "../Icons";
 import { ConfirmDialog, Drawer } from "../Overlay";
 import { RemoteDirPickerModal } from "../RemoteDirPickerModal";
+import { useAccountPage, useTaskList, useTaskQuery } from "./useTaskQuery";
+import { useDraftGuard } from "../useDraftGuard";
 import { useToast } from "../Toast";
 import {
   AlertBanner,
@@ -125,28 +125,31 @@ export function OfflineTab({
     return map;
   }, [accounts]);
 
-  // 离线配额状态
-  const [quota, setQuota] = useState<OfflineQuota | null>(null);
-  const [quotaLoading, setQuotaLoading] = useState(false);
-  const [quotaError, setQuotaError] = useState<string | null>(null);
   const [syncingRemote, setSyncingRemote] = useState(false);
+  const queryQuota = useCallback(() => api.getOfflineQuota(effectiveAccountId), [effectiveAccountId]);
+  const { data: quota, loading: quotaLoading, error: quotaError, retry: reloadQuota } =
+    useTaskQuery(accountOfflineReady ? queryQuota : null, refreshSignal);
 
   // 视图 1：本地编排任务列表
-  const [localTasks, setLocalTasks] = useState<OfflineTask[]>([]);
-  const [localTotal, setLocalTotal] = useState(0);
   const [statusFilter, setStatusFilter] = useState("");
-  const [localPage, setLocalPage] = useState(1);
-  const [localPageSize, setLocalPageSize] = useState(20);
-  const [localLoading, setLocalLoading] = useState(true);
-  const [localError, setLocalError] = useState<string | null>(null);
+  const {
+    page: localPage, setPage: setLocalPage, pageSize: localPageSize, setPageSize: setLocalPageSize,
+    items: localTasks, total: localTotal, loading: localLoading, error: localError, retry: reloadLocalTasks,
+  } = useTaskList(api.listOfflineTasks, selectedAccountId, statusFilter, refreshSignal, stream.tasksVersion);
   const [deleteTarget, setDeleteTarget] = useState<OfflineTask | null>(null);
   const [deletingLocal, setDeletingLocal] = useState(false);
 
   // 视图 2：远端实时任务列表（严格只读，零删除按钮）
-  const [remoteList, setRemoteList] = useState<OfflineRemoteTaskList | null>(null);
-  const [remotePage, setRemotePage] = useState(1);
-  const [remoteLoading, setRemoteLoading] = useState(false);
-  const [remoteError, setRemoteError] = useState<string | null>(null);
+  const [remotePage, setRemotePage] = useAccountPage(effectiveAccountId);
+  const queryRemote = useCallback(async () => {
+    const result = await api.listOfflineRemoteTasks(effectiveAccountId, remotePage);
+    if (result.account_id !== effectiveAccountId || result.page !== remotePage) {
+      throw new Error("返回的账号或页码与当前选择不符，请刷新远端列表。");
+    }
+    return result;
+  }, [effectiveAccountId, remotePage]);
+  const { data: remoteList, loading: remoteLoading, error: remoteError, retry: reloadRemoteTasks } =
+    useTaskQuery(viewMode === "remote" && accountOfflineReady ? queryRemote : null, refreshSignal);
 
   // 提交离线下载抽屉表单状态
   const [formAccountId, setFormAccountId] = useState(effectiveAccountId);
@@ -157,99 +160,19 @@ export function OfflineTab({
   const [formSubmitErr, setFormSubmitErr] = useState<string | null>(null);
   const [formValidationItems, setFormValidationItems] = useState<Array<{ index: number; message: string }>>([]);
   const [submitting, setSubmitting] = useState(false);
+  const draft = useDraftGuard(submitDrawerOpen, submitting, onCloseSubmitDrawer);
   const [dirPickerOpen, setDirPickerOpen] = useState(false);
 
   const wasDrawerOpenRef = useRef(false);
   const drawerDefaultsRef = useRef({ effectiveAccountId });
   drawerDefaultsRef.current = { effectiveAccountId };
 
-  const loadQuota = useCallback(async () => {
-    if (!effectiveAccountId || !accountOfflineReady) {
-      setQuota(null);
-      setQuotaError(null);
-      setQuotaLoading(false);
-      return;
-    }
-    setQuotaLoading(true);
-    setQuotaError(null);
-    try {
-      const res = await api.getOfflineQuota(effectiveAccountId);
-      setQuota(res);
-    } catch (err) {
-      setQuota(null);
-      setQuotaError(err instanceof Error ? err.message : "读取离线下载配额失败");
-    } finally {
-      setQuotaLoading(false);
-    }
-  }, [effectiveAccountId, accountOfflineReady]);
-
-  const loadLocalTasks = useCallback(
-    async (silent = false) => {
-      if (!silent) setLocalLoading(true);
-      setLocalError(null);
-      try {
-        const res = await api.listOfflineTasks({
-          account_id: selectedAccountId || undefined,
-          status: statusFilter || undefined,
-          page: localPage,
-          page_size: localPageSize,
-        });
-        setLocalTasks(res.items ?? []);
-        setLocalTotal(res.total ?? 0);
-      } catch (err) {
-        setLocalError(err instanceof Error ? err.message : "加载本地离线任务列表失败");
-      } finally {
-        setLocalLoading(false);
-      }
-    },
-    [selectedAccountId, statusFilter, localPage, localPageSize]
-  );
-
-  const loadRemoteTasks = useCallback(async () => {
-    if (!effectiveAccountId || !accountOfflineReady) {
-      setRemoteList(null);
-      setRemoteError(null);
-      setRemoteLoading(false);
-      return;
-    }
-    setRemoteLoading(true);
-    setRemoteError(null);
-    try {
-      const res = await api.listOfflineRemoteTasks(effectiveAccountId, remotePage);
-      setRemoteList(res);
-    } catch (err) {
-      setRemoteError(err instanceof Error ? err.message : "读取 115 云端实时离线任务失败");
-    } finally {
-      setRemoteLoading(false);
-    }
-  }, [effectiveAccountId, accountOfflineReady, remotePage]);
-
-  useEffect(() => {
-    setLocalPage(1);
-    setRemotePage(1);
-  }, [selectedAccountId]);
-
-  useEffect(() => {
-    void loadLocalTasks(false);
-  }, [loadLocalTasks, refreshSignal]);
-
-  useEffect(() => {
-    void loadQuota();
-  }, [loadQuota, refreshSignal]);
-
-  useEffect(() => {
-    if (viewMode === "remote") {
-      void loadRemoteTasks();
-    }
-  }, [viewMode, loadRemoteTasks, refreshSignal]);
-
-  const refreshRef = useRef({ loadLocalTasks, loadQuota, loadRemoteTasks, viewMode });
-  refreshRef.current = { loadLocalTasks, loadQuota, loadRemoteTasks, viewMode };
-
-  useEffect(() => {
-    if (stream.tasksVersion === 0) return;
-    void refreshRef.current.loadLocalTasks(true);
-  }, [stream.tasksVersion]);
+  const refreshAfterSubmit = () => {
+    reloadLocalTasks();
+    reloadQuota();
+    reloadRemoteTasks();
+    onDataChanged();
+  };
 
   useEffect(() => {
     const justOpened = submitDrawerOpen && !wasDrawerOpenRef.current;
@@ -273,12 +196,7 @@ export function OfflineTab({
         `远端进度同步完成：拉取 ${res.pages_fetched} 页（${res.remote_count} 条远端任务），更新 ${res.updated_count} 条本地状态。`,
         "success"
       );
-      await Promise.all([
-        loadLocalTasks(true),
-        loadQuota(),
-        viewMode === "remote" ? loadRemoteTasks() : Promise.resolve(),
-      ]);
-      onDataChanged();
+      refreshAfterSubmit();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "同步 115 云端离线进度失败", "danger");
     } finally {
@@ -292,7 +210,7 @@ export function OfflineTab({
     setFormValidationItems([]);
 
     const errs: Record<string, string | null> = {};
-    if (!formAccountId) {
+    if (!accountNameMap.has(formAccountId)) {
       errs.account = "请选择目标 115 账号。";
     }
     const parsed = parseOfflineURLInput(formUrlsText);
@@ -328,12 +246,7 @@ export function OfflineTab({
       }
       onCloseSubmitDrawer();
       setLocalPage(1);
-      await Promise.all([
-        loadLocalTasks(true),
-        loadQuota(),
-        viewMode === "remote" ? loadRemoteTasks() : Promise.resolve(),
-      ]);
-      onDataChanged();
+      refreshAfterSubmit();
     } catch (err) {
       if (err instanceof ApiError && err.items && err.items.length > 0) {
         setFormValidationItems(err.items);
@@ -352,7 +265,7 @@ export function OfflineTab({
       await api.deleteOfflineLocalTask(deleteTarget.id);
       pushToast("已清理该条本地离线编排记录（115 云端任务与文件不受任何影响）。", "success");
       setDeleteTarget(null);
-      await loadLocalTasks(true);
+      reloadLocalTasks();
       onDataChanged();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "清理本地离线记录失败", "danger");
@@ -526,7 +439,7 @@ export function OfflineTab({
               compact
               loading={remoteLoading}
               loadingText="刷新中…"
-              onClick={() => void loadRemoteTasks()}
+              onClick={reloadRemoteTasks}
             >
               <IconRefresh size={16} />
               <span>刷新远端列表</span>
@@ -543,7 +456,7 @@ export function OfflineTab({
               tone="danger"
               title="加载本地离线编排历史失败"
               actions={
-                <Button variant="secondary" compact onClick={() => void loadLocalTasks(false)}>
+                <Button variant="secondary" compact onClick={reloadLocalTasks}>
                   重试
                 </Button>
               }
@@ -557,7 +470,7 @@ export function OfflineTab({
               <span className="deck-spinner" aria-hidden="true" />
               <span className="deck-text-muted">正在加载本地离线编排记录…</span>
             </div>
-          ) : localTasks.length === 0 ? (
+          ) : localError ? null : localTasks.length === 0 ? (
             <EmptyState
               icon={<IconCloudDownload size={32} />}
               title={statusFilter ? "当前筛选条件下无本地离线记录" : "暂无离线下载编排记录"}
@@ -704,7 +617,7 @@ export function OfflineTab({
               tone="danger"
               title="读取远端实时任务失败"
               actions={
-                <Button variant="secondary" compact onClick={() => void loadRemoteTasks()}>
+                <Button variant="secondary" compact onClick={reloadRemoteTasks}>
                   重试
                 </Button>
               }
@@ -729,7 +642,7 @@ export function OfflineTab({
               <span className="deck-spinner" aria-hidden="true" />
               <span className="deck-text-muted">正在拉取 115 云端实时离线任务…</span>
             </div>
-          ) : !remoteList || (remoteList.tasks ?? []).length === 0 ? (
+          ) : remoteError ? null : !remoteList || (remoteList.tasks ?? []).length === 0 ? (
             <EmptyState
               icon={<IconCloudDownload size={32} />}
               title="远端暂无离线任务记录"
@@ -815,7 +728,7 @@ export function OfflineTab({
                     variant="secondary"
                     compact
                     disabled={remoteLoading || remotePage <= 1}
-                    onClick={() => setRemotePage((p) => Math.max(1, p - 1))}
+                    onClick={() => setRemotePage(Math.max(1, remotePage - 1))}
                   >
                     上一页
                   </Button>
@@ -823,7 +736,7 @@ export function OfflineTab({
                     variant="secondary"
                     compact
                     disabled={remoteLoading || remotePage >= Math.max(1, remoteList.page_count)}
-                    onClick={() => setRemotePage((p) => p + 1)}
+                    onClick={() => setRemotePage(remotePage + 1)}
                   >
                     下一页
                   </Button>
@@ -839,12 +752,10 @@ export function OfflineTab({
         open={submitDrawerOpen}
         title="提交 115 离线下载任务"
         description="批量提交磁力、ed2k 或 HTTP(S) 链接至指定 115 云端目录，持久化记录将自动脱敏隐藏查询参数与私有密钥。"
-        onClose={() => {
-          if (!submitting) onCloseSubmitDrawer();
-        }}
+        onClose={draft.requestClose}
         footer={
           <>
-            <Button variant="secondary" disabled={submitting} onClick={onCloseSubmitDrawer}>
+            <Button variant="secondary" disabled={submitting} onClick={draft.requestClose}>
               取消
             </Button>
             <Button
@@ -861,6 +772,7 @@ export function OfflineTab({
       >
         <form
           id="deck-offline-submit-form"
+          onChangeCapture={draft.markDirty}
           onSubmit={(e) => void handleSubmitOffline(e)}
           noValidate
           className="flex flex-col gap-4"
@@ -893,6 +805,9 @@ export function OfflineTab({
               value={formAccountId}
               onChange={(e) => {
                 setFormAccountId(e.target.value);
+                setFormTargetCid("0");
+                setFormTargetDisplay("/");
+                setFormSubmitErr(null);
                 if (formErrors.account) setFormErrors((prev) => ({ ...prev, account: null }));
               }}
               aria-invalid={formErrors.account ? "true" : "false"}
@@ -959,6 +874,7 @@ export function OfflineTab({
           </Field>
         </form>
       </Drawer>
+      {draft.confirmation}
 
       {/* 仅清理本地记录确认弹窗 */}
       <ConfirmDialog
@@ -971,19 +887,21 @@ export function OfflineTab({
         onCancel={() => setDeleteTarget(null)}
         onConfirm={() => void handleConfirmDeleteLocal()}
       >
-        <p className="m-0">
+        <p className="m-0 wrap-anywhere">
           确认移除本地记录「<strong>{deleteTarget?.remote_name || deleteTarget?.source_url_masked || "—"}</strong>
           」？该操作严格仅作用于本地数据库，<strong>不影响 115 云端任务与任何云端文件</strong>。
         </p>
       </ConfirmDialog>
 
       <RemoteDirPickerModal
+        key={formAccountId}
         open={dirPickerOpen}
         accountId={formAccountId}
         initialCid={formTargetCid}
         initialPathDisplay={formTargetDisplay}
         onClose={() => setDirPickerOpen(false)}
         onSelect={(cid, display) => {
+          draft.markDirty();
           setFormTargetCid(cid);
           setFormTargetDisplay(display);
         }}

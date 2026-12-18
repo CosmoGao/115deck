@@ -2,13 +2,12 @@ import { useCallback, useEffect, useState } from "react";
 import {
   api,
   type AccountView,
-  type DownloadSummary,
   type HealthResponse,
   type InsightsSummary,
-  type OfflineSummary,
   type SyncSummary,
 } from "../api";
 import { IconCloudDownload, IconInsights, IconLink, IconRefresh, IconShield, IconSync } from "../components/Icons";
+import { useTaskQuery } from "../components/tasks/useTaskQuery";
 import { useToast } from "../components/Toast";
 import { AlertBanner, Badge, Button, EmptyState, ProgressBar } from "../components/ui";
 import type { AppRoute } from "../router";
@@ -49,8 +48,11 @@ export function DashboardPage({
   const [accounts, setAccounts] = useState<AccountView[]>([]);
   const [summary, setSummary] = useState<SyncSummary | null>(null);
   const [insightsSummary, setInsightsSummary] = useState<InsightsSummary | null>(null);
-  const [downloadSummary, setDownloadSummary] = useState<DownloadSummary | null>(null);
-  const [offlineSummary, setOfflineSummary] = useState<OfflineSummary | null>(null);
+  const [refreshSignal, setRefreshSignal] = useState(0);
+  const download = useTaskQuery(downloadEnabled ? api.getDownloadSummary : null, refreshSignal, stream.tasksVersion);
+  const offline = useTaskQuery(offlineEnabled ? api.getOfflineSummary : null, refreshSignal, stream.tasksVersion);
+  const downloadSummary = download.data;
+  const offlineSummary = offline.data;
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -67,18 +69,14 @@ export function DashboardPage({
       }
       setError(null);
       try {
-        const [accRes, sumRes, insRes, dlRes, offRes] = await Promise.all([
+        const [accRes, sumRes, insRes] = await Promise.all([
           api.listAccounts(),
           syncEnabled ? api.getSyncSummary() : Promise.resolve(null),
           insightsEnabled ? api.getInsightsSummary().catch(() => null) : Promise.resolve(null),
-          downloadEnabled ? api.getDownloadSummary().catch(() => null) : Promise.resolve(null),
-          offlineEnabled ? api.getOfflineSummary().catch(() => null) : Promise.resolve(null),
         ]);
         setAccounts(accRes.items ?? []);
         setSummary(sumRes);
         setInsightsSummary(insRes);
-        setDownloadSummary(dlRes);
-        setOfflineSummary(offRes);
       } catch (err) {
         setError(err instanceof Error ? err.message : "读取总览数据失败");
       } finally {
@@ -86,7 +84,7 @@ export function DashboardPage({
         setRefreshing(false);
       }
     },
-    [syncEnabled, insightsEnabled, downloadEnabled, offlineEnabled]
+    [syncEnabled, insightsEnabled]
   );
 
   useEffect(() => {
@@ -97,12 +95,11 @@ export function DashboardPage({
     if (
       stream.syncVersion > 0 ||
       stream.accountVersion > 0 ||
-      stream.insightsVersion > 0 ||
-      stream.tasksVersion > 0
+      stream.insightsVersion > 0
     ) {
       void loadData(true);
     }
-  }, [stream.syncVersion, stream.accountVersion, stream.insightsVersion, stream.tasksVersion, loadData]);
+  }, [stream.syncVersion, stream.accountVersion, stream.insightsVersion, loadData]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
@@ -169,9 +166,12 @@ export function DashboardPage({
           <Badge tone={sseBadgeTone}>{sseBadgeText}</Badge>
           <Button
             variant="secondary"
-            loading={loading || refreshing}
+            loading={loading || refreshing || download.loading || offline.loading}
             loadingText="刷新中…"
-            onClick={() => void loadData(true)}
+            onClick={() => {
+              setRefreshSignal((prev) => prev + 1);
+              void loadData(true);
+            }}
           >
             <IconRefresh size={16} />
             <span>刷新数据</span>
@@ -446,7 +446,11 @@ export function DashboardPage({
 
       {/* 下载与离线（Tasks）紧凑摘要卡（仅当 capabilities 启用 download 或 offline 时渲染） */}
       {downloadEnabled || offlineEnabled ? (
-        <section className="deck-card flex flex-col gap-4" aria-labelledby="dashboard-tasks-heading">
+        <section
+          className="deck-card flex flex-col gap-4"
+          aria-labelledby="dashboard-tasks-heading"
+          aria-busy={download.loading || offline.loading}
+        >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <div className="flex flex-wrap items-center gap-2">
@@ -477,8 +481,30 @@ export function DashboardPage({
             </Button>
           </div>
 
+          {(download.loading && !downloadSummary) || (offline.loading && !offlineSummary) ? (
+            <span className="deck-text-muted" role="status">正在读取任务摘要…</span>
+          ) : null}
+          {download.error ? (
+            <AlertBanner
+              tone="warning"
+              title="下载摘要读取失败"
+              actions={<Button variant="secondary" compact onClick={download.retry}>重试下载摘要</Button>}
+            >
+              下载队列、卷隔离状态与文件冲突数量暂时未知。
+            </AlertBanner>
+          ) : null}
+          {offline.error ? (
+            <AlertBanner
+              tone="warning"
+              title="离线摘要读取失败"
+              actions={<Button variant="secondary" compact onClick={offline.retry}>重试离线摘要</Button>}
+            >
+              离线任务的数量与进度暂时未知。
+            </AlertBanner>
+          ) : null}
+
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            {downloadEnabled ? (
+            {downloadEnabled && downloadSummary ? (
               <button
                 type="button"
                 className="deck-subpanel deck-card-interactive flex flex-col gap-1"
@@ -486,24 +512,22 @@ export function DashboardPage({
               >
                 <div className="flex items-center justify-between gap-2 w-full">
                   <span className="deck-small-text deck-text-muted font-medium">活跃 / 待处理下载</span>
-                  {(downloadSummary?.active_tasks ?? 0) > 0 ? (
+                  {downloadSummary.active_tasks > 0 ? (
                     <Badge tone="info">运行中</Badge>
                   ) : (
                     <Badge tone="neutral">空闲</Badge>
                   )}
                 </div>
                 <div className="text-xl font-semibold font-mono-code tabular-nums">
-                  {loading && !downloadSummary
-                    ? "—"
-                    : `${downloadSummary?.active_tasks ?? 0} / ${downloadSummary?.pending_tasks ?? 0}`}
+                  {downloadSummary.active_tasks} / {downloadSummary.pending_tasks}
                 </div>
                 <span className="deck-small-text deck-text-muted tabular-nums">
-                  暂停/中断 {downloadSummary?.paused_tasks ?? 0} · 共 {downloadSummary?.total_tasks ?? 0} 个下载任务
+                  暂停/中断 {downloadSummary.paused_tasks} · 共 {downloadSummary.total_tasks} 个下载任务
                 </span>
               </button>
             ) : null}
 
-            {downloadEnabled ? (
+            {downloadEnabled && downloadSummary ? (
               <button
                 type="button"
                 className="deck-subpanel deck-card-interactive flex flex-col gap-1"
@@ -511,25 +535,25 @@ export function DashboardPage({
               >
                 <div className="flex items-center justify-between gap-2 w-full">
                   <span className="deck-small-text deck-text-muted font-medium">校验落盘与冲突</span>
-                  {(downloadSummary?.failed_files ?? 0) > 0 ? (
-                    <Badge tone="danger">{downloadSummary?.failed_files} 失败</Badge>
-                  ) : (downloadSummary?.conflict_files ?? 0) > 0 ? (
-                    <Badge tone="warning">{downloadSummary?.conflict_files} 冲突</Badge>
+                  {downloadSummary.failed_files > 0 ? (
+                    <Badge tone="danger">{downloadSummary.failed_files} 失败</Badge>
+                  ) : downloadSummary.conflict_files > 0 ? (
+                    <Badge tone="warning">{downloadSummary.conflict_files} 冲突</Badge>
                   ) : (
                     <Badge tone="neutral">正常</Badge>
                   )}
                 </div>
                 <div className="text-xl font-semibold font-mono-code tabular-nums">
-                  {loading && !downloadSummary ? "—" : `${downloadSummary?.completed_files ?? 0} 文件`}
+                  {downloadSummary.completed_files} 文件
                 </div>
                 <span className="deck-small-text deck-text-muted tabular-nums">
-                  已下载 {formatBytes(downloadSummary?.downloaded_bytes ?? 0)} · 跳过{" "}
-                  {downloadSummary?.skipped_files ?? 0}
+                  已下载 {formatBytes(downloadSummary.downloaded_bytes)} · 跳过{" "}
+                  {downloadSummary.skipped_files}
                 </span>
               </button>
             ) : null}
 
-            {offlineEnabled ? (
+            {offlineEnabled && offlineSummary ? (
               <button
                 type="button"
                 className="deck-subpanel deck-card-interactive flex flex-col gap-1"
@@ -537,18 +561,18 @@ export function DashboardPage({
               >
                 <div className="flex items-center justify-between gap-2 w-full">
                   <span className="deck-small-text deck-text-muted font-medium">进行中离线任务</span>
-                  {(offlineSummary?.active_tasks ?? 0) > 0 ? (
+                  {offlineSummary.active_tasks > 0 ? (
                     <Badge tone="info">同步监控中</Badge>
                   ) : (
                     <Badge tone="neutral">空闲</Badge>
                   )}
                 </div>
                 <div className="text-xl font-semibold font-mono-code tabular-nums">
-                  {loading && !offlineSummary ? "—" : (offlineSummary?.active_tasks ?? 0)}
+                  {offlineSummary.active_tasks}
                 </div>
                 <span className="deck-small-text deck-text-muted tabular-nums">
-                  已完成 {offlineSummary?.completed_tasks ?? 0} · 失败 {offlineSummary?.failed_tasks ?? 0} · 共{" "}
-                  {offlineSummary?.total_tasks ?? 0} 条记录
+                  已完成 {offlineSummary.completed_tasks} · 失败 {offlineSummary.failed_tasks} · 共{" "}
+                  {offlineSummary.total_tasks} 条记录
                 </span>
               </button>
             ) : null}

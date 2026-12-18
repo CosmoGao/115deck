@@ -41,6 +41,8 @@ import {
 } from "../Icons";
 import { ConfirmDialog, Drawer, Modal } from "../Overlay";
 import { RemoteDirPickerModal } from "../RemoteDirPickerModal";
+import { useTaskList } from "./useTaskQuery";
+import { useDraftGuard } from "../useDraftGuard";
 import { useToast } from "../Toast";
 import {
   AlertBanner,
@@ -358,6 +360,7 @@ function RemoteFilePickerModal({
 export function DownloadTab({
   accounts,
   selectedAccountId,
+  summary,
   storageStatus,
   storageLoading,
   refreshSignal,
@@ -371,6 +374,7 @@ export function DownloadTab({
 }: {
   accounts: AccountView[];
   selectedAccountId: string;
+  summary: DownloadSummary | null;
   storageStatus: DownloadStorageStatus | null;
   storageLoading: boolean;
   refreshSignal: number;
@@ -385,14 +389,10 @@ export function DownloadTab({
   const { pushToast } = useToast();
   const stream = useLiveStream();
 
-  const [summary, setSummary] = useState<DownloadSummary | null>(null);
-  const [tasks, setTasks] = useState<DownloadTask[]>([]);
-  const [tasksTotal, setTasksTotal] = useState(0);
   const [statusFilter, setStatusFilter] = useState("");
-  const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(20);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const {
+    page, setPage, pageSize, setPageSize, items: tasks, total: tasksTotal, loading, error, retry: reloadTasks,
+  } = useTaskList(api.listDownloadTasks, selectedAccountId, statusFilter, refreshSignal, stream.tasksVersion);
   const [actingTaskId, setActingTaskId] = useState<string | null>(null);
 
   // 删除本地任务记录确认弹窗
@@ -437,6 +437,7 @@ export function DownloadTab({
   const [formErrors, setFormErrors] = useState<Record<string, string | null>>({});
   const [formSubmitErr, setFormSubmitErr] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const draft = useDraftGuard(createDrawerOpen, submitting, onCloseCreateDrawer);
   const [dirPickerOpen, setDirPickerOpen] = useState(false);
   const [filePickerOpen, setFilePickerOpen] = useState(false);
 
@@ -460,36 +461,11 @@ export function DownloadTab({
     return map;
   }, [accounts]);
 
-  const loadTasks = useCallback(
-    async (silent = false) => {
-      if (!silent) setLoading(true);
-      setError(null);
-      try {
-        const [sumRes, listRes] = await Promise.all([
-          api.getDownloadSummary(selectedAccountId || undefined),
-          api.listDownloadTasks({
-            account_id: selectedAccountId || undefined,
-            status: statusFilter || undefined,
-            page,
-            page_size: pageSize,
-          }),
-        ]);
-        setSummary(sumRes);
-        const list = listRes.items ?? [];
-        setTasks(list);
-        setTasksTotal(listRes.total ?? 0);
-        setDetailTask((prev) => {
-          if (!prev) return null;
-          return list.find((t) => t.id === prev.id) ?? prev;
-        });
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "加载校验补全下载任务失败");
-      } finally {
-        setLoading(false);
-      }
-    },
-    [selectedAccountId, statusFilter, page, pageSize]
-  );
+  useEffect(() => {
+    if (tasks.length > 0) {
+      setDetailTask((prev) => prev && (tasks.find((task) => task.id === prev.id) ?? prev));
+    }
+  }, [tasks]);
 
   const loadDetailItems = useCallback(async () => {
     if (!detailTask) {
@@ -516,25 +492,27 @@ export function DownloadTab({
   }, [detailTask, itemStatusFilter, itemSearchApplied, itemsPage, itemsPageSize]);
 
   useEffect(() => {
-    setPage(1);
-  }, [selectedAccountId]);
-
-  useEffect(() => {
-    void loadTasks(false);
-  }, [loadTasks, refreshSignal]);
-
-  useEffect(() => {
     void loadDetailItems();
-  }, [loadDetailItems]);
+  }, [loadDetailItems, stream.tasksVersion]);
 
-  const refreshRef = useRef({ loadTasks, loadDetailItems });
-  refreshRef.current = { loadTasks, loadDetailItems };
+  const resetFileMetadata = () => {
+    setFormFileId("");
+    setFormRemotePath("");
+    setFormExpectedSize("");
+    setFormExpectedSha1("");
+  };
 
-  useEffect(() => {
-    if (stream.tasksVersion === 0) return;
-    void refreshRef.current.loadTasks(true);
-    void refreshRef.current.loadDetailItems();
-  }, [stream.tasksVersion]);
+  const resetSource = () => {
+    resetFileMetadata();
+    setFormPickCode("");
+    setFormFileName("");
+    setFormRemoteCid("0");
+    setFormRemoteDisplay("/");
+    setFormCompareRunId("");
+    setCompareRuns([]);
+    setFormSubmitErr(null);
+    setFormErrors({});
+  };
 
   // 仅在抽屉由关闭切换为打开时初始化默认值，支持从 /insights?tab=compare 携 compare_run_id 预填
   useEffect(() => {
@@ -546,14 +524,7 @@ export function DownloadTab({
     setFormAccountId(accId || accList[0]?.id || "");
     setFormName("");
     setFormSourceType(cmpId ? "compare_remote_only" : "dir");
-    setFormPickCode("");
-    setFormFileId("");
-    setFormFileName("");
-    setFormRemotePath("");
-    setFormExpectedSize("");
-    setFormExpectedSha1("");
-    setFormRemoteCid("0");
-    setFormRemoteDisplay("/");
+    resetSource();
     setFormUseCache(true);
     setFormCompareRunId(cmpId ?? "");
     setFormDestSubdir("");
@@ -562,8 +533,6 @@ export function DownloadTab({
     setFormConcurrency("1");
     setFormIntervalMs("2000");
     setFormJitterMs("500");
-    setFormErrors({});
-    setFormSubmitErr(null);
 
     if (cmpId && onClearInitialCompareRunId) {
       onClearInitialCompareRunId();
@@ -633,7 +602,7 @@ export function DownloadTab({
     }
 
     const errs: Record<string, string | null> = {};
-    if (formSourceType !== "compare_remote_only" && !formAccountId) {
+    if (formSourceType !== "compare_remote_only" && !accountNameMap.has(formAccountId)) {
       errs.account = "请选择目标 115 账号。";
     }
     if (formSourceType === "file") {
@@ -653,7 +622,10 @@ export function DownloadTab({
         errs.remoteCid = "请选择或填写云端目标目录 CID。";
       }
     } else if (formSourceType === "compare_remote_only") {
-      if (!formCompareRunId.trim()) {
+      if (
+        compareRunsLoading || !selectedCompareRun || selectedCompareRun.status !== "completed" ||
+        selectedCompareRun.remote_only_count <= 0 || !accountNameMap.has(selectedCompareRun.account_id)
+      ) {
         errs.compareRun = "请选择一个包含「云端独有（remote_only）」条目的已完成比对批次。";
       }
     }
@@ -705,7 +677,7 @@ export function DownloadTab({
     try {
       const parsedSize = formExpectedSize.trim() ? Number(formExpectedSize.trim()) : 0;
       const res = await api.createDownloadTask({
-        account_id: formAccountId || undefined,
+        account_id: formSourceType === "compare_remote_only" ? selectedCompareRun?.account_id : formAccountId,
         name: formName.trim() || undefined,
         source_type: formSourceType,
         ...(formSourceType === "file"
@@ -741,7 +713,7 @@ export function DownloadTab({
       pushToast(`已创建补全下载任务「${res.task.name}」（共 ${res.task.total_files} 个文件）。`, "success");
       onCloseCreateDrawer();
       setPage(1);
-      await loadTasks(true);
+      reloadTasks();
       onDataChanged();
     } catch (err) {
       setFormSubmitErr(err instanceof Error ? err.message : "创建补全下载任务失败");
@@ -764,7 +736,7 @@ export function DownloadTab({
         await api.cancelDownloadTask(task.id);
         pushToast(`已取消下载任务「${task.name}」。`, "info");
       }
-      await loadTasks(true);
+      reloadTasks();
       onDataChanged();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "操作下载任务失败", "danger");
@@ -786,7 +758,7 @@ export function DownloadTab({
       }
       setDeleteTarget(null);
       setDeleteCleanupPart(false);
-      await loadTasks(true);
+      reloadTasks();
       onDataChanged();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "删除下载任务记录失败", "danger");
@@ -943,7 +915,7 @@ export function DownloadTab({
           tone="danger"
           title="读取校验补全下载队列失败"
           actions={
-            <Button variant="secondary" compact onClick={() => void loadTasks(false)}>
+            <Button variant="secondary" compact onClick={reloadTasks}>
               重试
             </Button>
           }
@@ -958,7 +930,7 @@ export function DownloadTab({
           <span className="deck-spinner" aria-hidden="true" />
           <span className="deck-text-muted">正在加载校验补全下载任务队列…</span>
         </div>
-      ) : tasks.length === 0 ? (
+      ) : error ? null : tasks.length === 0 ? (
         <EmptyState
           icon={<IconDownload size={32} />}
           title={statusFilter ? "当前筛选条件下无下载任务" : "暂无校验补全下载任务"}
@@ -1178,12 +1150,10 @@ export function DownloadTab({
         open={createDrawerOpen}
         title="新建校验补全下载任务"
         description="仅写入独立物理隔离的 /downloads 卷，先写 .115deck.part 并完成全量流式 SHA-1 校验后再原子落盘。"
-        onClose={() => {
-          if (!submitting) onCloseCreateDrawer();
-        }}
+        onClose={draft.requestClose}
         footer={
           <>
-            <Button variant="secondary" disabled={submitting} onClick={onCloseCreateDrawer}>
+            <Button variant="secondary" disabled={submitting} onClick={draft.requestClose}>
               取消
             </Button>
             <Button
@@ -1201,6 +1171,7 @@ export function DownloadTab({
       >
         <form
           id="deck-download-create-form"
+          onChangeCapture={draft.markDirty}
           onSubmit={(e) => void handleCreateTask(e)}
           noValidate
           className="flex flex-col gap-4"
@@ -1255,8 +1226,8 @@ export function DownloadTab({
                     className="deck-radio mt-0.5"
                     checked={formSourceType === opt.value}
                     onChange={() => {
+                      resetSource();
                       setFormSourceType(opt.value);
-                      setFormErrors({});
                     }}
                     disabled={submitting}
                   />
@@ -1276,8 +1247,8 @@ export function DownloadTab({
                 className="deck-select"
                 value={formAccountId}
                 onChange={(e) => {
+                  resetSource();
                   setFormAccountId(e.target.value);
-                  if (formErrors.account) setFormErrors((prev) => ({ ...prev, account: null }));
                 }}
                 aria-invalid={formErrors.account ? "true" : "false"}
                 aria-describedby={fieldDescribedBy("dl-account", false, Boolean(formErrors.account))}
@@ -1336,8 +1307,10 @@ export function DownloadTab({
                   placeholder="例如：ab12cd34ef56"
                   value={formPickCode}
                   onChange={(e) => {
+                    resetFileMetadata();
+                    if (formFileId || formRemotePath) setFormFileName("");
                     setFormPickCode(e.target.value);
-                    if (formErrors.pickCode) setFormErrors((prev) => ({ ...prev, pickCode: null }));
+                    setFormErrors((prev) => ({ ...prev, pickCode: null, expectedSha1: null }));
                   }}
                   aria-invalid={formErrors.pickCode ? "true" : "false"}
                   aria-describedby={fieldDescribedBy("dl-pick-code", true, Boolean(formErrors.pickCode))}
@@ -1510,10 +1483,10 @@ export function DownloadTab({
                     <Button
                       variant="secondary"
                       compact
-                      onClick={() => {
+                      onClick={() => draft.requestLeave(() => {
                         onCloseCreateDrawer();
                         onNavigate("insights", { tab: "compare" });
-                      }}
+                      })}
                     >
                       前往离线比对
                     </Button>
@@ -1704,11 +1677,12 @@ export function DownloadTab({
           ) : null}
         </form>
       </Drawer>
+      {draft.confirmation}
 
       {/* 任务文件明细抽屉 */}
       <Drawer
         open={Boolean(detailTask)}
-        title={detailTask ? `下载任务明细 · ${detailTask.name}` : "下载任务明细"}
+        title="下载任务明细"
         description="展示每文件断点续传字节进度、expected_sha1 / verified_sha1 校验摘要及冲突原因（仅相对路径，绝不泄露签名直链）。"
         onClose={() => setDetailTask(null)}
         footer={
@@ -1720,6 +1694,7 @@ export function DownloadTab({
         {detailTask ? (
           <div className="flex flex-col gap-4">
             <div className="deck-subpanel flex flex-col gap-2">
+              <strong className="wrap-anywhere">{detailTask.name}</strong>
               <div className="flex flex-wrap items-center gap-2">
                 <Badge tone={downloadTaskStatusBadge(detailTask.status).tone}>
                   {downloadTaskStatusBadge(detailTask.status).label}
@@ -1727,7 +1702,7 @@ export function DownloadTab({
                 <Badge tone="neutral">{downloadSourceTypeLabel(detailTask.source_type)}</Badge>
                 <Badge tone="neutral">{downloadConflictPolicyLabel(detailTask.conflict_policy)}</Badge>
               </div>
-              <div className="deck-small-text deck-text-muted font-mono-code tabular-nums">
+              <div className="deck-small-text deck-text-muted font-mono-code tabular-nums wrap-anywhere">
                 落盘子目录：/downloads{detailTask.dest_subdir ? `/${detailTask.dest_subdir}` : ""} · 进度：
                 {formatBytes(detailTask.downloaded_bytes)} / {formatBytes(detailTask.total_bytes)}
               </div>
@@ -1743,7 +1718,7 @@ export function DownloadTab({
             </div>
 
             <form
-              className="deck-filter-group"
+              className="flex flex-wrap items-center gap-2 min-w-0"
               onSubmit={(e) => {
                 e.preventDefault();
                 setItemSearchApplied(itemSearchInput.trim());
@@ -1897,7 +1872,7 @@ export function DownloadTab({
       {/* 删除非运行态本地下载记录确认弹层 */}
       <ConfirmDialog
         open={Boolean(deleteTarget)}
-        title={`删除本地下载记录「${deleteTarget?.name ?? ""}」`}
+        title="删除本地下载记录"
         description="仅删除本地 SQLite 中的下载任务与文件队列记录，绝不删除已校验落盘的文件，也绝不触碰 115 云端文件。"
         confirmLabel="删除本地记录"
         danger
@@ -1909,9 +1884,8 @@ export function DownloadTab({
         onConfirm={() => void handleConfirmDelete()}
       >
         <div className="flex flex-col gap-3">
-          <p className="m-0">
-            此操作仅移除 115Deck 数据库中的本地任务历史，<strong>不会删除</strong>已落盘的完整文件，也
-            <strong>绝不删除</strong> 115 云端文件。
+          <p className="m-0 wrap-anywhere">
+            确认删除「<strong>{deleteTarget?.name}</strong>」的本地记录？删除后无法恢复。
           </p>
           <label className="deck-check-label">
             <input
@@ -1927,12 +1901,14 @@ export function DownloadTab({
       </ConfirmDialog>
 
       <RemoteDirPickerModal
+        key={formAccountId}
         open={dirPickerOpen}
         accountId={formAccountId}
         initialCid={formRemoteCid}
         initialPathDisplay={formRemoteDisplay}
         onClose={() => setDirPickerOpen(false)}
         onSelect={(cid, display) => {
+          draft.markDirty();
           setFormRemoteCid(cid);
           setFormRemoteDisplay(display);
           if (formErrors.remoteCid) setFormErrors((prev) => ({ ...prev, remoteCid: null }));
@@ -1940,10 +1916,12 @@ export function DownloadTab({
       />
 
       <RemoteFilePickerModal
+        key={`file-${formAccountId}`}
         open={filePickerOpen}
         accountId={formAccountId}
         onClose={() => setFilePickerOpen(false)}
         onSelectFile={(f) => {
+          draft.markDirty();
           setFormPickCode(f.pick_code);
           setFormFileId(f.file_id);
           setFormFileName(f.file_name);

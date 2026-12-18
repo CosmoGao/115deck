@@ -56,15 +56,13 @@ export function SettingsPage({
   onChangeThemePreference,
 }: {
   notifyEnabled: boolean;
-  initialParams?: URLSearchParams;
-  onNavigateTab?: (query: Record<string, string | undefined>) => void;
+  initialParams: URLSearchParams;
+  onNavigateTab: (query: Record<string, string | undefined>) => void;
   themePreference: ThemePreference;
   onChangeThemePreference: (pref: ThemePreference) => Promise<void>;
 }) {
   const { pushToast } = useToast();
-  const [activeTab, setActiveTab] = useState<SettingsTab>(() =>
-    parseSettingsTab(initialParams?.get("tab") ?? null, notifyEnabled)
-  );
+  const activeTab = parseSettingsTab(initialParams.get("tab"), notifyEnabled);
   const [apiKeysRefreshSignal, setApiKeysRefreshSignal] = useState(0);
   const [apiKeyCreateOpen, setApiKeyCreateOpen] = useState(false);
   const [apiKeysCount, setApiKeysCount] = useState<number | undefined>(undefined);
@@ -164,22 +162,8 @@ export function SettingsPage({
     }
   }, [loadSettings, loadChannels, notifyEnabled]);
 
-  useEffect(() => {
-    const paramTab = initialParams?.get("tab");
-    if (paramTab) {
-      setActiveTab(parseSettingsTab(paramTab, notifyEnabled));
-    }
-  }, [initialParams, notifyEnabled]);
-
-  useEffect(() => {
-    if (!notifyEnabled && activeTab === "notify") {
-      setActiveTab("api-keys");
-    }
-  }, [notifyEnabled, activeTab]);
-
   const switchTab = (nextId: SettingsTab) => {
-    setActiveTab(nextId);
-    onNavigateTab?.({ tab: nextId });
+    onNavigateTab({ tab: nextId });
   };
 
   const openNewChannelDrawer = () => {

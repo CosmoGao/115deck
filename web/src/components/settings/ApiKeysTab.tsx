@@ -3,6 +3,7 @@ import { api, type ApiKeyScope, type ApiKeyView, type CreateApiKeyResponse } fro
 import { apiKeyStatusBadge, formatDateTime } from "../../utils/format";
 import { IconBan, IconKey, IconPlus, IconShield, IconTerminal, IconTrash } from "../Icons";
 import { ConfirmDialog, Drawer, Modal } from "../Overlay";
+import { useDraftGuard } from "../useDraftGuard";
 import { useToast } from "../Toast";
 import {
   AlertBanner,
@@ -65,6 +66,7 @@ export function ApiKeysTab({
   // CLI / MCP 示例权限等级切换（默认推荐只读 read）
   const [exampleTier, setExampleTier] = useState<ExampleTier>("read");
 
+  const draft = useDraftGuard(createDrawerOpen, creating, onCloseCreateDrawer);
   const wasCreateOpenRef = useRef(false);
 
   const loadKeys = useCallback(async () => {
@@ -199,10 +201,10 @@ export function ApiKeysTab({
     return [
       "# 受控触发：需显式签发 operate API Key（仍禁止改密、凭据管理与云端删改）",
       'export DECK_API_KEY="<YOUR_API_KEY>"',
-      "115deck --server http://127.0.0.1:8115 sync trigger <JOB_ID>",
-      "115deck --server http://127.0.0.1:8115 insights snapshot start --account <ACCOUNT_ID>",
-      "115deck --server http://127.0.0.1:8115 download create --compare-run <COMPARE_RUN_ID>",
-      '115deck --server http://127.0.0.1:8115 offline add --account <ACCOUNT_ID> --url "<OFFLINE_URL>"',
+      '115deck --server http://127.0.0.1:8115 sync run --job "<JOB_ID>"',
+      '115deck --server http://127.0.0.1:8115 insights snapshot-start --account "<ACCOUNT_ID>"',
+      '115deck --server http://127.0.0.1:8115 download from-compare --run "<COMPARE_RUN_ID>"',
+      '115deck --server http://127.0.0.1:8115 offline submit --account "<ACCOUNT_ID>" --url "<OFFLINE_URL>"',
     ].join("\n");
   }, [exampleTier]);
 
@@ -537,12 +539,10 @@ export function ApiKeysTab({
         open={createDrawerOpen}
         title="创建分级 API Key"
         description="签发仅限单次展示明文的 Bearer API Key，用于 115deck CLI 与 MCP Server 最小权限接入。"
-        onClose={() => {
-          if (!creating) onCloseCreateDrawer();
-        }}
+        onClose={draft.requestClose}
         footer={
           <>
-            <Button variant="secondary" disabled={creating} onClick={onCloseCreateDrawer}>
+            <Button variant="secondary" disabled={creating} onClick={draft.requestClose}>
               取消
             </Button>
             <Button
@@ -559,6 +559,7 @@ export function ApiKeysTab({
       >
         <form
           id="deck-apikey-create-form"
+          onChangeCapture={draft.markDirty}
           onSubmit={(e) => void handleCreate(e)}
           noValidate
           className="flex flex-col gap-4"
@@ -667,6 +668,7 @@ export function ApiKeysTab({
           </Field>
         </form>
       </Drawer>
+      {draft.confirmation}
 
       {/* 一次性明文展示弹窗（关闭后立即清除前端内存中的 secret_key） */}
       <Modal
@@ -689,7 +691,7 @@ export function ApiKeysTab({
             <div className="deck-kv-grid deck-small-text">
               <div className="deck-kv-item">
                 <span className="deck-kv-label">密钥名称</span>
-                <span className="deck-kv-value font-medium">{createdSecret.api_key.name}</span>
+              <span className="deck-kv-value font-medium wrap-anywhere">{createdSecret.api_key.name}</span>
               </div>
               <div className="deck-kv-item">
                 <span className="deck-kv-label">权限等级与有效期</span>
@@ -726,26 +728,30 @@ export function ApiKeysTab({
       {/* 即时吊销确认弹窗 */}
       <ConfirmDialog
         open={Boolean(revokeTarget)}
-        title={`吊销 API Key「${revokeTarget?.name ?? ""}」`}
+        title="吊销 API Key"
         description="吊销后该 API Key 将立即失效，使用该密钥的所有 CLI 与 MCP 客户端请求会立刻返回 401 unauthorized，且操作不可撤销。"
         confirmLabel="立即吊销"
         danger
         loading={revoking}
         onCancel={() => setRevokeTarget(null)}
         onConfirm={() => void handleConfirmRevoke()}
-      />
+      >
+        <p className="m-0 wrap-anywhere">确认立即吊销「<strong>{revokeTarget?.name}</strong>」？</p>
+      </ConfirmDialog>
 
       {/* 永久删除记录确认弹窗 */}
       <ConfirmDialog
         open={Boolean(deleteTarget)}
-        title={`删除 API Key 记录「${deleteTarget?.name ?? ""}」`}
+        title="删除 API Key 记录"
         description="删除后该 API Key 记录将从数据库中永久移除（若尚未吊销也会同步立即失效），此操作不可恢复。"
         confirmLabel="删除记录"
         danger
         loading={deleting}
         onCancel={() => setDeleteTarget(null)}
         onConfirm={() => void handleConfirmDelete()}
-      />
+      >
+        <p className="m-0 wrap-anywhere">确认删除「<strong>{deleteTarget?.name}</strong>」的记录？</p>
+      </ConfirmDialog>
     </section>
   );
 }

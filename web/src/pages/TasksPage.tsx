@@ -1,12 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  api,
-  type AccountView,
-  type DownloadStorageStatus,
-  type DownloadSummary,
-  type OfflineSummary,
-} from "../api";
+import { api, type AccountView, type DownloadStorageStatus } from "../api";
 import { IconLink, IconPlus, IconRefresh, IconShield } from "../components/Icons";
+import { useTaskQuery } from "../components/tasks/useTaskQuery";
 import { DownloadTab } from "../components/tasks/DownloadTab";
 import { OfflineTab } from "../components/tasks/OfflineTab";
 import { AlertBanner, Badge, Button } from "../components/ui";
@@ -51,8 +46,6 @@ export function TasksPage({
 
   const [accounts, setAccounts] = useState<AccountView[]>([]);
   const [storageStatus, setStorageStatus] = useState<DownloadStorageStatus | null>(null);
-  const [downloadSummary, setDownloadSummary] = useState<DownloadSummary | null>(null);
-  const [offlineSummary, setOfflineSummary] = useState<OfflineSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -110,44 +103,25 @@ export function TasksPage({
     [downloadEnabled]
   );
 
-  const loadSummaries = useCallback(async () => {
-    try {
-      const [dlSum, offSum] = await Promise.all([
-        downloadEnabled ? api.getDownloadSummary(selectedAccountId || undefined).catch(() => null) : Promise.resolve(null),
-        offlineEnabled ? api.getOfflineSummary(selectedAccountId || undefined).catch(() => null) : Promise.resolve(null),
-      ]);
-      setDownloadSummary(dlSum);
-      setOfflineSummary(offSum);
-      if (dlSum?.storage) {
-        setStorageStatus(dlSum.storage);
-      }
-    } catch {
-      // 忽略轻量摘要刷新异常
-    }
-  }, [downloadEnabled, offlineEnabled, selectedAccountId]);
+  const queryDownload = useCallback(() => api.getDownloadSummary(selectedAccountId || undefined), [selectedAccountId]);
+  const queryOffline = useCallback(() => api.getOfflineSummary(selectedAccountId || undefined), [selectedAccountId]);
+  const download = useTaskQuery(downloadEnabled ? queryDownload : null, refreshSignal, stream.tasksVersion);
+  const offline = useTaskQuery(offlineEnabled ? queryOffline : null, refreshSignal, stream.tasksVersion);
+  const downloadSummary = download.data;
+  const offlineSummary = offline.data;
+  const failedSummaries = [download.error && "下载", offline.error && "离线"].filter(Boolean);
+
+  useEffect(() => {
+    if (downloadSummary?.storage) setStorageStatus(downloadSummary.storage);
+  }, [downloadSummary]);
 
   useEffect(() => {
     void loadBase(false);
   }, [loadBase]);
 
   useEffect(() => {
-    void loadSummaries();
-  }, [loadSummaries, refreshSignal]);
-
-  const refreshRef = useRef({ loadBase, loadSummaries });
-  refreshRef.current = { loadBase, loadSummaries };
-
-  useEffect(() => {
-    if (stream.accountVersion > 0) {
-      void refreshRef.current.loadBase(true);
-    }
-  }, [stream.accountVersion]);
-
-  useEffect(() => {
-    if (stream.tasksVersion > 0) {
-      void refreshRef.current.loadSummaries();
-    }
-  }, [stream.tasksVersion]);
+    if (stream.accountVersion > 0) void loadBase(true);
+  }, [stream.accountVersion, loadBase]);
 
   const tabDefs = useMemo(() => {
     const list: Array<{ id: TasksTabKey; label: string; activeCount?: number }> = [];
@@ -155,14 +129,14 @@ export function TasksPage({
       list.push({
         id: "download",
         label: "校验补全下载",
-        activeCount: (downloadSummary?.active_tasks ?? 0) + (downloadSummary?.pending_tasks ?? 0),
+        activeCount: downloadSummary ? downloadSummary.active_tasks + downloadSummary.pending_tasks : undefined,
       });
     }
     if (offlineEnabled) {
       list.push({
         id: "offline",
         label: "离线下载编排",
-        activeCount: offlineSummary?.active_tasks ?? 0,
+        activeCount: offlineSummary?.active_tasks,
       });
     }
     return list;
@@ -207,11 +181,10 @@ export function TasksPage({
         onClick: () => setDownloadCreateOpen(true),
       };
     }
-    if (activeTab === "offline" && offlineEnabled) {
+    if (activeTab === "offline" && offlineEnabled && accounts.length > 0) {
       return {
         label: "提交离线下载",
-        disabled: accounts.length === 0,
-        title: accounts.length === 0 ? "请先配置至少一个 115 账号" : undefined,
+        disabled: false,
         onClick: () => setOfflineSubmitOpen(true),
       };
     }
@@ -327,7 +300,7 @@ export function TasksPage({
         </div>
       </section>
 
-      {!loading && accounts.length === 0 ? (
+      {!loading && accounts.length === 0 && activeTab === "download" ? (
         <AlertBanner
           tone="warning"
           title="尚未配置 115 账号"
@@ -381,11 +354,33 @@ export function TasksPage({
         ))}
       </div>
 
+      {failedSummaries.length > 0 ? (
+        <AlertBanner
+          tone="warning"
+          title={`${failedSummaries.join("和")}任务摘要读取失败`}
+          actions={
+            <Button
+              variant="secondary"
+              compact
+              onClick={() => {
+                if (download.error) download.retry();
+                if (offline.error) offline.retry();
+              }}
+            >
+              重试
+            </Button>
+          }
+        >
+          相关统计暂不可用，仍可查看任务列表。
+        </AlertBanner>
+      ) : null}
+
       {/* 子视图内容 */}
       {activeTab === "download" && downloadEnabled ? (
         <DownloadTab
           accounts={accounts}
           selectedAccountId={selectedAccountId}
+          summary={downloadSummary}
           storageStatus={storageStatus}
           storageLoading={loading}
           refreshSignal={refreshSignal}
@@ -394,7 +389,7 @@ export function TasksPage({
           onClearInitialCompareRunId={clearPendingCompare}
           onOpenCreateDrawer={() => setDownloadCreateOpen(true)}
           onCloseCreateDrawer={() => setDownloadCreateOpen(false)}
-          onDataChanged={() => void loadSummaries()}
+          onDataChanged={download.retry}
           onNavigate={onNavigate}
         />
       ) : offlineEnabled ? (
@@ -405,7 +400,7 @@ export function TasksPage({
           submitDrawerOpen={offlineSubmitOpen}
           onOpenSubmitDrawer={() => setOfflineSubmitOpen(true)}
           onCloseSubmitDrawer={() => setOfflineSubmitOpen(false)}
-          onDataChanged={() => void loadSummaries()}
+          onDataChanged={offline.retry}
           onNavigate={onNavigate}
         />
       ) : null}

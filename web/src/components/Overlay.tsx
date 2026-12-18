@@ -18,7 +18,7 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
   );
 }
 
-const overlayStack: symbol[] = [];
+const overlayStack: { returnFocus: HTMLElement | null }[] = [];
 
 function setAppShellInert(inert: boolean) {
   const shell = document.getElementById("deck-app-shell");
@@ -49,11 +49,11 @@ function useOverlayFocusManagement({
   useEffect(() => {
     if (!open) return;
 
-    const token = Symbol("overlay");
+    const token = {
+      returnFocus: document.activeElement instanceof HTMLElement ? document.activeElement : null,
+    };
     overlayStack.push(token);
     setAppShellInert(true);
-
-    const previousActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
     const frame = window.requestAnimationFrame(() => {
       if (overlayStack[overlayStack.length - 1] !== token) return;
@@ -111,14 +111,18 @@ function useOverlayFocusManagement({
       window.cancelAnimationFrame(frame);
       document.removeEventListener("keydown", onKeyDown, true);
       const idx = overlayStack.lastIndexOf(token);
-      if (idx !== -1) {
-        overlayStack.splice(idx, 1);
+      if (idx === -1) return;
+      overlayStack.splice(idx, 1);
+      // 抽屉与其确认框同时关闭时，下层可能先卸载。让上层在解除 inert 后负责回焦。
+      if (overlayStack[idx]) {
+        overlayStack[idx].returnFocus = token.returnFocus;
+        return;
       }
       if (overlayStack.length === 0) {
         setAppShellInert(false);
       }
-      if (previousActive && document.contains(previousActive)) {
-        previousActive.focus();
+      if (token.returnFocus?.isConnected) {
+        token.returnFocus.focus();
       }
     };
   }, [open, containerRef, initialFocusRef]);
