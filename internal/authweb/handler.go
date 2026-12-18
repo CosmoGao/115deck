@@ -3,7 +3,9 @@ package authweb
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 )
@@ -29,15 +31,31 @@ func (s *Service) MountRoutes(r chi.Router) {
 
 		ar.Group(func(pr chi.Router) {
 			pr.Use(s.RequireAuth)
+			pr.Use(s.RequireAdminSession)
 			pr.Post("/logout", s.handleLogout)
 			pr.Get("/me", s.handleMe)
 		})
 	})
 }
 
-// RequireAuth 是保护业务 API 的会话鉴权中间件；未鉴权请求统一返回 JSON 401。
+// RequireAuth 是保护业务 API 的双模鉴权中间件（Bearer API Key 或管理员 Session Cookie）。
+// 一旦携带 Authorization: Bearer 头则强制按 API Key 鉴权，失败立即返回 401，绝不静默回退到 Cookie。
 func (s *Service) RequireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if token, isBearer := extractBearerHeader(r); isBearer {
+			principal, err := s.ValidateAPIKey(r.Context(), token)
+			if err != nil {
+				if errors.Is(err, ErrUnauthorized) {
+					writeError(w, http.StatusUnauthorized, "unauthorized", "invalid or expired api key")
+					return
+				}
+				writeError(w, http.StatusInternalServerError, "internal_error", "authentication failed")
+				return
+			}
+			next.ServeHTTP(w, r.WithContext(WithPrincipal(r.Context(), principal)))
+			return
+		}
+
 		cookie, err := r.Cookie(SessionCookieName)
 		if err != nil || cookie.Value == "" {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
@@ -48,8 +66,118 @@ func (s *Service) RequireAuth(next http.Handler) http.Handler {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "invalid or expired session")
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(withUser(r.Context(), user)))
+		next.ServeHTTP(w, r.WithContext(WithPrincipal(r.Context(), SessionPrincipal(user))))
 	})
+}
+
+// RequireAdminSession 强制要求请求主体为管理员 Session；任何 API Key 均返回 403 admin_session_required。
+func (s *Service) RequireAdminSession(next http.Handler) http.Handler {
+	return RequireAdminSession(next)
+}
+
+// RequireScope 强制要求当前主体具备指定最小权限（read/operate）；不足返回 403 insufficient_scope。
+func (s *Service) RequireScope(scope Scope) func(http.Handler) http.Handler {
+	return RequireScope(scope)
+}
+
+// MethodMiddleware 按 HTTP 方法分发权限中间件：GET/HEAD 走 readMW，其余方法走 writeMW。
+func (s *Service) MethodMiddleware(readMW, writeMW func(http.Handler) http.Handler) func(http.Handler) http.Handler {
+	return MethodMiddleware(readMW, writeMW)
+}
+
+// MethodScopeMiddleware 为模块路由分组提供按方法分级的 Scope 中间件（GET/HEAD 用 readScope，其余方法用 writeScope）。
+func (s *Service) MethodScopeMiddleware(readScope, writeScope Scope) func(http.Handler) http.Handler {
+	return MethodScopeMiddleware(readScope, writeScope)
+}
+
+// MethodAdminWriteMiddleware 为仅允许管理员写入的模块提供辅助中间件（GET/HEAD 用 readScope，其余方法要求 Admin Session）。
+func (s *Service) MethodAdminWriteMiddleware(readScope Scope) func(http.Handler) http.Handler {
+	return MethodAdminWriteMiddleware(readScope)
+}
+
+// RequireAdminSession 强制要求请求主体为管理员 Session；未鉴权返 401，任何 API Key 返 403 admin_session_required。
+func RequireAdminSession(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		principal, ok := PrincipalFromContext(r.Context())
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+			return
+		}
+		if !principal.IsAdminSession() {
+			writeError(w, http.StatusForbidden, "admin_session_required", "admin session required")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// RequireScope 强制要求当前主体具备指定最小权限；未鉴权返 401，不足返 403 insufficient_scope。
+func RequireScope(scope Scope) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			principal, ok := PrincipalFromContext(r.Context())
+			if !ok {
+				writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+				return
+			}
+			if !principal.HasScope(scope) {
+				writeError(w, http.StatusForbidden, "insufficient_scope", fmt.Sprintf("insufficient scope: requires %s", scope))
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// MethodMiddleware 按 HTTP 方法分发权限策略：GET/HEAD 使用 readMW，其余方法使用 writeMW。
+// 任一策略为空时默认收口至 RequireAdminSession，避免漏配越权。
+func MethodMiddleware(readMW, writeMW func(http.Handler) http.Handler) func(http.Handler) http.Handler {
+	if readMW == nil {
+		readMW = RequireAdminSession
+	}
+	if writeMW == nil {
+		writeMW = RequireAdminSession
+	}
+	return func(next http.Handler) http.Handler {
+		readHandler := readMW(next)
+		writeHandler := writeMW(next)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet || r.Method == http.MethodHead {
+				readHandler.ServeHTTP(w, r)
+				return
+			}
+			writeHandler.ServeHTTP(w, r)
+		})
+	}
+}
+
+// MethodScopeMiddleware 为模块路由分组提供按方法分级的 Scope 中间件：
+// GET/HEAD 要求 readScope，其他方法（POST/PUT/PATCH/DELETE 等）要求 writeScope。
+func MethodScopeMiddleware(readScope, writeScope Scope) func(http.Handler) http.Handler {
+	return MethodMiddleware(RequireScope(readScope), RequireScope(writeScope))
+}
+
+// MethodAdminWriteMiddleware 为仅允许管理员写入的模块提供辅助中间件：
+// GET/HEAD 要求 readScope，其他方法强制要求 RequireAdminSession。
+func MethodAdminWriteMiddleware(readScope Scope) func(http.Handler) http.Handler {
+	return MethodMiddleware(RequireScope(readScope), RequireAdminSession)
+}
+
+func extractBearerHeader(r *http.Request) (string, bool) {
+	for _, raw := range r.Header.Values("Authorization") {
+		trimmed := strings.TrimSpace(raw)
+		if len(trimmed) < len("bearer") || !strings.EqualFold(trimmed[:len("bearer")], "bearer") {
+			continue
+		}
+		rest := trimmed[len("bearer"):]
+		if rest == "" {
+			return "", true
+		}
+		if rest[0] == ' ' || rest[0] == '\t' {
+			return strings.TrimSpace(rest), true
+		}
+	}
+	return "", false
 }
 
 func (s *Service) handleStatus(w http.ResponseWriter, r *http.Request) {
