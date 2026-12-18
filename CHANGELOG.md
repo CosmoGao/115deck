@@ -6,7 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-**v0.2 — Library Governance (`Insights`: Zero-Download Metadata Audit & Storage Insights)** implemented on `main` with **zero new Go or npm dependencies** and 100% forward-compatible database upgrade from `v0.1.0`.
+## [0.2.0] - 2026-12-18
+
+**v0.2.0 — Library Governance (`Insights`: Zero-Download Metadata Audit & Storage Insights)** release of **115Deck**, shipping with **zero new Go or npm dependencies** and 100% lossless forward-compatible SQLite upgrade from `v0.1.0`.
 
 ### Added
 
@@ -79,3 +81,7 @@ Initial **v0.1 MVP** release of **115Deck**, a self-hosted, single-container (`A
 #### Compliance, Documentation & CI Gates
 - Bilingual documentation (`README.md` and `README.zh-CN.md`), architecture design (`docs/design.md`), API contract (`docs/api.md`), protocol spike report (`docs/protocol-spike.md`), and complete third-party dependency license inventory (`THIRD_PARTY_NOTICES.md`).
 - Hardened CI & local verification scripts: `scripts/check-licenses.sh` (D1 permissive license whitelist + `node_modules` `LICENSE` text inspection + `THIRD_PARTY_NOTICES.md` sync check), `scripts/check-hygiene.sh` (public repository hygiene & secret scan), and `scripts/smoke-e2e.sh` (end-to-end cold-start smoke test used in GitHub Actions multi-arch Docker CI).
+
+[Unreleased]: https://github.com/CosmoGao/115deck/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/CosmoGao/115deck/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/CosmoGao/115deck/releases/tag/v0.1.0

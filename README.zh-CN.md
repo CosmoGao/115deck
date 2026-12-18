@@ -37,7 +37,7 @@
   - 支持飞书自定义机器人（v2 HMAC-SHA256 加签）与通用 Webhook（`X-115Deck-Signature` / `X-115Deck-Timestamp`），覆盖凭据过期、风控熔断、同步失败与冲突摘要告警。
   - 提供 `/api/v1/events` SSE 实时进度推送，以及严格脱敏的 `/api/v1/diagnostics/export` 诊断快照导出（彻底剔除令牌、Cookie、`AppID`、Webhook 密钥与宿主机路径）。
 
-### v0.2（盘库与治理 / `main` 已落地，待正式发版）
+### v0.2.0（盘库与治理）已发布能力
 - **零下载流量云端元数据快照（`remote_tree_cache`）**：
   - 双策略采集引擎（`mode: auto | export_dir | paged_bfs`），全部请求严格经 `internal/risk` 守卫：默认走低风控持久化队列分页 BFS（`page_size=1000`，客户端上限 `<= 1150`），实现**云端零写入、零删除**并一次获取完整 `sha1`/`size`/`updated_at` 元数据；支持 Cookie 通道 `DirTreeExporter` 能力探测与透明回退（`strategy_used = export_dir_fallback_bfs`）。
   - 基于独立 `tree_snapshot_queue` 表实现 O(1) 持久化断点续扫，支持取消、风控熔断暂停、容器重启自愈与零重复续扫，并通过 SSE 节流推送实时进度（`insights.snapshot_progress` / `insights.snapshot_updated`）。
@@ -284,7 +284,7 @@ bash scripts/smoke-e2e.sh \
 - [REST API 与 SSE 契约](docs/api.md) — 完整 `/api/v1` 接口（含 `/api/v1/modules/insights/*`）、错误码边界与 SSE 事件流定义。
 - [现网协议 Spike 核验报告（v0.1）](docs/protocol-spike.md) — 115 OpenAPI 与独立端 Cookie 协议细节与选型结论。
 - [目录树快照协议 Spike 核验报告（v0.2）](docs/protocol-spike-v0.2.md) — `ListDir` 单页上限（`<= 1150`）、原生 `export_dir` 限制与双策略回退决策。
-- [变更日志](CHANGELOG.md) — `v0.1.0` 正式记录与 `Unreleased`（v0.2）变更汇总。
+- [变更日志](CHANGELOG.md) — `v0.1.0`、`v0.2.0` 正式发布记录与后续变更汇总。
 - [第三方开源许可清单](THIRD_PARTY_NOTICES.md) — 基于 `go.mod` 与 `web/package-lock.json` 的全量依赖 SPDX 清单（v0.2 零新增依赖）。
 - [Agent 与贡献者维护约定](AGENTS.md) — 仓库索引、安全红线与 Frontend Standard 约束。
 

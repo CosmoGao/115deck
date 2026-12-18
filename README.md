@@ -37,7 +37,7 @@
   - Feishu custom bot (v2 HMAC-SHA256 signing) and generic Webhook (`X-115Deck-Signature` / `X-115Deck-Timestamp`) alerts for auth expiry, risk circuit trips, sync failures, and conflicts.
   - Live SSE telemetry (`/api/v1/events`) and strictly sanitized diagnostic snapshot export (`/api/v1/diagnostics/export`, stripping tokens, cookies, `AppID`, webhook secrets, and host paths).
 
-### Implemented on `main` for v0.2 — Library Governance (`Insights`, Unreleased)
+### Available in v0.2.0 — Library Governance (`Insights`)
 - **Zero-Download Cloud Metadata Snapshots (`remote_tree_cache`)**:
   - Dual-strategy snapshot engine (`mode: auto | export_dir | paged_bfs`) guarded by `internal/risk`: defaults to low-risk persisted-queue paged BFS (`page_size=1000`, capped at `<= 1150`) with **zero cloud writes/deletes** and complete `sha1`/`size`/`updated_at` metadata; supports optional `DirTreeExporter` capability probing on Cookie channels with transparent fallback (`strategy_used = export_dir_fallback_bfs`).
   - O(1) persistent resume queue (`tree_snapshot_queue`) supporting cancel, risk-circuit pause, restart recovery, and zero-duplicate checkpoint resume, with throttled SSE progress (`insights.snapshot_progress` / `insights.snapshot_updated`).
@@ -284,7 +284,7 @@ bash scripts/smoke-e2e.sh \
 - [REST API & SSE Contract (ZH)](docs/api.md) — Complete `/api/v1` endpoints (including `/api/v1/modules/insights/*`), error semantics, and SSE event schemas.
 - [Protocol Spike Report — v0.1 (ZH)](docs/protocol-spike.md) — 115 OpenAPI vs. independent Cookie protocol verification and dependency rationale.
 - [Protocol Spike Report — v0.2 Tree Snapshot (ZH)](docs/protocol-spike-v0.2.md) — `ListDir` pagination limits (`<= 1150`), native `export_dir` constraints, and dual-strategy fallback design.
-- [Changelog](CHANGELOG.md) — Release history (`v0.1.0` and `Unreleased` v0.2 changes).
+- [Changelog](CHANGELOG.md) — Release history (`v0.1.0`, `v0.2.0`, and upcoming changes).
 - [Third-Party Notices](THIRD_PARTY_NOTICES.md) — Full direct and transitive dependency license inventory (zero added dependencies in v0.2).
 - [Agent & Contributor Guidelines (ZH)](AGENTS.md) — Repository index, engineering guardrails, and Frontend Standard rules.
 
