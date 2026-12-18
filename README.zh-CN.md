@@ -56,13 +56,15 @@
 - **WebUI「盘库与治理（Insights）」全功能页面**：
   - 通过 `/api/v1/capabilities` 动态发现，新增一级导航 `/insights`（快照 / 离线比对 / 命名体检 / 查重空间 / 定时巡检 5 大子视图）、总览盘库摘要卡与设置页巡检通知开关；v0.2 全程**零新增 Go/npm 依赖**，严格通过 `Frontend Standard v1.0.0` 静态与多视口浅深主题验收。
 
-### v0.3 双向与开放（尚未发布）
+### v0.3.0 双向与开放
 
-- **校验补全下载**。在 `/tasks` 选择单文件、远端目录，或从盘库比对结果导入「云端独有」项。队列默认并发 1、大文件优先，支持限速、暂停、断点续传与逐文件 SHA-1 复核。
+- **校验补全下载**。在 `/tasks` 选择单文件、远端目录，或从盘库比对结果导入「云端独有」项。队列默认并发 1、大文件优先，支持限速、暂停、断点续传与逐文件 SHA-1 复核。写入同一目标的任务各自保存断点，避免改写已通过校验的文件。
 - **离线下载编排**。在 `/tasks?tab=offline` 选择账号与云端目录，逐行粘贴链接，提交后查看配额和远端进度。清理本地历史不会取消云端任务或删除文件。
-- **自动化接入**。在 `/settings?tab=api-keys` 创建分级 API Key。CLI 和 MCP 复用同一个 `115deck` 程序，通过 HTTP 连接运行中的服务。
+- **自动化接入**。在 `/settings?tab=api-keys` 创建分级 API Key。CLI 和 MCP 复用同一个 `115deck` 程序，通过 HTTP 连接运行中的服务。两种 MCP 传输均按来源列出[创建下载任务的必填参数](docs/api.md#创建下载任务的参数)。
 
-下方 `latest` 用于已发布版本。体验本节能力时，先在仓库根目录执行 `docker build --build-arg VERSION=dev -t 115deck:dev .`，再将 Compose 的 `image` 改为 `115deck:dev`。已有数据请先按下文升级指南冷备份。
+两份 Compose 模板默认使用 `latest`，随正式版本更新。部署 v0.3.0 时，将 `image` 设为 `ghcr.io/cosmogao/115deck:v0.3.0`，或使用 [GitHub Releases](https://github.com/CosmoGao/115deck/releases) 中对应的多架构镜像摘要固定版本。**升级前请先停服并[冷备份整个 `/data` 目录](#升级)。** 本地下载默认关闭，启用时需单独挂载可写卷。
+
+v0.3.0 的传输测试使用模拟上游，尚未验证真实 115 账号传输。
 
 ---
 
@@ -80,7 +82,7 @@ chown -R 10001:10001 ./data
 ```yaml
 services:
   115deck:
-    image: ghcr.io/cosmogao/115deck:latest
+    image: ghcr.io/cosmogao/115deck:v0.3.0
     container_name: 115deck
     restart: unless-stopped
     stop_grace_period: 20s
@@ -107,7 +109,7 @@ services:
       start_period: 10s
 ```
 
-3. 启动服务（若需从本地源码构建，可取消注释 `compose.yaml` 中的 `build: .`）：
+3. 启动容器并检查运行状态。
 
 ```bash
 docker compose up -d
@@ -200,8 +202,8 @@ chown -R 10001:10001 /share/Container/115deck/data
 
 ## 校验补全下载与离线任务快速上手
 
-1. **按需开启本地落盘**。先创建空目录 `./downloads` 并给运行用户（默认 `10001:10001`）读写权限。在标准或 [QNAP 模板](deploy/qnap-portainer-compose.yaml) 中同时取消 `DECK_DOWNLOAD_DIR: "/downloads"` 与 `:/downloads:rw` 卷的注释。始终保持 `/sources/*:ro`。宿主机和容器内都禁止与 `/data`、`/sources` 或任何同步源重叠、互相嵌套或通过别名指向同一目录。容器无法识别宿主机把同一目录重复绑定到两个不同位置的所有情况。
-2. 执行 `docker compose config -q && docker compose up -d`。在「下载与离线」确认卷已启用且隔离。目标子目录只填相对路径，禁止绝对路径、`..` 与逃逸符号链接。未配置时创建任务返回 `409 download_dir_not_configured`，隔离违规返回 `400 path_isolation_violation`。
+1. **按需开启本地落盘**。先在宿主机创建空目录（标准模板使用 `./downloads`），并给运行用户（默认 `10001:10001`）读写权限。在标准或 [QNAP 模板](deploy/qnap-portainer-compose.yaml) 中同时取消 `DECK_DOWNLOAD_DIR: "/downloads"` 与 `:/downloads:rw` 卷的注释。始终保持 `/sources/*:ro`。在宿主机和容器内分别确认下载目录与 `/data`、`/sources` 及所有同步源均无重叠、嵌套或别名指向同一目录的情况。
+2. 执行 `docker compose config -q && docker compose up -d`。在「下载与离线」确认卷已启用且隔离。漏挂独立卷时下载保持关闭，创建任务返回 `409 download_dir_unavailable`。未设置 `DECK_DOWNLOAD_DIR` 时返回 `409 download_dir_not_configured`。目标子目录只填相对路径，绝对路径、`..` 与逃逸符号链接会触发 `400 path_isolation_violation`。
 3. 先用一个文件验证。下载通过 HTTP Range 从 `.115deck.part` 续传，只有完整文件的 SHA-1 与任务或上游提供的预期值一致时才原子提交。无法取得有效摘要时，文件项在请求 CDN 前以 `checksum_unavailable` 失败，保留已有断点。可等上游提供摘要后恢复任务，或带可信的 `--expected-sha1` 新建单文件任务。摘要不匹配时报告 `checksum_mismatch` 并清理损坏断点，重试从零开始。同名异哈希默认跳过并记录冲突，可改为带后缀保留副本。重启后可恢复中断任务。订阅 `download_task` 和 `offline_task` 可接收脱敏通知。
 4. 只使用云端离线下载时无需启用本地卷。一次最多提交 50 条 `magnet:`、`ed2k://`、`http(s)://`、`ftp://` 或 `thunder://` 链接。服务仅在有活跃任务时低频查询远端进度，也可手动同步。
 
@@ -253,7 +255,7 @@ Streamable HTTP 客户端可直接配置下列地址与请求头。跨主机请�
 
 ---
 
-## v0.1 / v0.2 → v0.3 停服冷备份升级与回退
+## v0.1 / v0.2 → v0.3.0 停服冷备份升级与回退
 
 启动时按序执行缺失的 `001_init.sql`、`002_insights.sql`、`003_v03_tasks.sql`，迁移至 schema 3。保留管理员、账号、加密凭据、同步任务、本地索引、远端缓存、通知和设置，以及 v0.2 快照、比对、命名体检和巡检记录。数据库仅支持前向迁移。
 
@@ -361,7 +363,7 @@ done
 - [REST API、MCP 与 SSE 契约](docs/api.md) — 完整 `/api/v1` 接口（含 `/api/v1/modules/insights/*`）、错误码边界与 SSE 事件流定义。
 - [现网协议 Spike 核验报告（v0.1）](docs/protocol-spike.md) — 115 OpenAPI 与独立端 Cookie 协议细节与选型结论。
 - [目录树快照协议 Spike 核验报告（v0.2）](docs/protocol-spike-v0.2.md) — `ListDir` 单页上限（`<= 1150`）、原生 `export_dir` 限制与双策略回退决策。
-- [变更日志](CHANGELOG.md) — `v0.1.0`、`v0.2.0` 正式发布记录与后续变更汇总。
+- [变更日志](CHANGELOG.md) — `v0.3.0` 及历次版本的发布说明。
 - [第三方开源许可清单](THIRD_PARTY_NOTICES.md) — 基于 `go.mod` 与 `web/package-lock.json` 的全量依赖 SPDX 清单（v0.3 零新增依赖）。
 - [Agent 与贡献者维护约定](AGENTS.md) — 仓库索引、安全红线与 Frontend Standard 约束。
 

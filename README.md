@@ -56,13 +56,15 @@
 - **WebUI `Insights` (`/insights`)**:
   - Dynamically discovered via `/api/v1/capabilities`, adding a top-level **Insights** section (Snapshots / Offline Compare / Naming Audit / Deduplication & Storage / Scheduled Patrols), a Dashboard governance summary card, and Settings patrol alert toggles — built with zero new Go or npm dependencies and 100% compliant with `Frontend Standard v1.0.0`.
 
-### v0.3 downloads and automation (unreleased)
+### v0.3.0 — Downloads and automation
 
-- **Verified downloads**. Start a file or directory download from `/tasks`, or import cloud-only entries from an Insights comparison. The queue prioritizes large files, defaults to one worker and supports throttling, pause, resume and per-file SHA-1 verification.
+- **Verified downloads**. Start a file or directory download from `/tasks`, or import cloud-only entries from an Insights comparison. The queue prioritizes large files, defaults to one worker and supports throttling, pause, resume and per-file SHA-1 verification. Downloads to the same destination use separate checkpoints to protect verified files.
 - **Offline jobs**. Open `/tasks?tab=offline`, choose an account and cloud folder, then submit one link per line. Track quota and remote progress. Clearing local history leaves remote jobs and files intact.
-- **Automation**. Create a scoped key at `/settings?tab=api-keys`. The CLI and MCP bridge use the same `115deck` binary and connect to the running service over HTTP.
+- **Automation**. Create a scoped key at `/settings?tab=api-keys`. The CLI and MCP bridge use the same `115deck` binary and connect to the running service over HTTP. Both MCP transports list the [required download arguments](docs/api.md#创建下载任务的参数) for each source type.
 
-The `latest` image below tracks published releases. To try these features from source, run `docker build --build-arg VERSION=dev -t 115deck:dev .` in the repository root and set the Compose `image` to `115deck:dev`. Back up any existing installation offline before upgrading.
+The Compose templates default to `latest`, which tracks published releases. For v0.3.0, set `image` to `ghcr.io/cosmogao/115deck:v0.3.0` or pin the multi-architecture image digest from [GitHub Releases](https://github.com/CosmoGao/115deck/releases). **Before upgrading, stop 115Deck and [back up all of `/data`](#upgrade).** Local downloads stay off until you configure a separate writable volume.
+
+The v0.3.0 transfer tests used a simulated upstream. Transfers with a live 115 account remain unverified.
 
 ---
 
@@ -80,7 +82,7 @@ chown -R 10001:10001 ./data
 ```yaml
 services:
   115deck:
-    image: ghcr.io/cosmogao/115deck:latest
+    image: ghcr.io/cosmogao/115deck:v0.3.0
     container_name: 115deck
     restart: unless-stopped
     stop_grace_period: 20s
@@ -107,7 +109,7 @@ services:
       start_period: 10s
 ```
 
-3. Start the container (or uncomment `build: .` to build locally):
+3. Start the container and check its status.
 
 ```bash
 docker compose up -d
@@ -200,8 +202,8 @@ After logging in to the WebUI, open **Connections (连接与凭证)** and click 
 
 ## Getting started with downloads and offline jobs
 
-1. **Opt in to local writes**. Create an empty `./downloads` directory writable by the container user (default `10001:10001`). Uncomment both `DECK_DOWNLOAD_DIR: "/downloads"` and the `:/downloads:rw` volume in the standard or [QNAP template](deploy/qnap-portainer-compose.yaml). Keep every `/sources/*:ro` mount read-only. On both host and container, keep downloads separate from `/data`, `/sources` and all sync roots. Avoid nested directories and aliases. The container cannot reliably detect two bind mounts backed by the same host directory.
-2. Run `docker compose config -q && docker compose up -d`. Check that Tasks reports storage enabled and isolated. Use only relative destination subdirectories. Absolute paths, `..` and symlink escapes are rejected. Creation returns `409 download_dir_not_configured` when disabled and `400 path_isolation_violation` on isolation failures.
+1. **Opt in to local writes**. Create an empty directory on the host (`./downloads` in the standard template) writable by the container user (default `10001:10001`). Uncomment both `DECK_DOWNLOAD_DIR: "/downloads"` and the `:/downloads:rw` volume in the standard or [QNAP template](deploy/qnap-portainer-compose.yaml). Keep every `/sources/*:ro` mount read-only. Check both host and container paths for overlaps, nesting or aliases with `/data`, `/sources` and all sync roots.
+2. Run `docker compose config -q && docker compose up -d`. Check that Tasks reports storage enabled and isolated. A missing dedicated mount keeps downloads disabled (`409 download_dir_unavailable`). Leaving `DECK_DOWNLOAD_DIR` unset returns `409 download_dir_not_configured` on task creation. Use relative destination subdirectories only. Absolute paths, `..` and symlink escapes return `400 path_isolation_violation`.
 3. Try one file first. Downloads resume from the byte offset in `.115deck.part` via HTTP Range. The worker commits a file only when its full SHA-1 matches the expected digest from the task or provider. With no usable digest, the item fails with `checksum_unavailable` before the CDN request and keeps any existing partial file. Retry when the provider supplies the digest or create a new single-file task with a trusted `--expected-sha1`. A mismatch (`checksum_mismatch`) discards the damaged partial file so a retry starts from zero. Conflicting files are skipped and recorded by default, with an option to keep a suffixed copy. Resume interrupted jobs after restart. Subscribe to `download_task` and `offline_task` for redacted notifications.
 4. Cloud offline jobs work without the downloads volume. Submit up to 50 `magnet:`, `ed2k://`, `http(s)://`, `ftp://` or `thunder://` links at a time. The service polls only for active jobs. You can also refresh remote progress manually.
 
@@ -253,7 +255,7 @@ Both transports enforce the same policy. After `initialize`, check `tools/list`.
 
 ---
 
-## v0.1 / v0.2 → v0.3 offline backup, upgrade and rollback
+## v0.1 / v0.2 → v0.3.0 offline backup, upgrade and rollback
 
 At startup, missing migrations run in sequence from `001_init.sql` through `002_insights.sql` and `003_v03_tasks.sql` to schema 3. Admins, accounts, encrypted credentials, sync jobs, local indexes, remote cache, notifications and settings are retained, along with v0.2 snapshots, comparisons, naming audits and patrol history. Migrations are forward-only.
 
@@ -361,7 +363,7 @@ done
 - [REST API, MCP & SSE Contract (ZH)](docs/api.md) — Complete `/api/v1` endpoints (including `/api/v1/modules/insights/*`), error semantics, and SSE event schemas.
 - [Protocol Spike Report — v0.1 (ZH)](docs/protocol-spike.md) — 115 OpenAPI vs. independent Cookie protocol verification and dependency rationale.
 - [Protocol Spike Report — v0.2 Tree Snapshot (ZH)](docs/protocol-spike-v0.2.md) — `ListDir` pagination limits (`<= 1150`), native `export_dir` constraints, and dual-strategy fallback design.
-- [Changelog](CHANGELOG.md) — Release history (`v0.1.0`, `v0.2.0`, and upcoming changes).
+- [Changelog](CHANGELOG.md) — Release notes for `v0.3.0` and earlier versions.
 - [Third-Party Notices](THIRD_PARTY_NOTICES.md) — Full direct and transitive dependency license inventory (zero added dependencies in v0.3).
 - [Agent & Contributor Guidelines (ZH)](AGENTS.md) — Repository index, engineering guardrails, and Frontend Standard rules.
 
