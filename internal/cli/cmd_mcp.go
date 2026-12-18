@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 
@@ -40,11 +41,38 @@ func (r *runner) runMCP(ctx context.Context, args []string) error {
 		hc = &http.Client{Timeout: r.globals.Timeout}
 	}
 
+	stdin := r.io.Stdin
+	if ctx != nil && ctx.Done() != nil {
+		pr, pw := io.Pipe()
+		done := make(chan struct{})
+
+		// 当收到 SIGINT/SIGTERM 或调用方取消 ctx 时，主动关闭管道写端触发干净 io.EOF，
+		// 立即解除 StdioBridge 在 stdin.Read 上的阻塞，同时避免 stderr 打印多余错误日志。
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = pw.Close()
+			case <-done:
+			}
+		}()
+
+		go func(src io.Reader) {
+			_, copyErr := io.Copy(pw, src)
+			_ = pw.CloseWithError(copyErr)
+		}(stdin)
+
+		defer func() {
+			close(done)
+			_ = pr.Close()
+		}()
+		stdin = pr
+	}
+
 	bridge, err := mcp.NewStdioBridge(mcp.StdioBridgeConfig{
 		ServerURL:  baseURL,
 		APIKey:     apiKey,
 		HTTPClient: hc,
-		Stdin:      r.io.Stdin,
+		Stdin:      stdin,
 		Stdout:     r.io.Stdout,
 		Stderr:     r.io.Stderr,
 	})

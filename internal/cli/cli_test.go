@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/CosmoGao/115deck/internal/buildinfo"
 	"github.com/CosmoGao/115deck/internal/cli"
@@ -426,5 +428,51 @@ func TestOfflineSubmitURLFileParsing(t *testing.T) {
 		receivedURLs[1] != "https://files.example.com/a.iso" ||
 		!strings.HasPrefix(receivedURLs[2], "magnet:?xt=urn:btih:") {
 		t.Fatalf("unexpected URLs order/content: %v", receivedURLs)
+	}
+}
+
+func TestMCPCancelExitsCleanlyWithOpenStdin(t *testing.T) {
+	inR, inW := io.Pipe()
+	t.Cleanup(func() {
+		_ = inW.Close()
+		_ = inR.Close()
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var stdout, stderr bytes.Buffer
+	codeCh := make(chan int, 1)
+	go func() {
+		codeCh <- cli.Run(ctx, []string{
+			"mcp", "--transport", "stdio",
+			"--server", "http://127.0.0.1:8115",
+			"--api-key", "dk_live_cancel_open_stdin_test",
+		}, cli.IO{
+			Stdin:  inR,
+			Stdout: &stdout,
+			Stderr: &stderr,
+			Getenv: envLookup(nil),
+		})
+	}()
+
+	// 等待桥接器进入 stdin.Read 阻塞态，在 stdin 仍保持打开时取消 ctx（模拟 SIGINT/SIGTERM）。
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+
+	select {
+	case code := <-codeCh:
+		if code != cli.ExitOK {
+			t.Fatalf("expected ExitOK(0) on context cancel, got %d (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("115deck mcp hung after ctx cancel while stdin remained open")
+	}
+
+	if stdout.Len() != 0 {
+		t.Fatalf("expected empty stdout on idle cancel, got %q", stdout.String())
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("expected empty stderr on clean cancel, got %q", stderr.String())
 	}
 }

@@ -1,6 +1,7 @@
 package cli_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha1"
@@ -1181,6 +1182,64 @@ func TestCLIIntegrationAllGroupsAndPermissions(t *testing.T) {
 		}
 		if badResp.Error == nil || badResp.Error.Code != mcp.ErrCodeUnauthorized {
 			t.Fatalf("mcp(badKey) expected -32001 error, got %+v", badResp)
+		}
+
+		// 7d. 活跃会话收到至少一帧响应后，在 stdin 保持打开状态下取消 ctx，必须立刻静默正常退出（退出码 0、stderr 为空）。
+		inR, inW := io.Pipe()
+		outR, outW := io.Pipe()
+		t.Cleanup(func() {
+			_ = inW.Close()
+			_ = inR.Close()
+			_ = outR.Close()
+		})
+
+		ctxCancel, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var stderrCancel bytes.Buffer
+		doneCode := make(chan int, 1)
+		go func() {
+			defer func() { _ = outW.Close() }()
+			doneCode <- cli.Run(ctxCancel, []string{
+				"mcp", "--transport", "stdio", "--server", env.serverURL, "--api-key", env.readKey,
+			}, cli.IO{
+				Stdin:  inR,
+				Stdout: outW,
+				Stderr: &stderrCancel,
+				Getenv: envLookup(nil),
+			})
+		}()
+
+		if _, err := io.WriteString(inW, `{"jsonrpc":"2.0","id":77,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"cancel-test","version":"1.0"}}}`+"\n"); err != nil {
+			t.Fatalf("write initialize frame: %v", err)
+		}
+		outReader := bufio.NewReader(outR)
+		initLine, err := outReader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read initialize response: %v", err)
+		}
+		var initResp mcp.Response
+		if err := json.Unmarshal([]byte(strings.TrimSpace(initLine)), &initResp); err != nil || initResp.Error != nil {
+			t.Fatalf("unexpected initialize response before cancel: err=%v resp=%+v line=%q", err, initResp, initLine)
+		}
+
+		// 此时 inW 仍保持打开，触发取消。
+		cancel()
+
+		select {
+		case exitCode := <-doneCode:
+			if exitCode != cli.ExitOK {
+				t.Fatalf("mcp active session cancel expected ExitOK(0), got %d stderr=%q", exitCode, stderrCancel.String())
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("mcp active session hung after ctx cancel while stdin remained open")
+		}
+		if stderrCancel.Len() != 0 {
+			t.Fatalf("expected empty stderr after clean cancel, got %q", stderrCancel.String())
+		}
+		extra, _ := io.ReadAll(outReader)
+		if len(bytes.TrimSpace(extra)) != 0 {
+			t.Fatalf("expected no trailing stdout bytes after clean cancel, got %q", string(extra))
 		}
 	})
 }
