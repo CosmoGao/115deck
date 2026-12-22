@@ -44,6 +44,7 @@ type APIError struct {
 	Code       string
 	Message    string
 	Details    []string
+	fileOps    bool
 }
 
 func (e *APIError) Error() string {
@@ -72,7 +73,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	}
 	san := cfg.Sanitize
 	if san == nil {
-		san = func(s string) string { return s }
+		san = func(s string) string { return redactKey(s, strings.TrimSpace(cfg.APIKey)) }
 	}
 	sanRemote := cfg.SanitizeRemote
 	if sanRemote == nil {
@@ -169,19 +170,29 @@ func (c *Client) DoJSONWithAllowedStatuses(
 			}
 		}
 	}
+	fileOps := strings.HasPrefix(path, fileOpsPlansPath) ||
+		strings.HasPrefix(path, "/api/v1/accounts/") && strings.Contains(path, "/files/")
 	if !allowed {
-		return resp.StatusCode, c.parseAPIError(resp.StatusCode, rawResp)
+		apiErr := c.parseAPIError(resp.StatusCode, rawResp)
+		apiErr.fileOps = fileOps
+		return resp.StatusCode, apiErr
 	}
 
 	if dst != nil && len(bytes.TrimSpace(rawResp)) > 0 {
 		// 在表格截断和结构化输出之前统一处理回显的密钥，普通响应直接解码。
-		if bytes.IndexByte(rawResp, '\\') >= 0 || bytes.Contains(rawResp, []byte("dk_live_")) ||
+		if fileOps || bytes.IndexByte(rawResp, '\\') >= 0 || bytes.Contains(rawResp, []byte("dk_live_")) ||
 			(c.apiKey != "" && bytes.Contains(rawResp, []byte(c.apiKey))) {
 			value, err := decodeResponse(rawResp)
 			if err != nil {
 				return resp.StatusCode, err
 			}
-			rawResp, err = json.Marshal(redactResponse(value, c.apiKey))
+			if fileOps {
+				// 文件名、恢复说明和逐项失败原因也可能回显凭据。仅脱敏字符串，保留路径和确认摘要。
+				value = mapResponseStrings(value, c.sanitize)
+			} else {
+				value = redactResponse(value, c.apiKey)
+			}
+			rawResp, err = json.Marshal(value)
 			if err != nil {
 				return resp.StatusCode, err
 			}
@@ -216,24 +227,28 @@ func redactKey(s, key string) string {
 
 // redactResponse 只在解码后的字符串上替换密钥，避免转义绕过及破坏 JSON 语法。
 func redactResponse(value any, key string) any {
+	return mapResponseStrings(value, func(s string) string { return redactKey(s, key) })
+}
+
+func mapResponseStrings(value any, sanitize func(string) string) any {
 	switch v := value.(type) {
 	case string:
-		return redactKey(v, key)
+		return sanitize(v)
 	case []any:
 		for i, item := range v {
-			v[i] = redactResponse(item, key)
+			v[i] = mapResponseStrings(item, sanitize)
 		}
 	case map[string]any:
 		safe := make(map[string]any, len(v))
 		for name, item := range v {
-			safe[redactKey(name, key)] = redactResponse(item, key)
+			safe[sanitize(name)] = mapResponseStrings(item, sanitize)
 		}
 		return safe
 	}
 	return value
 }
 
-func (c *Client) parseAPIError(status int, body []byte) error {
+func (c *Client) parseAPIError(status int, body []byte) *APIError {
 	var envelope struct {
 		Error struct {
 			Code    string `json:"code"`
@@ -252,7 +267,7 @@ func (c *Client) parseAPIError(status int, body []byte) error {
 		}
 		return &APIError{
 			StatusCode: status,
-			Code:       c.sanitize(envelope.Error.Code),
+			Code:       c.sanitizeRemote(envelope.Error.Code),
 			Message:    c.sanitizeRemote(envelope.Error.Message),
 			Details:    details,
 		}
