@@ -26,7 +26,8 @@ func newGrantService(t *testing.T) *Service {
 func TestFileOpsScopeMatrix(t *testing.T) {
 	svc := newGrantService(t)
 	ctx := t.Context()
-	grant := &FileOpsGrant{AccountID: "demo", AllowedRootCIDs: []string{"10"}}
+	// 同时验证根目录和 uint64 最大值在签发与读回时均保持原值。
+	grant := &FileOpsGrant{AccountID: "demo", AllowedRootCIDs: []string{"0", "10", "18446744073709551615"}}
 	for _, tc := range []struct {
 		scope   Scope
 		grant   *FileOpsGrant
@@ -108,9 +109,9 @@ func TestFileOpsGrantInputAndRollback(t *testing.T) {
 		}
 	}
 	input := CreateAPIKeyInput{Name: "demo", Scopes: []Scope{ScopeCloudRecycle}, FileOpsGrant: valid}
-	for _, bad := range []string{"", " ", " 1", "1\t", "-1", "+1", "1.2", "1x", "１２", "*"} {
+	for _, bad := range []string{"", " ", " 1", "1\t", "-1", "+1", "1.2", "1x", "１２", "*", "00", "012", "18446744073709551616"} {
 		input.FileOpsGrant.AllowedRootCIDs = []string{"12", bad}
-		if _, _, err := svc.CreateAPIKey(ctx, input); !errors.Is(err, ErrInvalidInput) {
+		if _, raw, err := svc.CreateAPIKey(ctx, input); !errors.Is(err, ErrInvalidInput) || raw != "" {
 			t.Errorf("非法目录 %q，错误 %v", bad, err)
 		}
 	}
@@ -218,6 +219,9 @@ func TestFileOpsGrantCorruption(t *testing.T) {
 		"null":            `UPDATE api_key_fileops_grants SET allowed_root_cids_json='null'`,
 		"broken json":     `UPDATE api_key_fileops_grants SET allowed_root_cids_json='['`,
 		"invalid CID":     `UPDATE api_key_fileops_grants SET allowed_root_cids_json='["12","-1"]'`,
+		"padded root":     `UPDATE api_key_fileops_grants SET allowed_root_cids_json='["00"]'`,
+		"leading zero":    `UPDATE api_key_fileops_grants SET allowed_root_cids_json='["12","012"]'`,
+		"CID overflow":    `UPDATE api_key_fileops_grants SET allowed_root_cids_json='["12","18446744073709551616"]'`,
 		"wrong type":      `UPDATE api_key_fileops_grants SET allowed_root_cids_json='[12]'`,
 		"wrong actions":   `UPDATE api_key_fileops_grants SET allowed_actions_json='["recycle","revert"]'`,
 		"extra scope":     `UPDATE api_keys SET scopes_json='["cloud_organize","cloud_recycle"]'`,

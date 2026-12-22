@@ -86,7 +86,7 @@ func normalizeFileOpsGrant(in *FileOpsGrant, actions []string) (*FileOpsGrant, e
 	slices.Sort(grant.AllowedRootCIDs)
 	grant.AllowedRootCIDs = slices.Compact(grant.AllowedRootCIDs)
 	if !grant.valid() {
-		return nil, fmt.Errorf("%w: fileops_grant requires an account and 1 to %d distinct numeric root CIDs", ErrInvalidInput, MaxFileOpsRootCIDs)
+		return nil, fmt.Errorf("%w: fileops_grant requires an account and 1 to %d distinct root CIDs (decimal uint64 without leading zeros)", ErrInvalidInput, MaxFileOpsRootCIDs)
 	}
 	return grant, nil
 }

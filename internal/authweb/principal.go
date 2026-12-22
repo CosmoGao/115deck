@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -48,7 +49,11 @@ func (g *FileOpsGrant) valid() bool {
 		return false
 	}
 	for _, cid := range g.AllowedRootCIDs {
-		if cid == "" || strings.Trim(cid, "0123456789") != "" {
+		// 与双通道协议一致，根目录为单个 0，其余 CID 为无前导零的十进制 uint64。
+		if len(cid) > 1 && cid[0] == '0' {
+			return false
+		}
+		if _, err := strconv.ParseUint(cid, 10, 64); err != nil {
 			return false
 		}
 	}
