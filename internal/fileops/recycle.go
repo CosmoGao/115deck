@@ -83,6 +83,11 @@ func (r remote) snapshotBin(ctx context.Context, i *Item) (binSnapshot, error) {
 	}
 }
 
+// 仅在确定本次移入未执行时调用。随明细状态一起落盘，用户重试时重新走全部写前检查。
+func (i *Item) resetRecycleRequest() {
+	i.StepState, i.checkpoint, i.RecoveryHint = "pending", nil, nil
+}
+
 func (x *execution) recycle(ctx context.Context, i *Item) error {
 	switch i.StepState {
 	case "recycle_requested", "recycled_pending_verification":
@@ -130,12 +135,17 @@ func (x *execution) recycle(ctx context.Context, i *Item) error {
 	}
 	// 提交断点期间也可能收到取消或策略变更，发请求前最后复查。
 	if err = x.guard(ctx, "recycle"); err != nil {
-		i.StepState, i.checkpoint, i.RecoveryHint = "pending", nil, nil
+		i.resetRecycleRequest()
 		return err
 	}
 	res, err := x.pin.Recycle(ctx, i.FileID, i.BeforeParentCID)
 	if err != nil {
-		if ctx.Err() != nil || isRisk(err) || provider.IsAuthExpired(err) || errors.Is(err, provider.ErrRecycleWarning) {
+		if ctx.Err() != nil || errors.Is(err, provider.ErrRecycleWarning) {
+			return err
+		}
+		// 只判断移入请求本身的拦截或明确拒绝。之后读回核验时遇到相同错误仍须保留断点。
+		if isRisk(err) || provider.IsAuthExpired(err) || errors.Is(err, provider.ErrChannelNotConfigured) || provider.IsUnsupportedCapability(err) {
+			i.resetRecycleRequest()
 			return err
 		}
 		return x.verifyReceipt(ctx, i)

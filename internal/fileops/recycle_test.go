@@ -102,6 +102,70 @@ func TestRecycleUnconfirmedResponseNeverResent(t *testing.T) {
 	f.checkWrites("recycle:21")
 }
 
+func TestRecycleRetryRechecksGates(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want ErrorCode
+	}{
+		{"source", &provider.APIError{HTTPStatus: 405}, ErrSourceChanged},
+		{"parent", &provider.APIError{Code: 911}, ErrAncestors},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setup(t)
+			f.fault = func(string) error { return tc.err }
+			p := f.execute(f.preview(recycle("21")))
+			i := p.Items[0]
+			if p.Status != "paused_risk" || i.StepState != "pending" || i.checkpoint != nil || i.RecoveryHint != nil {
+				t.Fatal(p.Status, i)
+			}
+			f.guard.ResumeAccount("demo")
+			f.fault = nil
+			f.policy.AllowRecycle = false
+			f.update()
+			_, err := f.RetryFailed(t.Context(), admin, p.ID, RetryRequest{})
+			want(t, err, ErrRecycleDenied)
+			f.policy.AllowRecycle = true
+			f.update()
+			f.locked = true
+			p = f.retry(p)
+			if p.Items[0].ReasonCode != string(ErrPasswordLocked) {
+				t.Fatal(p.Items[0])
+			}
+			f.locked = false
+			f.mutate = func(v *provider.FileInfo) {
+				if tc.name == "source" && v.FileID == "21" {
+					v.Size++
+				}
+				if tc.name == "parent" && v.FileID == "11" {
+					v.Ancestors = nil
+				}
+			}
+			p = f.retry(p)
+			if p.Items[0].Status != "skipped" || p.Items[0].ReasonCode != string(tc.want) {
+				t.Fatal(p.Items[0])
+			}
+			f.checkWrites("recycle:21")
+		})
+	}
+}
+
+func TestRecycleAuthExpiredDuringVerification(t *testing.T) {
+	f := setup(t)
+	f.afterRecycle = func() { f.probeErr = provider.ErrAuthExpired }
+	p := f.execute(f.preview(recycle("21")))
+	i := p.Items[0]
+	if i.Status != "failed" || i.StepState != "recycled_pending_verification" || i.checkpoint == nil {
+		t.Fatal(i)
+	}
+	f.probeErr = nil
+	p = f.retry(p)
+	if p.SucceededCount != 1 || p.Items[0].RecycleItemID != "721" {
+		t.Fatal(p.Items[0])
+	}
+	f.checkWrites("recycle:21")
+}
+
 func TestRecycleParentChainLostAfterPreview(t *testing.T) {
 	f := setup(t)
 	p := f.preview(recycle("21"))
