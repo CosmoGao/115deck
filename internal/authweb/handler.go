@@ -3,8 +3,8 @@ package authweb
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -75,9 +75,14 @@ func (s *Service) RequireAdminSession(next http.Handler) http.Handler {
 	return RequireAdminSession(next)
 }
 
-// RequireScope 强制要求当前主体具备指定最小权限（read/operate）；不足返回 403 insufficient_scope。
+// RequireScope 强制要求当前主体具备指定最小权限。
 func (s *Service) RequireScope(scope Scope) func(http.Handler) http.Handler {
 	return RequireScope(scope)
+}
+
+// RequireAnyScope 要求当前主体至少具备一个指定权限。
+func (s *Service) RequireAnyScope(scopes ...Scope) func(http.Handler) http.Handler {
+	return RequireAnyScope(scopes...)
 }
 
 // MethodMiddleware 按 HTTP 方法分发权限中间件：GET/HEAD 走 readMW，其余方法走 writeMW。
@@ -113,6 +118,13 @@ func RequireAdminSession(next http.Handler) http.Handler {
 
 // RequireScope 强制要求当前主体具备指定最小权限；未鉴权返 401，不足返 403 insufficient_scope。
 func RequireScope(scope Scope) func(http.Handler) http.Handler {
+	return RequireAnyScope(scope)
+}
+
+// RequireAnyScope 仅检查入口权限，服务层仍须逐项核验动作、账号与目录。
+func RequireAnyScope(scopes ...Scope) func(http.Handler) http.Handler {
+	required := slices.Clone(scopes)
+	message := "insufficient scope: requires " + formatScopeList(required, " or ")
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			principal, ok := PrincipalFromContext(r.Context())
@@ -120,8 +132,8 @@ func RequireScope(scope Scope) func(http.Handler) http.Handler {
 				writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
 				return
 			}
-			if !principal.HasScope(scope) {
-				writeError(w, http.StatusForbidden, "insufficient_scope", fmt.Sprintf("insufficient scope: requires %s", scope))
+			if !principal.HasAnyScope(required...) {
+				writeError(w, http.StatusForbidden, "insufficient_scope", message)
 				return
 			}
 			next.ServeHTTP(w, r)

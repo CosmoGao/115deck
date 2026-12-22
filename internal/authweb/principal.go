@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -15,29 +17,65 @@ const (
 	AuthKindAPIKey  AuthKind = "api_key"
 )
 
-// Scope 标识分级最小权限范围：仅允许 read（默认）与 operate 两级，严禁宽泛或越权 Scope。
+// Scope 标识最小权限范围。除默认 read 外，其余权限均需独立授予。
 type Scope string
 
 const (
-	ScopeRead    Scope = "read"
-	ScopeOperate Scope = "operate"
+	ScopeRead          Scope = "read"
+	ScopeOperate       Scope = "operate"
+	ScopeCloudOrganize Scope = "cloud_organize"
+	ScopeCloudRecycle  Scope = "cloud_recycle"
+
+	MaxFileOpsRootCIDs = 50
 )
 
 var (
+	scopeOrder        = [...]Scope{ScopeRead, ScopeOperate, ScopeCloudOrganize, ScopeCloudRecycle}
 	ErrInvalidScope   = errors.New("invalid api key scope")
 	ErrAPIKeyNotFound = errors.New("api key not found")
 )
 
 type principalCtxKey struct{}
 
+// FileOpsGrant 限定密钥可操作的单一账号和目录子树，实际权限还需与账号策略取交集。
+type FileOpsGrant struct {
+	AccountID       string   `json:"account_id"`
+	AllowedRootCIDs []string `json:"allowed_root_cids"`
+}
+
+func (g *FileOpsGrant) valid() bool {
+	if g == nil || g.AccountID == "" || strings.TrimSpace(g.AccountID) != g.AccountID ||
+		len(g.AllowedRootCIDs) == 0 || len(g.AllowedRootCIDs) > MaxFileOpsRootCIDs {
+		return false
+	}
+	for _, cid := range g.AllowedRootCIDs {
+		// 与双通道协议一致，根目录为单个 0，其余 CID 为无前导零的十进制 uint64。
+		if len(cid) > 1 && cid[0] == '0' {
+			return false
+		}
+		if _, err := strconv.ParseUint(cid, 10, 64); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (g *FileOpsGrant) clone() *FileOpsGrant {
+	if g == nil {
+		return nil
+	}
+	return &FileOpsGrant{AccountID: g.AccountID, AllowedRootCIDs: slices.Clone(g.AllowedRootCIDs)}
+}
+
 // Principal 表示已通过鉴权的请求主体（管理员 Session 或分级 API Key）。
 type Principal struct {
-	Kind       AuthKind `json:"kind"`
-	User       *User    `json:"user,omitempty"`
-	APIKeyID   string   `json:"api_key_id,omitempty"`
-	APIKeyName string   `json:"api_key_name,omitempty"`
-	KeyPrefix  string   `json:"key_prefix,omitempty"`
-	Scopes     []Scope  `json:"scopes"`
+	Kind         AuthKind      `json:"kind"`
+	User         *User         `json:"user,omitempty"`
+	APIKeyID     string        `json:"api_key_id,omitempty"`
+	APIKeyName   string        `json:"api_key_name,omitempty"`
+	KeyPrefix    string        `json:"key_prefix,omitempty"`
+	Scopes       []Scope       `json:"scopes"`
+	FileOpsGrant *FileOpsGrant `json:"fileops_grant,omitempty"`
 }
 
 // SessionPrincipal 构造管理员 Session 对应的认证主体。
@@ -56,55 +94,50 @@ func (p Principal) IsAdminSession() bool {
 }
 
 // HasScope 判断当前主体是否拥有指定最小权限范围。
-// Admin Session 拥有 read 与 operate；API Key 严格按自身 Scopes 判定；非法 Scope 一律返回 false。
+// 管理员拥有全部合法权限。密钥只认显式权限，云端写还要求有效绑定。
 func (p Principal) HasScope(target Scope) bool {
-	if target != ScopeRead && target != ScopeOperate {
+	if !slices.Contains(scopeOrder[:], target) {
 		return false
 	}
 	if p.IsAdminSession() {
 		return true
 	}
-	if p.Kind != AuthKindAPIKey {
+	if p.Kind != AuthKindAPIKey || !slices.Contains(p.Scopes, target) {
 		return false
 	}
-	for _, s := range p.Scopes {
-		if s == target {
+	if target == ScopeCloudOrganize || target == ScopeCloudRecycle {
+		return p.FileOpsGrant.valid()
+	}
+	return true
+}
+
+// HasAnyScope 判断是否至少拥有一个目标权限，空列表不放行。
+func (p Principal) HasAnyScope(targets ...Scope) bool {
+	for _, target := range targets {
+		if p.HasScope(target) {
 			return true
 		}
 	}
 	return false
 }
 
-// EffectiveScopes 返回主体当前生效且去重有序的合法 Scope 列表。
+// EffectiveScopes 用于能力展示。会话沿用既有两项，云端权限由 HasScope 和服务层策略判定。
 func (p Principal) EffectiveScopes() []Scope {
 	if p.IsAdminSession() {
 		return []Scope{ScopeRead, ScopeOperate}
 	}
-	if p.Kind != AuthKindAPIKey {
-		return []Scope{}
-	}
-	hasRead := false
-	hasOperate := false
-	for _, s := range p.Scopes {
-		switch s {
-		case ScopeRead:
-			hasRead = true
-		case ScopeOperate:
-			hasOperate = true
+	out := make([]Scope, 0, len(scopeOrder))
+	for _, scope := range scopeOrder {
+		if p.HasScope(scope) {
+			out = append(out, scope)
 		}
-	}
-	out := make([]Scope, 0, 2)
-	if hasRead {
-		out = append(out, ScopeRead)
-	}
-	if hasOperate {
-		out = append(out, ScopeOperate)
 	}
 	return out
 }
 
 func (p Principal) clone() Principal {
 	cp := p
+	cp.FileOpsGrant = p.FileOpsGrant.clone()
 	if p.User != nil {
 		u := *p.User
 		cp.User = &u
@@ -117,34 +150,23 @@ func (p Principal) clone() Principal {
 	return cp
 }
 
-// NormalizeScopes 校验并归一化 API Key 权限列表：
-// - 空输入默认归一化为 ["read"]；
-// - 授予 operate 时自动归一化为去重有序的 ["read", "operate"]；
-// - 任何非法或越权 Scope（如 admin、write、*、空字符串）均返回 ErrInvalidScope。
+// NormalizeScopes 去重并按固定顺序返回权限。所有组合仅隐含 read。
 func NormalizeScopes(raw []Scope) ([]Scope, error) {
-	if len(raw) == 0 {
-		return []Scope{ScopeRead}, nil
-	}
-	hasRead := false
-	hasOperate := false
+	seen := map[Scope]bool{ScopeRead: true}
 	for _, item := range raw {
 		norm := Scope(strings.ToLower(strings.TrimSpace(string(item))))
-		switch norm {
-		case ScopeRead:
-			hasRead = true
-		case ScopeOperate:
-			hasOperate = true
-		default:
+		if !slices.Contains(scopeOrder[:], norm) {
 			return nil, fmt.Errorf("%w: unsupported scope %q", ErrInvalidScope, string(item))
 		}
+		seen[norm] = true
 	}
-	if hasOperate {
-		return []Scope{ScopeRead, ScopeOperate}, nil
+	out := make([]Scope, 0, len(seen))
+	for _, scope := range scopeOrder {
+		if seen[scope] {
+			out = append(out, scope)
+		}
 	}
-	if hasRead {
-		return []Scope{ScopeRead}, nil
-	}
-	return []Scope{ScopeRead}, nil
+	return out, nil
 }
 
 // ParseScopes 将字符串切片校验并归一化为标准 Scope 切片。

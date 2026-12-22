@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -38,23 +39,84 @@ const (
 
 // CreateAPIKeyInput 定义创建分级 API Key 的入参。
 type CreateAPIKeyInput struct {
-	Name          string     `json:"name"`
-	Scopes        []Scope    `json:"scopes"`
-	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
-	ExpiresInDays *int       `json:"expires_in_days,omitempty"`
+	Name          string        `json:"name"`
+	Scopes        []Scope       `json:"scopes"`
+	FileOpsGrant  *FileOpsGrant `json:"fileops_grant,omitempty"`
+	ExpiresAt     *time.Time    `json:"expires_at,omitempty"`
+	ExpiresInDays *int          `json:"expires_in_days,omitempty"`
 }
 
 // APIKeyView 为对外暴露的 API Key 元数据视图（绝不包含 key_hash 或明文密钥）。
 type APIKeyView struct {
-	ID         string     `json:"id"`
-	Name       string     `json:"name"`
-	KeyPrefix  string     `json:"key_prefix"`
-	Scopes     []Scope    `json:"scopes"`
-	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
-	RevokedAt  *time.Time `json:"revoked_at,omitempty"`
-	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
-	CreatedAt  time.Time  `json:"created_at"`
-	Active     bool       `json:"active"`
+	ID           string        `json:"id"`
+	Name         string        `json:"name"`
+	KeyPrefix    string        `json:"key_prefix"`
+	Scopes       []Scope       `json:"scopes"`
+	FileOpsGrant *FileOpsGrant `json:"fileops_grant,omitempty"`
+	ExpiresAt    *time.Time    `json:"expires_at,omitempty"`
+	RevokedAt    *time.Time    `json:"revoked_at,omitempty"`
+	LastUsedAt   *time.Time    `json:"last_used_at,omitempty"`
+	CreatedAt    time.Time     `json:"created_at"`
+	Active       bool          `json:"active"`
+}
+
+// 写动作仅由规范化权限派生，回收与受控还原共用独立授权。
+func fileOpsActions(scopes []Scope) []string {
+	var actions []string
+	if slices.Contains(scopes, ScopeCloudOrganize) {
+		actions = append(actions, "mkdir", "rename", "move", "move_and_rename")
+	}
+	if slices.Contains(scopes, ScopeCloudRecycle) {
+		actions = append(actions, "recycle", "revert")
+	}
+	return actions
+}
+
+func normalizeFileOpsGrant(in *FileOpsGrant, actions []string) (*FileOpsGrant, error) {
+	if len(actions) == 0 {
+		if in != nil {
+			return nil, fmt.Errorf("%w: fileops_grant requires a cloud scope", ErrInvalidInput)
+		}
+		return nil, nil
+	}
+	if in == nil {
+		return nil, fmt.Errorf("%w: cloud scopes require fileops_grant", ErrInvalidInput)
+	}
+	grant := in.clone()
+	slices.Sort(grant.AllowedRootCIDs)
+	grant.AllowedRootCIDs = slices.Compact(grant.AllowedRootCIDs)
+	if !grant.valid() {
+		return nil, fmt.Errorf("%w: fileops_grant requires an account and 1 to %d distinct root CIDs (decimal uint64 without leading zeros)", ErrInvalidInput, MaxFileOpsRootCIDs)
+	}
+	return grant, nil
+}
+
+func insertFileOpsGrant(ctx context.Context, conn *sql.Conn, keyID string, grant *FileOpsGrant, actions []string, now string) error {
+	rootsJSON, err := json.Marshal(grant.AllowedRootCIDs)
+	if err != nil {
+		return err
+	}
+	actionsJSON, err := json.Marshal(actions)
+	if err != nil {
+		return err
+	}
+	// 在签发事务内只从现存账号写入，账号不存在时连同密钥一起回滚。
+	res, err := conn.ExecContext(ctx, `
+		INSERT INTO api_key_fileops_grants
+			(api_key_id, account_id, allowed_root_cids_json, allowed_actions_json, created_at, updated_at)
+		SELECT ?, id, ?, ?, ?, ? FROM accounts WHERE id = ?`,
+		keyID, string(rootsJSON), string(actionsJSON), now, now, grant.AccountID)
+	if err != nil {
+		return fmt.Errorf("insert api key fileops grant: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return fmt.Errorf("%w: fileops_grant account does not exist", ErrInvalidInput)
+	}
+	return nil
 }
 
 // CreateAPIKey 签发新的分级 API Key：数据库仅落盘前缀与 SHA-256 摘要，明文 rawKey 仅在本次返回。
@@ -69,6 +131,11 @@ func (s *Service) CreateAPIKey(ctx context.Context, in CreateAPIKeyInput) (APIKe
 	}
 
 	scopes, err := NormalizeScopes(in.Scopes)
+	if err != nil {
+		return APIKeyView{}, "", err
+	}
+	actions := fileOpsActions(scopes)
+	grant, err := normalizeFileOpsGrant(in.FileOpsGrant, actions)
 	if err != nil {
 		return APIKeyView{}, "", err
 	}
@@ -103,7 +170,7 @@ func (s *Service) CreateAPIKey(ctx context.Context, in CreateAPIKeyInput) (APIKe
 		details["expires_at"] = formatTimestamp(*expiresAt)
 	}
 	detailsJSON := mustMarshalAuditJSON(details)
-	summary := fmt.Sprintf("创建 API Key：%s（ID=%s，权限=%s）", redact.Text(name), id, formatScopeList(scopes))
+	summary := fmt.Sprintf("创建 API Key：%s（ID=%s，权限=%s）", redact.Text(name), id, formatScopeList(scopes, ","))
 
 	if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		if _, err := conn.ExecContext(
@@ -119,6 +186,11 @@ func (s *Service) CreateAPIKey(ctx context.Context, in CreateAPIKeyInput) (APIKe
 			nowStr,
 		); err != nil {
 			return fmt.Errorf("insert api key: %w", err)
+		}
+		if grant != nil {
+			if err := insertFileOpsGrant(ctx, conn, id, grant, actions, nowStr); err != nil {
+				return err
+			}
 		}
 		if err := insertSecurityAudit(ctx, conn, auditEventKeyCreated, summary, detailsJSON, nowStr); err != nil {
 			return fmt.Errorf("record api key created audit: %w", err)
@@ -136,15 +208,44 @@ func (s *Service) CreateAPIKey(ctx context.Context, in CreateAPIKeyInput) (APIKe
 	}
 
 	view := APIKeyView{
-		ID:        id,
-		Name:      name,
-		KeyPrefix: keyPrefix,
-		Scopes:    append([]Scope(nil), scopes...),
-		ExpiresAt: expCopy,
-		CreatedAt: createdAt.UTC(),
-		Active:    true,
+		ID:           id,
+		Name:         name,
+		KeyPrefix:    keyPrefix,
+		Scopes:       append([]Scope(nil), scopes...),
+		FileOpsGrant: grant,
+		ExpiresAt:    expCopy,
+		CreatedAt:    createdAt.UTC(),
+		Active:       true,
 	}
 	return view, rawKey, nil
+}
+
+// 用账号表的 ID 核验绑定账号仍存在。保留无绑定行，以便旧密钥正常使用、失效密钥仍可管理。
+const apiKeyGrantJoin = `
+	FROM api_keys k
+	LEFT JOIN api_key_fileops_grants g ON g.api_key_id = k.id
+	LEFT JOIN accounts a ON a.id = g.account_id`
+
+const apiKeyViewQuery = `
+	SELECT k.id, k.name, k.key_prefix, k.scopes_json, k.expires_at, k.revoked_at, k.last_used_at, k.created_at,
+		a.id, g.allowed_root_cids_json, g.allowed_actions_json` + apiKeyGrantJoin
+
+type storedFileOpsGrant struct {
+	accountID, rootsJSON, actionsJSON sql.NullString
+}
+
+func (row storedFileOpsGrant) decode(scopes []Scope) (*FileOpsGrant, bool) {
+	expected := fileOpsActions(scopes)
+	if len(expected) == 0 {
+		return nil, true
+	}
+	grant := &FileOpsGrant{AccountID: row.accountID.String}
+	var actions []string
+	if json.Unmarshal([]byte(row.rootsJSON.String), &grant.AllowedRootCIDs) != nil || !grant.valid() ||
+		json.Unmarshal([]byte(row.actionsJSON.String), &actions) != nil || !slices.Equal(actions, expected) {
+		return nil, false
+	}
+	return grant, true
 }
 
 // ListAPIKeys 返回全部 API Key 的脱敏元数据列表（按创建时间倒序，不含 key_hash 或明文）。
@@ -152,11 +253,7 @@ func (s *Service) ListAPIKeys(ctx context.Context) ([]APIKeyView, error) {
 	if s.db == nil {
 		return nil, errors.New("database is not configured")
 	}
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, key_prefix, scopes_json, expires_at, revoked_at, last_used_at, created_at
-		FROM api_keys
-		ORDER BY created_at DESC, id DESC
-	`)
+	rows, err := s.db.QueryContext(ctx, apiKeyViewQuery+` ORDER BY k.created_at DESC, k.id DESC`)
 	if err != nil {
 		return nil, fmt.Errorf("list api keys: %w", err)
 	}
@@ -187,11 +284,7 @@ func (s *Service) GetAPIKey(ctx context.Context, id string) (APIKeyView, error) 
 		return APIKeyView{}, ErrAPIKeyNotFound
 	}
 	now := s.now().UTC()
-	row := s.db.QueryRowContext(ctx, `
-		SELECT id, name, key_prefix, scopes_json, expires_at, revoked_at, last_used_at, created_at
-		FROM api_keys
-		WHERE id = ?
-	`, id)
+	row := s.db.QueryRowContext(ctx, apiKeyViewQuery+` WHERE k.id = ?`, id)
 	view, err := scanAPIKeyRow(row, now)
 	if errors.Is(err, sql.ErrNoRows) {
 		return APIKeyView{}, ErrAPIKeyNotFound
@@ -217,11 +310,7 @@ func (s *Service) RevokeAPIKey(ctx context.Context, id string) (APIKeyView, erro
 	var result APIKeyView
 
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		row := conn.QueryRowContext(ctx, `
-			SELECT id, name, key_prefix, scopes_json, expires_at, revoked_at, last_used_at, created_at
-			FROM api_keys
-			WHERE id = ?
-		`, id)
+		row := conn.QueryRowContext(ctx, apiKeyViewQuery+` WHERE k.id = ?`, id)
 		view, err := scanAPIKeyRow(row, now)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrAPIKeyNotFound
@@ -320,12 +409,12 @@ func (s *Service) ValidateAPIKey(ctx context.Context, rawKey string) (Principal,
 	var (
 		id, name, keyPrefix, scopesJSON string
 		expiresAtNS, revokedAtNS        sql.NullString
+		stored                          storedFileOpsGrant
 	)
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, name, key_prefix, scopes_json, expires_at, revoked_at
-		FROM api_keys
-		WHERE key_hash = ?
-	`, keyHash).Scan(&id, &name, &keyPrefix, &scopesJSON, &expiresAtNS, &revokedAtNS)
+		SELECT k.id, k.name, k.key_prefix, k.scopes_json, k.expires_at, k.revoked_at,
+			a.id, g.allowed_root_cids_json, g.allowed_actions_json`+apiKeyGrantJoin+` WHERE k.key_hash = ?`, keyHash).
+		Scan(&id, &name, &keyPrefix, &scopesJSON, &expiresAtNS, &revokedAtNS, &stored.accountID, &stored.rootsJSON, &stored.actionsJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Principal{}, ErrUnauthorized
 	}
@@ -349,16 +438,21 @@ func (s *Service) ValidateAPIKey(ctx context.Context, rawKey string) (Principal,
 	if err != nil {
 		return Principal{}, ErrUnauthorized
 	}
+	grant, ok := stored.decode(scopes)
+	if !ok {
+		return Principal{}, ErrUnauthorized
+	}
 
 	// 轻量更新最近使用时间，更新失败不影响本次鉴权成功。
 	_, _ = s.db.ExecContext(ctx, `UPDATE api_keys SET last_used_at = ? WHERE id = ? AND revoked_at IS NULL`, formatTimestamp(now), id)
 
 	return Principal{
-		Kind:       AuthKindAPIKey,
-		APIKeyID:   id,
-		APIKeyName: name,
-		KeyPrefix:  keyPrefix,
-		Scopes:     scopes,
+		Kind:         AuthKindAPIKey,
+		APIKeyID:     id,
+		APIKeyName:   name,
+		KeyPrefix:    keyPrefix,
+		Scopes:       scopes,
+		FileOpsGrant: grant,
 	}, nil
 }
 
@@ -370,6 +464,7 @@ func scanAPIKeyRow(scanner rowScanner, now time.Time) (APIKeyView, error) {
 	var (
 		id, name, keyPrefix, scopesJSON, createdAtStr string
 		expiresAtNS, revokedAtNS, lastUsedAtNS        sql.NullString
+		stored                                        storedFileOpsGrant
 	)
 	if err := scanner.Scan(
 		&id,
@@ -380,6 +475,9 @@ func scanAPIKeyRow(scanner rowScanner, now time.Time) (APIKeyView, error) {
 		&revokedAtNS,
 		&lastUsedAtNS,
 		&createdAtStr,
+		&stored.accountID,
+		&stored.rootsJSON,
+		&stored.actionsJSON,
 	); err != nil {
 		return APIKeyView{}, err
 	}
@@ -406,17 +504,19 @@ func scanAPIKeyRow(scanner rowScanner, now time.Time) (APIKeyView, error) {
 		return APIKeyView{}, fmt.Errorf("parse api key scopes: %w", err)
 	}
 
-	active := revokedAt == nil && (expiresAt == nil || expiresAt.After(now))
+	grant, valid := stored.decode(scopes)
+	active := valid && revokedAt == nil && (expiresAt == nil || expiresAt.After(now))
 	return APIKeyView{
-		ID:         id,
-		Name:       name,
-		KeyPrefix:  keyPrefix,
-		Scopes:     scopes,
-		ExpiresAt:  expiresAt,
-		RevokedAt:  revokedAt,
-		LastUsedAt: lastUsedAt,
-		CreatedAt:  createdAt.UTC(),
-		Active:     active,
+		ID:           id,
+		Name:         name,
+		KeyPrefix:    keyPrefix,
+		Scopes:       scopes,
+		FileOpsGrant: grant,
+		ExpiresAt:    expiresAt,
+		RevokedAt:    revokedAt,
+		LastUsedAt:   lastUsedAt,
+		CreatedAt:    createdAt.UTC(),
+		Active:       active,
 	}, nil
 }
 
@@ -541,12 +641,12 @@ func formatOptionalTimestamp(t *time.Time) any {
 	return formatTimestamp(*t)
 }
 
-func formatScopeList(scopes []Scope) string {
+func formatScopeList(scopes []Scope, sep string) string {
 	parts := make([]string, len(scopes))
 	for i, s := range scopes {
 		parts[i] = string(s)
 	}
-	return strings.Join(parts, ",")
+	return strings.Join(parts, sep)
 }
 
 func mustMarshalAuditJSON(v any) string {
