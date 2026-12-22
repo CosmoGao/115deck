@@ -33,6 +33,11 @@ func TestNormalizeAndParseScopes(t *testing.T) {
 		{name: "operate implies read", in: []Scope{ScopeOperate}, want: []Scope{ScopeRead, ScopeOperate}},
 		{name: "operate before read ordered", in: []Scope{ScopeOperate, ScopeRead}, want: []Scope{ScopeRead, ScopeOperate}},
 		{name: "case and spaces normalized", in: []Scope{" READ ", "Operate"}, want: []Scope{ScopeRead, ScopeOperate}},
+		{name: "organize only", in: []Scope{ScopeCloudOrganize}, want: []Scope{ScopeRead, ScopeCloudOrganize}},
+		{name: "recycle only", in: []Scope{ScopeCloudRecycle}, want: []Scope{ScopeRead, ScopeCloudRecycle}},
+		{name: "all ordered", in: []Scope{" CLOUD_RECYCLE ", ScopeCloudOrganize, ScopeOperate, ScopeCloudRecycle}, want: []Scope{ScopeRead, ScopeOperate, ScopeCloudOrganize, ScopeCloudRecycle}},
+		{name: "reject delete", in: []Scope{ScopeCloudRecycle, "delete"}, wantErr: true},
+		{name: "reject cloud wildcard", in: []Scope{"cloud_*"}, wantErr: true},
 		{name: "reject empty element", in: []Scope{""}, wantErr: true},
 		{name: "reject admin", in: []Scope{"admin"}, wantErr: true},
 		{name: "reject write", in: []Scope{"write"}, wantErr: true},
@@ -82,6 +87,9 @@ func TestPrincipalPermissionsAndContextIsolation(t *testing.T) {
 	}
 	if sessPrincipal.HasScope(Scope("admin")) || sessPrincipal.HasScope(Scope("*")) {
 		t.Fatalf("expected admin session to reject unknown scopes")
+	}
+	if !sessPrincipal.HasScope(ScopeCloudOrganize) || !sessPrincipal.HasScope(ScopeCloudRecycle) {
+		t.Fatal("管理员会话应通过两项云端权限检查")
 	}
 	if !reflect.DeepEqual(sessPrincipal.EffectiveScopes(), []Scope{ScopeRead, ScopeOperate}) {
 		t.Fatalf("unexpected admin effective scopes: %v", sessPrincipal.EffectiveScopes())
