@@ -1,14 +1,15 @@
 openapi: 3.1.0
 info:
   title: 115Deck API
-  version: "0.3-dev"
+  version: "0.4-dev"
   summary: 115Deck 单容器个人/家庭 NAS 115 网盘统一增值工作台 REST、SSE 与 MCP API 规范
   description: |
-    115Deck v0.3 完整 HTTP API 规范（Apache-2.0）。
+    115Deck v0.4 完整 HTTP API 规范（Apache-2.0）。
     核心安全与权限边界：
-    - 三层最小权限矩阵：`public`（公开健康/登录）、`read`（默认只读 API Key / Admin Session，访问 `/api/v1/accounts*` 时擦除 `app_id`）、`operate`（受控触发 API Key / Admin Session）、`admin_session`（仅限管理员 Session Cookie，任何 API Key 均返 `403 admin_session_required`）。
+    - 公开入口为 public。认证后分四层，分别为 read、operate、独立云端权限与 admin_session。
+    - cloud_organize 和 cloud_recycle 可独立授予。竖线表示入口满足任一权限，实际计划逐项要求对应权限。
     - 独立 `/downloads` 路径隔离：下载任务严禁写入 `/sources`、`/data` 或已配置 `local_root`，禁止静默覆盖同名异哈希文件。
-    - 云端零删改红线：全程不暴露任何删除、清空、覆盖或静默重命名 115 云端已有文件的端点。
+    - 云端整理和回收默认关闭，须经账号目录策略和计划绑定确认。禁止永久删除、清空回收站和静默覆盖。
     - 115 上游认证失效统一返回 HTTP `409`（`upstream_auth_expired`），严禁返回 `401`。
   license:
     name: Apache-2.0
@@ -24,7 +25,7 @@ tags:
   - name: System
     description: 能力发现、实时事件流、全局设置与脱敏诊断导出
   - name: APIKeys
-    description: 分级 API Key（read / operate）生命周期管理（仅管理员 Session）
+    description: 分级 API Key（read / operate / cloud_organize / cloud_recycle）生命周期管理（仅管理员 Session）
   - name: MCP
     description: 纯 Go Streamable HTTP MCP JSON-RPC 2.0 端点
   - name: Accounts
@@ -39,6 +40,8 @@ tags:
     description: 独立 /downloads 隔离卷 SHA-1 校验断点续传补全下载模块
   - name: Offline
     description: 115 离线下载与转存编排模块（严格云端零删改）
+  - name: FileOps
+    description: 默认关闭的云端文件管理，计划写操作受部署开关、账号目录、独立授权和绑定确认约束。
 
 paths:
   /api/v1/health:
@@ -322,6 +325,8 @@ paths:
             application/json:
               schema:
                 type: object
+                properties:
+                  fileops: {$ref: '#/components/schemas/FileOpsDiagnostics'}
         '401':
           $ref: '#/components/responses/Unauthorized'
 
@@ -430,10 +435,11 @@ paths:
   /api/v1/mcp:
     post:
       tags: [MCP]
-      summary: Streamable HTTP MCP JSON-RPC 2.0 端点（默认只读，写工具需 operate 二次校验）
+      summary: Streamable HTTP MCP JSON-RPC 2.0 端点（默认只读，写工具按各自权限二次校验）
       description: |
-        仅 POST。read 可见 11 个只读工具，operate 或管理员会话增加 6 个受控触发工具。
-        tools/call 二次检查权限，越权在 HTTP 200 内返回 JSON-RPC -32003，data.code 为 insufficient_scope。
+        仅 POST。read 可见 13 个只读工具，operate 或管理员会话增加 6 个受控触发工具。
+        开启云端整理后，cloud_organize 或 cloud_recycle 增加预览、执行、取消和重试。单项还原需要 cloud_recycle。
+        tools/call 二次检查权限，越权在 HTTP 200 内返回 JSON-RPC -32003，data.code 为 insufficient_scope 或 fileops_disabled。
         无 id 的通知返回空体 202。同二进制 115deck mcp 以 stdio 逐行桥接此端点。
       operationId: handleMCP
       x-required-scope: read
@@ -3248,6 +3254,416 @@ paths:
         '429':
           $ref: '#/components/responses/RateLimited'
 
+  /api/v1/accounts/{id}/files/{file_id}:
+    get:
+      tags: [Accounts]
+      summary: 实时核对文件或目录、祖先链和当前调用方可用动作
+      operationId: inspectRemoteFile
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - name: file_id
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/CloudCID'}
+      responses:
+        '200':
+          description: 实时核对文件或目录、祖先链和当前调用方可用动作
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RemoteFileInspection'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/FileOpsForbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/FileOpsFailure'
+
+  /api/v1/modules/fileops/policies/{account_id}:
+    get:
+      tags: [FileOps]
+      summary: 读取账号目录和动作策略
+      operationId: getFileOpsPolicy
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - name: account_id
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        '200':
+          description: 读取账号目录和动作策略
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileOpsPolicy'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/FileOpsForbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/FileOpsFailure'
+    put:
+      tags: [FileOps]
+      summary: 替换账号策略，授权根目录 0 需额外确认
+      operationId: updateFileOpsPolicy
+      x-required-scope: admin_session
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: account_id
+          in: path
+          required: true
+          schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateFileOpsPolicyRequest'
+      responses:
+        '200':
+          description: 替换账号策略，授权根目录 0 需额外确认
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileOpsPolicy'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenAdmin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/FileOpsFailure'
+
+  /api/v1/modules/fileops/plans:
+    get:
+      tags: [FileOps]
+      summary: 分页列出近期计划摘要
+      operationId: listFileOpsPlans
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - {name: account_id, in: query, schema: {type: string}}
+        - {name: status, in: query, schema: {type: string}}
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - name: limit
+          in: query
+          description: page_size 的别名，二者不能同传。
+          schema: {type: integer, minimum: 1, maximum: 200}
+      responses:
+        '200':
+          description: 分页列出近期计划摘要
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileOpsPlanPage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/FileOpsForbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/FileOpsFailure'
+    post:
+      tags: [FileOps]
+      summary: 预览显式选项或比对条目，仅保存本地计划
+      operationId: createFileOpsPlan
+      x-required-scope: cloud_organize|cloud_recycle
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateFileOpsPlanRequest'
+      responses:
+        '201':
+          description: 预览显式选项或比对条目，仅保存本地计划
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileOpsPlan'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/FileOpsForbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/FileOpsFailure'
+
+  /api/v1/modules/fileops/plans/{id}:
+    get:
+      tags: [FileOps]
+      summary: 查询计划、保留项、拟建目录与全部明细
+      operationId: getFileOpsPlan
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      responses:
+        '200':
+          description: 查询计划、保留项、拟建目录与全部明细
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileOpsPlan'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/FileOpsForbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/FileOpsFailure'
+
+  /api/v1/modules/fileops/plans/{id}/items:
+    get:
+      tags: [FileOps]
+      summary: 按状态分页查询计划明细
+      operationId: listFileOpsPlanItems
+      x-required-scope: read
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - {name: status, in: query, schema: {type: string}}
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - name: limit
+          in: query
+          description: page_size 的别名，二者不能同传。
+          schema: {type: integer, minimum: 1, maximum: 200}
+      responses:
+        '200':
+          description: 按状态分页查询计划明细
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileOpsItemPage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/FileOpsForbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/FileOpsFailure'
+
+  /api/v1/modules/fileops/plans/{id}/execute:
+    post:
+      tags: [FileOps]
+      summary: 核对摘要和幂等键后异步执行计划
+      operationId: executeFileOpsPlan
+      x-required-scope: cloud_organize|cloud_recycle
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExecuteFileOpsPlanRequest'
+      responses:
+        '202':
+          description: 核对摘要和幂等键后异步执行计划
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileOpsPlan'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/FileOpsForbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/FileOpsFailure'
+
+  /api/v1/modules/fileops/plans/{id}/cancel:
+    post:
+      tags: [FileOps]
+      summary: 停止后续动作，保留已完成结果
+      operationId: cancelFileOpsPlan
+      x-required-scope: cloud_organize|cloud_recycle
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FileOpsEmptyRequest'
+      responses:
+        '200':
+          description: 停止后续动作，保留已完成结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileOpsPlan'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/FileOpsForbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/FileOpsFailure'
+
+  /api/v1/modules/fileops/plans/{id}/retry-failed:
+    post:
+      tags: [FileOps]
+      summary: 仅重试已确认计划中的失败或中断步骤
+      operationId: retryFileOpsPlanFailed
+      x-required-scope: cloud_organize|cloud_recycle
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RetryFileOpsRequest'
+      responses:
+        '202':
+          description: 仅重试已确认计划中的失败或中断步骤
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileOpsPlan'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/FileOpsForbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/FileOpsFailure'
+
+  /api/v1/modules/fileops/plans/{id}/items/{item_id}/revert:
+    post:
+      tags: [FileOps]
+      summary: 按本地计划和条目 ID 复核后还原至原目录
+      operationId: revertFileOpsRecycledItem
+      x-required-scope: cloud_recycle
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+        - name: item_id
+          in: path
+          required: true
+          schema: {type: string}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/FileOpsEmptyRequest'
+      responses:
+        '200':
+          description: 按本地计划和条目 ID 复核后还原至原目录
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileOpsPlanItem'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/FileOpsForbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/FileOpsFailure'
+
 components:
   securitySchemes:
     sessionCookie:
@@ -3259,7 +3675,7 @@ components:
       type: http
       scheme: bearer
       bearerFormat: dk_live_*
-      description: 分级最小权限 API Key（`read` 默认只读，`operate` 显式授权受控触发）；绝不可访问管理员 Session 独占端点。
+      description: 分级最小权限 API Key（`read` 默认只读，`operate` 授权受控触发，`cloud_organize` 和 `cloud_recycle` 需绑定账号目录）；绝不可访问管理员 Session 独占端点。
 
   parameters:
     ResourceID:
@@ -3297,6 +3713,16 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+    FileOpsForbidden:
+      description: 权限不足、策略禁用、动作未授权或源目录和目标目录越界。
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorResponse'}
+    FileOpsFailure:
+      description: 文件管理操作失败，只返回固定错误码。
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorResponse'}
     ForbiddenScope:
       description: API Key 权限不足（code = insufficient_scope）
       content:
@@ -3451,7 +3877,7 @@ components:
           type: array
           items:
             type: string
-            enum: [read, operate]
+            enum: [read, operate, cloud_organize, cloud_recycle]
         is_admin:
           type: boolean
 
@@ -3489,6 +3915,14 @@ components:
           type: array
           items:
             type: object
+            properties:
+              account_id: {type: string}
+              name: {type: string}
+              status: {type: string}
+              routing_mode: {type: string}
+              active_channel: {type: string}
+              capabilities: {$ref: '#/components/schemas/ChannelCapabilities'}
+        fileops_enabled: {type: boolean, default: false}
         auth:
           $ref: '#/components/schemas/AuthPrincipalSummary'
         download_storage:
@@ -3561,7 +3995,9 @@ components:
           type: array
           items:
             type: string
-            enum: [read, operate]
+            enum: [read, operate, cloud_organize, cloud_recycle]
+        fileops_grant:
+          $ref: '#/components/schemas/FileOpsGrant'
         expires_at:
           type: [string, 'null']
         revoked_at:
@@ -3576,7 +4012,15 @@ components:
     CreateAPIKeyRequest:
       type: object
       required: [name]
-      description: 默认 read，operate 自动包含 read。过期时间和有效天数互斥，不传则不过期。
+      description: 默认 read，其余权限只隐含 read。过期时间和有效天数互斥，不传则不过期。
+      additionalProperties: false
+      if:
+        required: [scopes]
+        properties:
+          scopes:
+            contains: {enum: [cloud_organize, cloud_recycle]}
+      then: {required: [fileops_grant]}
+      else: {not: {required: [fileops_grant]}}
       not:
         required: [expires_at, expires_in_days]
       properties:
@@ -3589,7 +4033,9 @@ components:
           type: array
           items:
             type: string
-            enum: [read, operate]
+            enum: [read, operate, cloud_organize, cloud_recycle]
+        fileops_grant:
+          $ref: '#/components/schemas/FileOpsGrant'
         expires_at:
           type: string
           format: date-time
@@ -3678,7 +4124,7 @@ components:
         risk:
           type: object
         capabilities:
-          type: object
+          $ref: '#/components/schemas/ChannelCapabilities'
 
     AccountEnvelope:
       type: object
@@ -3730,7 +4176,9 @@ components:
         entries:
           type: array
           items:
-            type: object
+            $ref: '#/components/schemas/RemoteEntry'
+        capabilities:
+          $ref: '#/components/schemas/ChannelCapabilities'
         total:
           type: integer
         offset:
@@ -3741,6 +4189,368 @@ components:
           type: boolean
         channel_used:
           type: string
+
+    FileOpsGrant:
+      type: object
+      additionalProperties: false
+      required: [account_id, allowed_root_cids]
+      properties:
+        account_id: {type: string, minLength: 1}
+        allowed_root_cids:
+          type: array
+          description: 单账号下 1 至 50 个不同的十进制 uint64 目录 ID，服务端先排序去重。
+          minItems: 1
+          items: {$ref: '#/components/schemas/CloudCID'}
+
+    CloudCID:
+      type: string
+      description: 无前导零的十进制 uint64，根目录为 0。
+      pattern: '^(0|[1-9][0-9]*)$'
+      maxLength: 20
+
+    ChannelCapabilities:
+      type: object
+      description: 协议能力位。操作还需满足部署开关、策略、主体授权和实时复核。
+      properties:
+        channel: {type: string, enum: [openapi, cookie, '']}
+        user_info: {type: boolean}
+        list_dir: {type: boolean}
+        mkdir: {type: boolean}
+        upload_init: {type: boolean}
+        upload_sign_check: {type: boolean}
+        upload_oss: {type: boolean}
+        upload_resume: {type: boolean}
+        export_dir: {type: boolean}
+        download_url: {type: boolean}
+        offline_task: {type: boolean}
+        file_info: {type: boolean}
+        rename: {type: boolean}
+        move: {type: boolean}
+        recycle: {type: boolean}
+        recycle_list: {type: boolean}
+        recycle_revert: {type: boolean}
+
+    RemoteEntry:
+      type: object
+      required: [file_id, parent_cid, name, is_dir, size, sha1, pick_code, updated_at]
+      properties:
+        file_id: {type: string}
+        parent_cid: {type: string}
+        name: {type: string}
+        is_dir: {type: boolean}
+        size: {type: integer, format: int64}
+        sha1: {type: string}
+        pick_code: {type: string}
+        updated_at: {type: string, format: date-time}
+
+    RemoteFileInspection:
+      allOf:
+        - $ref: '#/components/schemas/RemoteEntry'
+        - type: object
+          required: [ancestors, checksum_available, channel_used, allowed_operations, unavailable_reasons]
+          properties:
+            ancestors:
+              type: [array, 'null']
+              description: 根至直属父目录，无法核实则禁止写入。
+              items:
+                type: object
+                required: [cid, name]
+                properties:
+                  cid: {type: string}
+                  name: {type: string}
+            checksum_available: {type: boolean}
+            channel_used: {type: string, enum: [openapi, cookie]}
+            allowed_operations:
+              type: array
+              items: {$ref: '#/components/schemas/FileOpsAction'}
+            unavailable_reasons:
+              type: object
+              description: 不可用动作名到固定原因码的映射。
+              additionalProperties: {type: string}
+
+    FileOpsAction:
+      type: string
+      enum: [mkdir, rename, move, move_and_rename, recycle]
+
+    FileOpsPolicy:
+      type: object
+      properties:
+        account_id: {type: string, description: 如提供必须与路径参数相同}
+        enabled: {type: boolean, default: false}
+        allowed_root_cids:
+          type: array
+          items: {$ref: '#/components/schemas/CloudCID'}
+        allowed_actions:
+          type: array
+          items: {type: string, enum: [mkdir, rename, move, move_and_rename]}
+        allow_recycle: {type: boolean, default: false}
+        max_batch_items: {type: integer, minimum: 1, maximum: 2000, default: 200}
+        updated_at: {type: string, readOnly: true}
+
+    UpdateFileOpsPolicyRequest:
+      allOf:
+        - $ref: '#/components/schemas/FileOpsPolicy'
+        - type: object
+          properties:
+            confirm_root_cid_zero: {type: boolean, default: false}
+          allOf:
+            - if:
+                required: [enabled]
+                properties: {enabled: {const: true}}
+              then:
+                required: [allowed_root_cids]
+                properties: {allowed_root_cids: {minItems: 1}}
+            - if:
+                required: [allowed_root_cids]
+                properties: {allowed_root_cids: {contains: {const: '0'}}}
+              then:
+                required: [confirm_root_cid_zero]
+                properties: {confirm_root_cid_zero: {const: true}}
+      unevaluatedProperties: false
+
+    FileOpsTarget:
+      oneOf:
+        - required: [target_root_cid]
+          not: {required: [target_parent_cid]}
+        - required: [target_parent_cid]
+          not: {required: [target_rel_path]}
+
+    FileOpsTargetName:
+      anyOf:
+        - required: [target_name]
+        - required: [target_root_cid, target_rel_path]
+
+    FileOpsItemInput:
+      type: object
+      additionalProperties: false
+      required: [action]
+      properties:
+        action: {$ref: '#/components/schemas/FileOpsAction'}
+        file_id: {type: string, pattern: '^[1-9][0-9]*$'}
+        target_root_cid: {$ref: '#/components/schemas/CloudCID'}
+        target_rel_path: {type: string, minLength: 1, description: 相对目标根的路径，含最终名称}
+        target_parent_cid: {$ref: '#/components/schemas/CloudCID'}
+        target_name: {type: string, minLength: 1}
+      oneOf:
+        - properties: {action: {const: mkdir}, file_id: false}
+          allOf:
+            - $ref: '#/components/schemas/FileOpsTarget'
+            - $ref: '#/components/schemas/FileOpsTargetName'
+        - properties: {action: {const: rename}}
+          required: [file_id]
+          not:
+            required: [target_parent_cid]
+            anyOf: [{required: [target_root_cid]}, {required: [target_rel_path]}]
+          allOf:
+            - $ref: '#/components/schemas/FileOpsTargetName'
+        - properties: {action: {const: move}}
+          required: [file_id]
+          allOf:
+            - $ref: '#/components/schemas/FileOpsTarget'
+        - properties: {action: {const: move_and_rename}}
+          required: [file_id]
+          allOf:
+            - $ref: '#/components/schemas/FileOpsTarget'
+            - $ref: '#/components/schemas/FileOpsTargetName'
+        - required: [file_id]
+          properties:
+            action: {const: recycle}
+            target_root_cid: false
+            target_rel_path: false
+            target_parent_cid: false
+            target_name: false
+
+    CreateFileOpsPlanRequest:
+      type: object
+      additionalProperties: false
+      required: [account_id]
+      properties:
+        account_id: {type: string, minLength: 1}
+        preview_idempotency_key: {type: string, maxLength: 256}
+        items:
+          type: array
+          minItems: 1
+          maxItems: 2000
+          items: {$ref: '#/components/schemas/FileOpsItemInput'}
+        compare_run_id: {type: string, minLength: 1}
+        compare_item_ids:
+          type: array
+          minItems: 1
+          maxItems: 2000
+          uniqueItems: true
+          items: {type: integer, format: int64, minimum: 1}
+        target_root_cid: {$ref: '#/components/schemas/CloudCID'}
+        action: {type: string, enum: [organize, recycle], default: organize}
+      oneOf:
+        - required: [items]
+          properties: {compare_run_id: false, compare_item_ids: false, target_root_cid: false, action: false}
+        - required: [compare_run_id, compare_item_ids]
+          properties: {items: false}
+          if:
+            required: [action]
+            properties: {action: {const: recycle}}
+          else:
+            required: [target_root_cid]
+
+    ExecuteFileOpsPlanRequest:
+      type: object
+      additionalProperties: false
+      required: [plan_digest, idempotency_key]
+      description: 含回收项时还必须传 confirm_recycle=true 和与计划完全一致的 expected_recycle_count。
+      properties:
+        plan_digest: {type: string, pattern: '^[0-9a-f]{64}$'}
+        idempotency_key: {type: string, minLength: 1, maxLength: 256}
+        confirm_recycle: {type: boolean}
+        expected_recycle_count: {type: integer, minimum: 0}
+      if:
+        required: [confirm_recycle]
+        properties: {confirm_recycle: {const: true}}
+      then:
+        required: [expected_recycle_count]
+        properties: {expected_recycle_count: {minimum: 1}}
+
+    RetryFileOpsRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        idempotency_key: {type: string, maxLength: 256}
+
+    FileOpsEmptyRequest:
+      type: object
+      additionalProperties: false
+
+    FileOpsCounts:
+      type: object
+      required: [total_items, planned_mkdir_count, succeeded_count, skipped_count, failed_count, needs_manual_count, reverted_count]
+      properties:
+        total_items: {type: integer}
+        planned_mkdir_count: {type: integer}
+        succeeded_count: {type: integer}
+        skipped_count: {type: integer}
+        failed_count: {type: integer}
+        needs_manual_count: {type: integer}
+        reverted_count: {type: integer}
+
+    FileOpsDiagnostics:
+      type: object
+      additionalProperties: false
+      required: [enabled]
+      properties:
+        enabled: {type: boolean}
+        total_plans: {type: integer}
+        running_plans: {type: integer}
+        interrupted_plans: {type: integer}
+        summary: {$ref: '#/components/schemas/FileOpsCounts'}
+
+    FileOpsPlanDirectory:
+      type: object
+      properties:
+        id: {type: string}
+        seq: {type: integer}
+        root_cid: {type: string}
+        rel_dir: {type: string}
+        parent_cid: {type: string}
+        dir_name: {type: string}
+        created_cid: {type: string}
+        status: {type: string, enum: [planned, reused_existing, created, skipped, failed]}
+        reason_code: {type: string}
+
+    FileOpsPlanItem:
+      type: object
+      required: [item_id, seq, action, file_id, is_dir, checksum_available, status, step_state, reason_code, attempts]
+      properties:
+        item_id: {type: string}
+        seq: {type: integer}
+        compare_item_id: {type: integer, format: int64}
+        action: {$ref: '#/components/schemas/FileOpsAction'}
+        file_id: {type: string}
+        is_dir: {type: boolean}
+        before_parent_cid: {type: string}
+        before_path_display: {type: string}
+        before_name: {type: string}
+        before_size: {type: integer, format: int64}
+        before_sha1: {type: string}
+        checksum_available: {type: boolean}
+        target_root_cid: {type: string}
+        target_rel_path: {type: string}
+        target_parent_cid: {type: string}
+        target_name: {type: string}
+        step_order: {type: string}
+        step_state: {type: string}
+        actual_parent_cid: {type: string}
+        actual_name: {type: string}
+        status: {type: string, enum: [planned, running, succeeded, skipped, failed, needs_manual, reverted]}
+        reason_code: {type: string}
+        error_message: {type: string}
+        attempts: {type: integer}
+        channel_used: {type: string}
+        executed_at: {type: string}
+        recycle_item_id: {type: string}
+        recovery_hint:
+          type: object
+          properties:
+            parent_cid: {type: string}
+            deleted_at: {type: string, format: date-time}
+            instructions: {type: string}
+            revert_endpoint: {type: string}
+        reverted_at: {type: string}
+
+    FileOpsPlan:
+      allOf:
+        - $ref: '#/components/schemas/FileOpsCounts'
+        - type: object
+          required: [plan_id, account_id, plan_digest, status, channel_planned, channel_capabilities, has_recycle, recycle_count, expires_at, preserved_siblings, planned_mkdirs]
+          properties:
+            plan_id: {type: string}
+            account_id: {type: string}
+            compare_run_id: {type: string}
+            plan_digest: {type: string}
+            channel_planned: {type: string, enum: [openapi, cookie]}
+            channel_used: {type: string}
+            channel_capabilities: {$ref: '#/components/schemas/ChannelCapabilities'}
+            has_recycle: {type: boolean}
+            recycle_count: {type: integer}
+            status: {type: string, enum: [previewed, running, paused_risk, cancelled, completed, completed_with_issues, failed, interrupted, expired]}
+            preserved_siblings:
+              type: array
+              items:
+                type: object
+                properties:
+                  parent_cid: {type: string}
+                  count: {type: integer}
+                  names: {type: array, items: {type: string}}
+            planned_mkdirs:
+              type: [array, 'null']
+              description: 计划列表中为 null，详情和预览中返回数组。
+              items: {$ref: '#/components/schemas/FileOpsPlanDirectory'}
+            items:
+              type: array
+              items: {$ref: '#/components/schemas/FileOpsPlanItem'}
+            error_message: {type: string}
+            expires_at: {type: string}
+            confirmed_at: {type: string}
+            started_at: {type: string}
+            finished_at: {type: string}
+            created_at: {type: string}
+            updated_at: {type: string}
+
+    FileOpsPlanPage:
+      type: object
+      required: [items, total, page, page_size]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/FileOpsPlan'}}
+        total: {type: integer}
+        page: {type: integer}
+        page_size: {type: integer}
+
+    FileOpsItemPage:
+      type: object
+      required: [items, total, page, page_size]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/FileOpsPlanItem'}}
+        total: {type: integer}
+        page: {type: integer}
+        page_size: {type: integer}
 
     NotifyChannelView:
       type: object

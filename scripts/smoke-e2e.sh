@@ -407,7 +407,7 @@ def verify_capabilities():
     assert st == 200, f"GET /api/v1/capabilities failed: {st} {body!r}"
     caps = json.loads(body.decode("utf-8"))
     mod_ids = sorted(m["id"] for m in caps.get("modules", []))
-    assert mod_ids == ["download", "insights", "notify", "offline", "sync"], f"unexpected modules: {caps}"
+    assert mod_ids == ["download", "fileops", "insights", "notify", "offline", "sync"], f"unexpected modules: {caps}"
     cap_set = set(caps.get("capabilities", []))
     required_caps = {"download_url", "export_dir", "insights", "notify", "offline_task", "upload"}
     assert required_caps.issubset(cap_set), f"missing required capabilities {required_caps - cap_set}: {caps}"
@@ -468,6 +468,7 @@ def cli(key, *args, stdin=""):
 READ_TOOLS = {
     "deck_get_status", "deck_list_accounts", "deck_list_remote_dirs", "deck_get_sync_summary",
     "deck_list_sync_issues", "deck_get_insights_summary", "deck_get_storage_insights",
+    "deck_inspect_remote_file", "deck_get_fileops_plan",
     "deck_get_compare_report", "deck_get_naming_audit", "deck_list_download_tasks", "deck_list_offline_tasks",
 }
 WRITE_TOOLS = {

@@ -13,6 +13,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -27,6 +30,7 @@ import (
 	"github.com/CosmoGao/115deck/internal/db"
 	"github.com/CosmoGao/115deck/internal/download"
 	"github.com/CosmoGao/115deck/internal/events"
+	"github.com/CosmoGao/115deck/internal/fileops"
 	"github.com/CosmoGao/115deck/internal/insights/compare"
 	"github.com/CosmoGao/115deck/internal/insights/naming"
 	"github.com/CosmoGao/115deck/internal/insights/snapshot"
@@ -45,6 +49,8 @@ import (
 	"github.com/CosmoGao/115deck/internal/provider/openapi"
 	"github.com/CosmoGao/115deck/internal/risk"
 	"github.com/CosmoGao/115deck/internal/server"
+	"github.com/CosmoGao/115deck/internal/server/fileopsapi"
+	"github.com/CosmoGao/115deck/internal/server/fileopstest"
 	"github.com/CosmoGao/115deck/internal/transfer"
 )
 
@@ -2488,5 +2494,232 @@ func TestV03ServerModulesPermissionMatrixAPIKeysMCPAndDiagnostics(t *testing.T) 
 	resp, raw = doAuthAPIReq(t, http.MethodDelete, ts.URL+"/api/v1/modules/offline/tasks/"+offSubmitted.Tasks[0].ID, nil, operateKey, nil)
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"local_only":true`) {
 		t.Fatalf("operate key delete local offline task failed: %d %s", resp.StatusCode, string(raw))
+	}
+}
+
+func TestFileOpsREST(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(strconv.FormatBool(enabled), func(t *testing.T) {
+			env := fileopstest.New(t, enabled)
+			base := env.URL + "/api/v1"
+			resp, raw := doAuthAPIReq(t, "POST", base+"/auth/setup", nil, "", map[string]string{"username": "admin", "password": "SampleSetupPass!"})
+			if resp.StatusCode != 201 {
+				t.Fatal(string(raw))
+			}
+			admin := resp.Cookies()[0]
+			// 一律同时传入有效管理员会话，确保 Bearer 永不回退。
+			call := func(key, method, path string, body any, status int, code string, out any) []byte {
+				t.Helper()
+				resp, data := doAuthAPIReq(t, method, base+path, admin, key, body)
+				if code != "" {
+					assertAPIErrorCode(t, path, resp, data, status, code)
+				} else if resp.StatusCode != status {
+					t.Fatalf("%s %s: %d %s", method, path, resp.StatusCode, data)
+				}
+				if out != nil {
+					if err := json.Unmarshal(data, out); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return data
+			}
+			issue := func(scope string, roots ...string) string {
+				t.Helper()
+				in := authweb.CreateAPIKeyInput{Name: scope, Scopes: []authweb.Scope{authweb.Scope(scope)}}
+				if len(roots) > 0 {
+					in.FileOpsGrant = &authweb.FileOpsGrant{AccountID: "demo", AllowedRootCIDs: roots}
+				}
+				var res struct {
+					View authweb.APIKeyView `json:"api_key"`
+					Key  string             `json:"secret_key"`
+				}
+				call("", "POST", "/api-keys", in, 201, "", &res)
+				if res.Key == "" || !reflect.DeepEqual(in.FileOpsGrant, res.View.FileOpsGrant) {
+					t.Fatal("授权绑定错误")
+				}
+				return res.Key
+			}
+			read, operate := issue("read"), issue("operate")
+			org, rec := issue("cloud_organize", "10"), issue("cloud_recycle", "10")
+			narrow := issue("cloud_organize", "11")
+			both := map[string]any{"name": "demo", "scopes": []string{"cloud_organize", "cloud_recycle"}}
+			call("", "POST", "/api-keys", both, 400, "invalid_input", nil)
+			both["fileops_grant"] = map[string]any{"account_id": "demo", "allowed_root_cids": []string{"0"}}
+			var combined struct {
+				Key string `json:"secret_key"`
+			}
+			call("", "POST", "/api-keys", both, 201, "", &combined)
+			if combined.Key == "" {
+				t.Fatal("未签发双权限密钥")
+			}
+			const root = "/modules/fileops"
+			const plans = root + "/plans"
+			const policy = root + "/policies/demo"
+			const inspect = "/accounts/demo/files/21"
+			writes := []string{"", "/p/execute", "/p/cancel", "/p/retry-failed", "/p/items/i/revert"}
+			var caps struct {
+				Enabled  *bool                        `json:"fileops_enabled"`
+				Accounts []accounts.CapabilitySummary `json:"accounts"`
+			}
+			call(read, "GET", "/capabilities", nil, 200, "", &caps)
+			if caps.Enabled == nil || *caps.Enabled != enabled || len(caps.Accounts) != 2 || !caps.Accounts[0].Capabilities.FileInfo {
+				t.Fatalf("能力摘要错误 %+v", caps)
+			}
+			var catalog struct {
+				Result mcp.ToolsListResult `json:"result"`
+			}
+			call("", "POST", "/mcp", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, 200, "", &catalog)
+			wantCount := 19
+			if enabled {
+				wantCount = 24
+			}
+			if len(catalog.Result.Tools) != wantCount {
+				t.Fatalf("管理员工具数 %d", len(catalog.Result.Tools))
+			}
+			for _, key := range []string{read, operate, org, rec, combined.Key} {
+				call(key, "PUT", policy, nil, 403, "admin_session_required", nil)
+				call(key, "GET", policy, nil, 200, "", nil)
+				call(key, "GET", plans, nil, 200, "", nil)
+				call(key, "GET", plans+"/unknown", nil, 404, "not_found", nil)
+				call(key, "GET", plans+"/unknown/items", nil, 404, "not_found", nil)
+			}
+			for _, key := range []string{read, operate} {
+				for _, suffix := range writes {
+					call(key, "POST", plans+suffix, nil, 403, "insufficient_scope", nil)
+				}
+			}
+			call(org, "POST", plans+"/p/items/i/revert", nil, 403, "insufficient_scope", nil)
+			var info fileops.Inspection
+			call(read, "GET", inspect, nil, 200, "", &info)
+			if info.FileID != "21" || info.ParentCID != "11" || len(info.Ancestors) != 3 || info.ChecksumAvailable || len(info.AllowedOperations) != 0 || info.ChannelUsed != provider.ChannelOpenAPI {
+				t.Fatalf("只读详情错误 %+v", info)
+			}
+			var dirs fileopsapi.Directory
+			call(read, "GET", "/accounts/demo/dirs?cid=11", nil, 200, "", &dirs)
+			if dirs.Total != 3 || !dirs.Capabilities.RecycleRevert || dirs.ChannelUsed != dirs.Capabilities.Channel {
+				t.Fatalf("列目录能力错误 %+v", dirs)
+			}
+			if !enabled {
+				call("", "PUT", policy, nil, 409, "fileops_disabled", nil)
+				for _, key := range []string{"", org, rec, combined.Key} {
+					for _, suffix := range writes {
+						if key == org && strings.HasSuffix(suffix, "/revert") {
+							continue
+						}
+						call(key, "POST", plans+suffix, nil, 409, "fileops_disabled", nil)
+					}
+				}
+				if env.Writes() != 0 || info.UnavailableReasons["move"] != "fileops_disabled" {
+					t.Fatal("未启用时发生写入或能力判断错误")
+				}
+				return
+			}
+
+			cfg := fileops.Policy{Enabled: true, AllowedRootCIDs: []string{"10"}, AllowedActions: []string{"mkdir", "rename", "move", "move_and_rename"}, AllowRecycle: true}
+			call("", "PUT", policy, cfg, 200, "", nil)
+			call("", "PUT", root+"/policies/other", cfg, 200, "", nil)
+			for key, want := range map[string][]string{org: {"rename", "move", "move_and_rename"}, rec: {"recycle"}, "": {"rename", "move", "move_and_rename", "recycle"}} {
+				call(key, "GET", inspect, nil, 200, "", &info)
+				if !slices.Equal(info.AllowedOperations, want) {
+					t.Fatalf("可用动作 %v，预期 %v", info.AllowedOperations, want)
+				}
+			}
+			organize := fileops.CreatePlanRequest{AccountID: "demo", Items: []fileops.ItemInput{
+				{Action: "mkdir", TargetParentCID: "10", TargetName: "archive"},
+				{Action: "rename", FileID: "21", TargetName: "episode.mkv"},
+				{Action: "move", FileID: "22", TargetParentCID: "12"},
+			}}
+			recycle := fileops.CreatePlanRequest{AccountID: "demo", Items: []fileops.ItemInput{{Action: "recycle", FileID: "21"}}}
+			call(org, "POST", plans, recycle, 403, "insufficient_scope", nil)
+			for _, i := range organize.Items {
+				call(rec, "POST", plans, fileops.CreatePlanRequest{AccountID: "demo", Items: []fileops.ItemInput{i}}, 403, "insufficient_scope", nil)
+			}
+			call(org, "POST", plans, fileops.CreatePlanRequest{AccountID: "other", Items: organize.Items}, 403, "out_of_authorized_scope", nil)
+			call(narrow, "POST", plans, fileops.CreatePlanRequest{AccountID: "demo", Items: organize.Items[2:]}, 403, "out_of_authorized_scope", nil)
+			call(combined.Key, "POST", plans, fileops.CreatePlanRequest{AccountID: "demo", Items: []fileops.ItemInput{{Action: "move", FileID: "23", TargetParentCID: "12"}}}, 403, "out_of_authorized_scope", nil)
+
+			var plan fileops.Plan
+			call(org, "POST", plans, organize, 201, "", &plan)
+			if env.Writes() != 0 || plan.PlanDigest == "" || len(plan.Items) != 3 || len(plan.PlannedMkdirs) != 1 {
+				t.Fatalf("预览失败 %+v", plan)
+			}
+			path := plans + "/" + plan.ID
+			confirm := fileops.ExecuteRequest{PlanDigest: plan.PlanDigest, IdempotencyKey: "example-first"}
+			call(rec, "POST", path+"/execute", confirm, 403, "insufficient_scope", nil)
+			call(rec, "POST", path+"/cancel", nil, 403, "insufficient_scope", nil)
+			env.FailNextRename()
+			call(org, "POST", path+"/execute", confirm, 202, "", nil)
+			wait := func() {
+				t.Helper()
+				waitStatus(t, 5*time.Second, func() bool {
+					call(read, "GET", path, nil, 200, "", &plan)
+					return plan.Status != "running"
+				})
+			}
+			wait()
+			var failed fileops.Page[fileops.Item]
+			call(read, "GET", path+"/items?status=failed", nil, 200, "", &failed)
+			if failed.Total != 1 || failed.Items[0].Action != "rename" || plan.SucceededCount != 2 {
+				t.Fatalf("部分失败结果错误 %+v", plan)
+			}
+			call(rec, "POST", path+"/retry-failed", nil, 403, "insufficient_scope", nil)
+			call(org, "POST", path+"/retry-failed", nil, 202, "", nil)
+			wait()
+			if plan.SucceededCount != 3 || env.Writes() != 4 {
+				t.Fatalf("失败重试结果错误 %+v", plan)
+			}
+			call(rec, "POST", plans, recycle, 201, "", &plan)
+			path = plans + "/" + plan.ID
+			confirm = fileops.ExecuteRequest{PlanDigest: plan.PlanDigest, IdempotencyKey: "example-second"}
+			call(rec, "POST", path+"/execute", confirm, 409, "recycle_confirmation_required", nil)
+			confirm.ConfirmRecycle, confirm.ExpectedRecycleCount = true, 1
+			call(org, "POST", path+"/execute", confirm, 403, "insufficient_scope", nil)
+			call(rec, "POST", path+"/execute", confirm, 202, "", nil)
+			wait()
+			if len(plan.Items) != 1 || plan.Items[0].RecycleItemID == "" || plan.Items[0].RecoveryHint == nil {
+				t.Fatalf("未获取回收凭据 %+v", plan)
+			}
+			revert := path + "/items/" + plan.Items[0].ID + "/revert"
+			call(org, "POST", revert, nil, 403, "insufficient_scope", nil)
+			call(issue("cloud_recycle", "12"), "POST", revert, nil, 403, "out_of_authorized_scope", nil)
+			var item fileops.Item
+			call(rec, "POST", revert, nil, 200, "", &item)
+			if item.Status != "reverted" || env.Writes() != 6 {
+				t.Fatalf("还原失败 %+v", item)
+			}
+			var diag struct {
+				Ops struct {
+					Enabled bool           `json:"enabled"`
+					Plans   int            `json:"total_plans"`
+					Counts  fileops.Counts `json:"summary"`
+				} `json:"fileops"`
+			}
+			data := call(read, "GET", "/diagnostics/export", nil, 200, "", &diag)
+			if !diag.Ops.Enabled || diag.Ops.Plans != 2 || diag.Ops.Counts.RevertedCount != 1 {
+				t.Fatalf("诊断统计错误 %+v", diag)
+			}
+			for _, secret := range []string{org, rec, "demo-cut.mkv", "episode.mkv", "demo.srt", plan.PlanDigest, "example-second", "sample-hidden"} {
+				if bytes.Contains(data, []byte(secret)) {
+					t.Fatal("诊断泄露明细")
+				}
+			}
+		})
+	}
+}
+
+func TestInspectWithoutFileOpsModule(t *testing.T) {
+	env := fileopstest.New(t, false)
+	srv := server.New(server.Options{Accounts: env.Accounts, Auth: env.Auth})
+	_, key, err := env.Auth.CreateAPIKey(t.Context(), authweb.CreateAPIKeyInput{Name: "demo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("GET", "/api/v1/accounts/demo/files/21", nil)
+	req.Header.Set("Authorization", "Bearer "+key)
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	var info fileops.Inspection
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &info) != nil || info.FileID != "21" || len(info.AllowedOperations) != 0 || info.UnavailableReasons["rename"] != "fileops_disabled" {
+		t.Fatalf("只读回退错误 %d %s", w.Code, w.Body)
 	}
 }

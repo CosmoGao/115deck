@@ -18,6 +18,7 @@ import (
 	"github.com/CosmoGao/115deck/internal/db"
 	"github.com/CosmoGao/115deck/internal/download"
 	"github.com/CosmoGao/115deck/internal/events"
+	"github.com/CosmoGao/115deck/internal/fileops"
 	"github.com/CosmoGao/115deck/internal/lock"
 	"github.com/CosmoGao/115deck/internal/mcp"
 	"github.com/CosmoGao/115deck/internal/module"
@@ -40,6 +41,7 @@ type Options struct {
 	Events               events.Bus
 	Download             *download.Service
 	Offline              *offline.Service
+	FileOps              *fileops.Service
 	MCP                  *mcp.Server
 	StaticFS             fs.FS
 	Logger               *slog.Logger
@@ -71,7 +73,7 @@ type insightsPatrolProvider interface {
 	Patrol() *insightsmod.PatrolService
 }
 
-// New 组装 API、全路由三层最小权限矩阵、Streamable HTTP MCP 端点与内嵌前端静态路由。
+// New 组装 API、全路由四层最小权限矩阵、Streamable HTTP MCP 端点与内嵌前端静态路由。
 func New(opts Options) *Server {
 	if opts.Registry == nil {
 		opts.Registry = module.NewRegistry()
@@ -80,7 +82,7 @@ func New(opts Options) *Server {
 		opts.Logger = slog.Default()
 	}
 
-	// 若未显式传入 Download / Offline 服务，尝试从已注册模块中自动发现。
+	// 从已注册模块发现领域服务。文件管理使用与模块相同的服务和开关。
 	var syncSched *syncmod.Scheduler
 	var insightsPatrol *insightsmod.PatrolService
 	for _, m := range opts.Registry.Modules() {
@@ -93,6 +95,9 @@ func New(opts Options) *Server {
 			if p, ok := m.(offlineServiceProvider); ok {
 				opts.Offline = p.Service()
 			}
+		}
+		if p, ok := m.(interface{ Service() *fileops.Service }); ok && m.Meta().ID == "fileops" {
+			opts.FileOps = p.Service()
 		}
 		if syncSched == nil {
 			if p, ok := m.(syncSchedulerProvider); ok {
@@ -118,6 +123,7 @@ func New(opts Options) *Server {
 			Insights: insightsPatrol,
 			Download: opts.Download,
 			Offline:  opts.Offline,
+			FileOps:  opts.FileOps,
 		})
 	}
 
@@ -153,7 +159,7 @@ func New(opts Options) *Server {
 				rr.Get("/events", s.handleEvents)
 				rr.Get("/settings", s.handleGetSettings)
 				rr.Get("/diagnostics/export", s.handleExportDiagnostics)
-				// Streamable HTTP MCP 入口：外层要求至少 ScopeRead，工具级 read/operate 权限由 MCP 内核二次强检。
+				// Streamable HTTP MCP 入口：外层要求至少 ScopeRead，工具级权限由 MCP 内核二次强检。
 				rr.Post("/mcp", s.mcpServer.HandleHTTP)
 			})
 
@@ -168,7 +174,7 @@ func New(opts Options) *Server {
 				s.mountAPIKeyRoutes(adminR)
 			})
 
-			// 3. 账号与各 DeckModule 路由均严格按三层最小权限矩阵挂载。
+			// 3. 账号与各 DeckModule 路由均严格按四层最小权限矩阵挂载。
 			s.mountAccountRoutes(pr)
 			s.mountModuleRoutes(pr)
 		})
@@ -194,6 +200,11 @@ func (s *Server) mountModuleRoutes(r chi.Router) {
 			continue
 		}
 		r.Route("/modules/"+meta.ID, func(mr chi.Router) {
+			if meta.ID == "fileops" {
+				mr.Use(authweb.RequireScope(authweb.ScopeRead))
+				m.RegisterRoutes(fileOpsRouter{mr, s.opts.FileOps != nil && s.opts.FileOps.Enabled()})
+				return
+			}
 			if s.opts.Auth != nil {
 				if meta.ID == "notify" {
 					// 通知渠道配置修改与测试发送属于高敏管理操作，仅限管理员 Session。
@@ -292,6 +303,7 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		"accounts":         accountCaps,
 		"auth":             authInfo,
 		"download_storage": dlStorage,
+		"fileops_enabled":  s.opts.FileOps != nil && s.opts.FileOps.Enabled(),
 	})
 }
 

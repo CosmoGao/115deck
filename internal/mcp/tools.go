@@ -16,6 +16,7 @@ import (
 	"github.com/CosmoGao/115deck/internal/authweb"
 	"github.com/CosmoGao/115deck/internal/buildinfo"
 	"github.com/CosmoGao/115deck/internal/download"
+	"github.com/CosmoGao/115deck/internal/fileops"
 	"github.com/CosmoGao/115deck/internal/insights/compare"
 	"github.com/CosmoGao/115deck/internal/insights/naming"
 	"github.com/CosmoGao/115deck/internal/insights/snapshot"
@@ -27,6 +28,7 @@ import (
 	"github.com/CosmoGao/115deck/internal/provider"
 	"github.com/CosmoGao/115deck/internal/redact"
 	"github.com/CosmoGao/115deck/internal/risk"
+	"github.com/CosmoGao/115deck/internal/server/fileopsapi"
 )
 
 func (s *Server) registerDefaultTools() {
@@ -179,7 +181,7 @@ func (s *Server) registerDefaultTools() {
 	s.registerTool(authweb.ScopeRead, ToolDefinition{
 		Name:        "deck_list_offline_tasks",
 		Description: "查询本地离线下载编排历史与聚合统计；传入 account_id 时可按需附带远端离线配额与只读远端任务进度（来源 URL 已脱敏）。",
-		InputSchema: objectSchema(map[string]any{
+		InputSchema: offlineQuerySchema(objectSchema(map[string]any{
 			"account_id":     propString("可选按 115 账号 ID 过滤；查询配额或远端任务时必填"),
 			"status":         propString("可选按本地编排状态过滤"),
 			"include_quota":  propBool("是否同时查询远端离线配额（需提供 account_id），默认 false"),
@@ -187,7 +189,7 @@ func (s *Server) registerDefaultTools() {
 			"remote_page":    propInt("远端任务列表页码，默认 1", 1),
 			"page":           propInt("本地历史页码，默认 1", 1),
 			"page_size":      propInt("本地历史每页条数，默认 20，最大 100", 1),
-		}, nil),
+		}, nil)),
 		Annotations: readOnlyHints,
 	}, s.toolListOfflineTasks)
 
@@ -220,7 +222,7 @@ func (s *Server) registerDefaultTools() {
 	s.registerTool(authweb.ScopeOperate, ToolDefinition{
 		Name:        "deck_start_compare",
 		Description: "受控异步启动本地 :ro 源目录与云端快照缓存的零流量离线比对（需 operate 权限；严格零写入源盘）。",
-		InputSchema: objectSchema(map[string]any{
+		InputSchema: compareSchema(objectSchema(map[string]any{
 			"account_id":          propString("115 账号 ID"),
 			"snapshot_id":         propString("可选指定云端快照 ID"),
 			"sync_job_id":         propString("可选关联既有同步任务 ID 以继承本地源配置"),
@@ -229,23 +231,23 @@ func (s *Server) registerDefaultTools() {
 			"remote_path_display": propString("远端展示路径"),
 			"verify_sha1":         propBool("是否开启全量 SHA-1 比对，默认 true"),
 			"exclude_rules":       propStringArray("可选自定义排除规则列表"),
-		}, []string{"account_id"}),
+		}, []string{"account_id"})),
 		Annotations: operateHints,
 	}, s.toolStartCompare)
 
 	s.registerTool(authweb.ScopeOperate, ToolDefinition{
 		Name:        "deck_start_naming_audit",
 		Description: "受控异步启动本地 :ro 目录或云端快照的 115 命名兼容性深度体检（需 operate 权限；只读分析不改文件）。",
-		InputSchema: objectSchema(map[string]any{
+		InputSchema: namingSchema(objectSchema(map[string]any{
 			"source_type":         propEnum("体检来源类型", []string{"local", "remote_snapshot"}),
-			"account_id":          propString("115 账号 ID（remote_snapshot 必填）"),
+			"account_id":          propString("远端体检账号 ID，可从快照或同步任务继承"),
 			"snapshot_id":         propString("可选云端快照 ID"),
 			"sync_job_id":         propString("可选关联同步任务 ID"),
 			"local_root":          propString("可选本地只读目录（local 且未传 sync_job_id 时必填）"),
 			"remote_cid":          propString("远端根 CID，默认 0"),
 			"remote_path_display": propString("远端展示路径"),
 			"exclude_rules":       propStringArray("可选排除规则列表"),
-		}, []string{"source_type"}),
+		}, []string{"source_type"})),
 		Annotations: operateHints,
 	}, s.toolStartNamingAudit)
 
@@ -260,15 +262,52 @@ func (s *Server) registerDefaultTools() {
 	s.registerTool(authweb.ScopeOperate, ToolDefinition{
 		Name:        "deck_submit_offline_task",
 		Description: "受控批量提交 115 离线下载/转存任务至指定目标目录（支持 magnet/ed2k/http(s)/ftp/thunder，严格云端零删改；需 operate 权限）。",
-		InputSchema: objectSchema(map[string]any{
+		InputSchema: offlineSubmitSchema(objectSchema(map[string]any{
 			"account_id":          propString("115 账号 ID"),
 			"url":                 propString("单条离线下载链接（与 urls 二选一）"),
 			"urls":                propStringArray("批量离线下载链接列表（单次上限 50 条）"),
 			"target_cid":          propString("目标 115 目录 CID，默认 0"),
 			"target_path_display": propString("目标目录展示名，默认 /"),
-		}, []string{"account_id"}),
+		}, []string{"account_id"})),
 		Annotations: operateHints,
 	}, s.toolSubmitOfflineTask)
+}
+
+// 复合输入中的必填项取决于来源或查询模式。
+func anyRequired(fields ...string) []any {
+	branches := make([]any, 0, len(fields))
+	for _, field := range fields {
+		branches = append(branches, map[string]any{"required": []string{field}})
+	}
+	return branches
+}
+
+func compareSchema(schema map[string]any) map[string]any {
+	schema["anyOf"] = anyRequired("local_root", "sync_job_id")
+	return schema
+}
+
+func namingSchema(schema map[string]any) map[string]any {
+	schema["oneOf"] = []any{
+		map[string]any{"properties": map[string]any{"source_type": map[string]any{"const": "local"}}, "anyOf": anyRequired("local_root", "sync_job_id")},
+		map[string]any{"properties": map[string]any{"source_type": map[string]any{"const": "remote_snapshot"}}, "anyOf": anyRequired("account_id", "snapshot_id", "sync_job_id")},
+	}
+	return schema
+}
+
+func offlineQuerySchema(schema map[string]any) map[string]any {
+	var conditions []any
+	for _, field := range []string{"include_quota", "include_remote"} {
+		conditions = append(conditions, map[string]any{"required": []string{field}, "properties": map[string]any{field: map[string]any{"const": true}}})
+	}
+	schema["if"] = map[string]any{"anyOf": conditions}
+	schema["then"] = map[string]any{"required": []string{"account_id"}}
+	return schema
+}
+
+func offlineSubmitSchema(schema map[string]any) map[string]any {
+	schema["oneOf"] = anyRequired("url", "urls")
+	return schema
 }
 
 func downloadTaskSchema() map[string]any {
@@ -382,6 +421,7 @@ func (s *Server) toolGetStatus(ctx context.Context, principal authweb.Principal,
 		"modules":          mods,
 		"capabilities":     caps,
 		"download_storage": dlStorage,
+		"fileops_enabled":  s.deps.FileOps != nil && s.deps.FileOps.Enabled(),
 	}, nil
 }
 
@@ -441,7 +481,7 @@ func (s *Server) toolListRemoteDirs(ctx context.Context, _ authweb.Principal, ra
 	if in.Limit > 200 {
 		in.Limit = 200
 	}
-	return s.deps.Accounts.ListRemoteDirs(ctx, in.AccountID, in.CID, in.Offset, in.Limit, in.OnlyDirs)
+	return fileopsapi.ListDirs(ctx, s.deps.Accounts, in.AccountID, in.CID, in.Offset, in.Limit, in.OnlyDirs)
 }
 
 func (s *Server) toolGetSyncSummary(ctx context.Context, _ authweb.Principal, rawArgs json.RawMessage) (any, error) {
@@ -1207,6 +1247,9 @@ func (s *Server) toolSubmitOfflineTask(ctx context.Context, _ authweb.Principal,
 	if in.AccountID == "" {
 		return nil, invalidParams("account_id is required")
 	}
+	if (strings.TrimSpace(in.URL) != "") == (len(in.URLs) > 0) {
+		return nil, invalidParams("supply either url or urls")
+	}
 	if s.deps.Offline == nil {
 		return nil, errors.New("offline service is not configured")
 	}
@@ -1376,14 +1419,50 @@ func (s *Server) collectSensitiveLiterals(ctx context.Context) []string {
 	return out
 }
 
+type scrubLiteralsKey struct{}
+
+// 只清洗字符串值。整体替换 JSON 文本会破坏转义、字段名和执行所需的计划摘要。
+func (s *Server) scrubPayload(ctx context.Context, payload any) []byte {
+	dec := json.NewDecoder(bytes.NewReader(mustMarshalJSON(payload)))
+	dec.UseNumber()
+	var data any
+	if err := dec.Decode(&data); err != nil {
+		return mustMarshalJSON(nil)
+	}
+	var scrub func(any) any
+	scrub = func(v any) any {
+		switch x := v.(type) {
+		case string:
+			return s.scrubText(ctx, x)
+		case []any:
+			for j, value := range x {
+				x[j] = scrub(value)
+			}
+		case map[string]any:
+			for k, value := range x {
+				x[k] = scrub(value)
+			}
+		}
+		return v
+	}
+	return mustMarshalJSON(scrub(data))
+}
+
 func (s *Server) scrubText(ctx context.Context, raw string) string {
 	if strings.TrimSpace(raw) == "" {
 		return ""
+	}
+	if literals, ok := ctx.Value(scrubLiteralsKey{}).(func() []string); ok {
+		return redact.SanitizeHostPaths(raw, literals()...)
 	}
 	return redact.SanitizeHostPaths(raw, s.collectSensitiveLiterals(ctx)...)
 }
 
 func (s *Server) classifyToolError(ctx context.Context, err error) (string, string) {
+	var code fileops.ErrorCode
+	if errors.As(err, &code) {
+		return string(code), string(code)
+	}
 	msg := s.scrubText(ctx, err.Error())
 	switch {
 	case errors.Is(err, provider.ErrAuthExpired):

@@ -22,6 +22,7 @@ import (
 	"github.com/CosmoGao/115deck/internal/db"
 	"github.com/CosmoGao/115deck/internal/download"
 	"github.com/CosmoGao/115deck/internal/events"
+	"github.com/CosmoGao/115deck/internal/fileops"
 	"github.com/CosmoGao/115deck/internal/insights/compare"
 	"github.com/CosmoGao/115deck/internal/insights/naming"
 	"github.com/CosmoGao/115deck/internal/insights/snapshot"
@@ -30,6 +31,7 @@ import (
 	"github.com/CosmoGao/115deck/internal/mcp"
 	"github.com/CosmoGao/115deck/internal/module"
 	downloadmod "github.com/CosmoGao/115deck/internal/modules/download"
+	fileopsmod "github.com/CosmoGao/115deck/internal/modules/fileops"
 	insightsmod "github.com/CosmoGao/115deck/internal/modules/insights"
 	"github.com/CosmoGao/115deck/internal/modules/notify"
 	offlinemod "github.com/CosmoGao/115deck/internal/modules/offline"
@@ -39,6 +41,7 @@ import (
 	"github.com/CosmoGao/115deck/internal/provider/openapi"
 	"github.com/CosmoGao/115deck/internal/risk"
 	"github.com/CosmoGao/115deck/internal/server"
+	"github.com/CosmoGao/115deck/internal/server/fileopsapi"
 	"github.com/CosmoGao/115deck/internal/transfer"
 	"github.com/CosmoGao/115deck/web"
 )
@@ -341,6 +344,26 @@ func runServer() error {
 		return fmt.Errorf("register offline module: %w", err)
 	}
 
+	fileOpsSvc := fileops.NewService(fileops.ServiceConfig{
+		DB: database, Accounts: accountMgr, EventBus: eventBus, Enabled: cfg.EnableCloudFileOps,
+	})
+	fileOpsMod := fileopsmod.NewModule(fileOpsSvc, fileopsapi.ActorFromContext)
+	if err := fileOpsMod.Start(appCtx); err != nil {
+		offlineMod.Stop(context.Background())
+		downloadMod.Stop(context.Background())
+		insightsModule.Stop(context.Background())
+		scheduler.Stop(context.Background())
+		return fmt.Errorf("start fileops module: %w", err)
+	}
+	if err := registry.Register(fileOpsMod); err != nil {
+		fileOpsMod.Stop(context.Background())
+		offlineMod.Stop(context.Background())
+		downloadMod.Stop(context.Background())
+		insightsModule.Stop(context.Background())
+		scheduler.Stop(context.Background())
+		return fmt.Errorf("register fileops module: %w", err)
+	}
+
 	mcpServer := mcp.NewServer(mcp.Dependencies{
 		Config:    cfg,
 		DB:        database,
@@ -355,11 +378,13 @@ func runServer() error {
 		Storage:   storageSvc,
 		Download:  downloadSvc,
 		Offline:   offlineSvc,
+		FileOps:   fileOpsSvc,
 	})
 
 	// 8. 装配内嵌前端静态资源与 HTTP 服务。
 	staticFS, err := web.DistFS()
 	if err != nil {
+		fileOpsMod.Stop(context.Background())
 		downloadMod.Stop(context.Background())
 		offlineMod.Stop(context.Background())
 		insightsModule.Stop(context.Background())
@@ -378,6 +403,7 @@ func runServer() error {
 		Events:             eventBus,
 		Download:           downloadSvc,
 		Offline:            offlineSvc,
+		FileOps:            fileOpsSvc,
 		MCP:                mcpServer,
 		StaticFS:           staticFS,
 		Logger:             logger,
@@ -414,6 +440,7 @@ func runServer() error {
 	select {
 	case serveErr := <-errCh:
 		cancelApp()
+		fileOpsMod.Stop(context.Background())
 		downloadMod.Stop(context.Background())
 		offlineMod.Stop(context.Background())
 		insightsModule.Stop(context.Background())
@@ -424,6 +451,7 @@ func runServer() error {
 		cancelApp()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 		defer cancel()
+		fileOpsMod.Stop(shutdownCtx)
 		downloadMod.Stop(shutdownCtx)
 		offlineMod.Stop(shutdownCtx)
 		insightsModule.Stop(shutdownCtx)

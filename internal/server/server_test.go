@@ -125,10 +125,11 @@ func TestHealthCapabilitiesAPINotFoundAndSPAFallback(t *testing.T) {
 		t.Fatalf("expected 200 on /api/v1/capabilities, got %d: %s", rec.Code, rec.Body.String())
 	}
 	var caps struct {
-		Version      string              `json:"version"`
-		Modules      []module.ModuleMeta `json:"modules"`
-		Capabilities []module.Capability `json:"capabilities"`
-		Auth         struct {
+		FileOpsEnabled *bool               `json:"fileops_enabled"`
+		Version        string              `json:"version"`
+		Modules        []module.ModuleMeta `json:"modules"`
+		Capabilities   []module.Capability `json:"capabilities"`
+		Auth           struct {
 			Kind    string   `json:"kind"`
 			Scopes  []string `json:"scopes"`
 			IsAdmin bool     `json:"is_admin"`
@@ -147,6 +148,9 @@ func TestHealthCapabilitiesAPINotFoundAndSPAFallback(t *testing.T) {
 	}
 	if caps.Auth.Kind != "session" || !caps.Auth.IsAdmin || len(caps.Auth.Scopes) != 2 {
 		t.Fatalf("unexpected capabilities auth payload: %+v", caps.Auth)
+	}
+	if caps.FileOpsEnabled == nil || *caps.FileOpsEnabled {
+		t.Fatal("未装配文件管理时应显式返回关闭")
 	}
 	if caps.DownloadStorage.Configured || caps.DownloadStorage.Enabled {
 		t.Fatalf("expected disabled download_storage when unconfigured, got %+v", caps.DownloadStorage)

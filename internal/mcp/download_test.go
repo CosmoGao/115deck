@@ -68,7 +68,7 @@ func (c mcpTestClient) rpc(t *testing.T, key, method string, params, result any)
 func (c mcpTestClient) downloadRequirements(t *testing.T, readKey, operateKey string) map[string][]string {
 	t.Helper()
 	var readList mcp.ToolsListResult
-	if resp := c.rpc(t, readKey, "tools/list", nil, &readList); resp.Error != nil || len(readList.Tools) != 11 {
+	if resp := c.rpc(t, readKey, "tools/list", nil, &readList); resp.Error != nil || len(readList.Tools) != 13 {
 		t.Fatalf("read tools/list: %v, tools=%d", resp.Error, len(readList.Tools))
 	}
 	for _, tool := range readList.Tools {
@@ -91,7 +91,7 @@ func (c mcpTestClient) downloadRequirements(t *testing.T, readKey, operateKey st
 			InputSchema schema
 		}
 	}
-	if resp := c.rpc(t, operateKey, "tools/list", nil, &catalog); resp.Error != nil || len(catalog.Tools) != 17 {
+	if resp := c.rpc(t, operateKey, "tools/list", nil, &catalog); resp.Error != nil || len(catalog.Tools) != 19 {
 		t.Fatalf("operate tools/list: %v, tools=%d", resp.Error, len(catalog.Tools))
 	}
 	for _, tool := range catalog.Tools {
