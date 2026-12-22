@@ -43,16 +43,16 @@
 ## 2. 系统健康、管理员鉴权与能力发现
 
 ### `GET /api/v1/health`（`public`）
-返回服务版本、SQLite WAL 状态（`schema_version: 3`）与 `flock` 独占锁状态。
+返回服务版本、SQLite WAL 状态（`schema_version: 4`）与 `flock` 独占锁状态。
 - **响应 `200 OK`**（异常降级时 `503`）：
   ```json
   {
     "status": "ok",
-    "version": "dev",
-    "commit": "dev",
-    "build_date": "unknown",
+    "version": "0.4.0",
+    "commit": "<release-commit>",
+    "build_date": "<build-date-utc>",
     "go_version": "go1.24.9",
-    "db": { "status": "ok", "journal_mode": "wal", "foreign_keys": true, "synchronous": 2, "schema_version": 3 },
+    "db": { "status": "ok", "journal_mode": "wal", "foreign_keys": true, "synchronous": 2, "schema_version": 4 },
     "lock": { "held": true, "status": "ok" }
   }
   ```
@@ -84,17 +84,17 @@
 - **响应 `200 OK`**：`{ "user": { "id": "...", "username": "admin" } }`
 
 ### `GET /api/v1/capabilities`（`read`）
-返回所有已注册的 `DeckModule`（`notify`、`sync`、`insights`、`download`、`offline`）、已启用能力集合、账号能力摘要、当前调用主体认证范围 `auth` 以及独立下载卷隔离诊断 `download_storage`。
+返回所有已注册的 `DeckModule`（`notify`、`sync`、`insights`、`download`、`offline`、`fileops`）、云端整理部署开关 `fileops_enabled`、已启用能力集合、账号能力摘要、当前调用主体认证范围 `auth` 以及独立下载卷隔离诊断 `download_storage`。
 - **响应 `200 OK`**：
   ```json
   {
-    "version": "dev",
+    "version": "0.4.0",
     "modules": [
       { "id": "notify", "name": "通知告警", "version": "0.1.0", "enabled": true, "required_capabilities": [], "provided_capabilities": ["notify"] },
       { "id": "sync", "name": "单向增量同步", "version": "0.1.0", "enabled": true, "required_capabilities": ["upload"], "provided_capabilities": ["upload"] },
       { "id": "insights", "name": "盘库与治理", "version": "0.2.0", "enabled": true, "required_capabilities": [], "provided_capabilities": ["insights", "export_dir"] },
-      { "id": "download", "name": "校验补全下载", "version": "<module-version>", "enabled": true, "required_capabilities": ["download_url"], "provided_capabilities": ["download_url"] },
-      { "id": "offline", "name": "离线下载编排", "version": "<module-version>", "enabled": true, "required_capabilities": ["offline_task"], "provided_capabilities": ["offline_task"] },
+      { "id": "download", "name": "校验补全下载", "version": "0.3.0", "enabled": true, "required_capabilities": ["download_url"], "provided_capabilities": ["download_url"] },
+      { "id": "offline", "name": "离线下载编排", "version": "0.3.0", "enabled": true, "required_capabilities": ["offline_task"], "provided_capabilities": ["offline_task"] },
       { "id": "fileops", "name": "云端文件管理", "version": "0.4.0", "enabled": true, "required_capabilities": ["cloud_fileops"], "provided_capabilities": ["cloud_fileops"] }
     ],
     "fileops_enabled": false,

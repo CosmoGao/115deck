@@ -2,7 +2,7 @@
 
 ## 范围与默认行为
 
-`fileops` 是独立的 `DeckModule`，声明 `CapCloudFileOps`（`cloud_fileops`）。部署默认关闭。该文档定义完整版本的目标契约，第一阶段只提供配置、迁移、可选协议、实时详情与通知基础。此时即使打开开关，也没有挂载文件管理路由或工具。
+`fileops` 是独立的 `DeckModule`，声明 `CapCloudFileOps`（`cloud_fileops`）。v0.4.0 默认关闭云端整理。模块已注册，仍可查询文件详情和历史计划。请登录后通过 `GET /api/v1/capabilities` 的 `fileops_enabled` 核对部署开关。模块元数据中的 `enabled` 仅表示路由已挂载。
 
 本地源盘始终以 `:ro` 使用。同步 `sync` 仍只增不删、冲突只记录，`insights` 仍只读，离线比对不访问网络。`download` 仍写独立下载卷并校验 SHA-1，`offline` 仍只新增和查询任务。这些模块都不会自动提交整理计划。文件管理不重新上传、不覆盖、不批量改目录名，不提供永久删除或清空回收站能力。沿用 Go 1.24、无 CGO 的 SQLite WAL 和现有前端工具链，不引入新依赖。
 
@@ -73,7 +73,7 @@ erDiagram
 
 ## 统一入口与审计
 
-以下为目标接口。除账号详情外，REST 路径均相对 `/api/v1/modules/fileops`。CLI 使用 `115deck fileops`，MCP 的 HTTP 和 stdio 复用同一服务端权限检查。WebUI 通过比对结果多选或工作台创建计划，在确认窗口展示摘要、数量与风险，订阅进度并分页核对明细。
+除账号详情外，REST 路径均相对 `/api/v1/modules/fileops`。CLI 使用 `115deck fileops`，MCP 的 HTTP 和 stdio 复用同一服务端权限检查。WebUI 通过比对结果多选或工作台创建计划，在确认窗口展示摘要、数量与风险，订阅进度并分页核对明细。
 
 | REST | MCP | CLI | 权限 |
 | --- | --- | --- | --- |
@@ -87,7 +87,7 @@ erDiagram
 
 未授权工具不出现在 MCP 列表，调用时再次校验。REST 权限不足返回 `403 insufficient_scope`，上游登录失效沿用 `409 upstream_auth_expired`。每次授权、确认、步骤和还原写脱敏 `audit_events`。受控计划明细保存核对所需的前像和回执，日志、诊断和通知均不复制明细。SSE 订阅 `fileops.plan_updated`。通知订阅键 `fileops` 对应 `fileops.plan_completed`、`fileops.plan_failed`、`fileops.item_reverted`，只输出固定文案和七项数值计数，不转发账号、文件名、路径、密钥、摘要或错误原文。
 
-## 交付顺序
+## 实施与验证顺序
 
 1. 归档设计及[双通道模拟核验](protocol-spike-v0.4.md)，提供默认关闭开关、004 迁移、协议与通知。
 2. 并行实现细粒度密钥授权和计划引擎、模块。通过调用方权限模型解耦。

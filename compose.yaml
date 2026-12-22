@@ -1,6 +1,6 @@
 services:
   115deck:
-    # 生产部署建议固定发布版本（如 ghcr.io/cosmogao/115deck:v0.3.0）或对应的多架构镜像摘要。
+    # 生产部署建议固定发布版本（如 ghcr.io/cosmogao/115deck:v0.4.0）或对应的多架构镜像摘要。
     image: ghcr.io/cosmogao/115deck:latest
     # build: .
     container_name: 115deck

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: 115Deck API
-  version: "0.4-dev"
+  version: "0.4.0"
   summary: 115Deck 单容器个人/家庭 NAS 115 网盘统一增值工作台 REST、SSE 与 MCP API 规范
   description: |
     115Deck v0.4 完整 HTTP API 规范（Apache-2.0）。
