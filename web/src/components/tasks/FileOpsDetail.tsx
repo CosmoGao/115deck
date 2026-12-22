@@ -97,7 +97,7 @@ function Confirmation({ intent, plan, blocked, onClose, onSuccess, refresh }: {
   }
 
   return <ConfirmDialog open title={title} description={description} confirmLabel={label}
-    confirmDisabled={disabled} danger={recycle || intent.type === "cancel"} loading={busy}
+    confirmDisabled={disabled} danger={recycle || intent.type === "cancel"} loading={busy} reserveLoadingWidth
     onCancel={onClose} onConfirm={() => void submit()}>
     <div className="flex flex-col gap-3 wrap-anywhere">
       {error && <div id="fileops-operation-error" tabIndex={-1}><AlertBanner tone="danger">{error}</AlertBanner></div>}

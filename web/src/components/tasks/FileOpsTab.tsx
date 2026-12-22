@@ -45,7 +45,7 @@ function Inspect({ account }: { account: AccountView }) {
             onChange={(e) => { setFile(e.target.value); setInfo(undefined); setError(""); }} />
         </Field>
       </div>
-      <Button type="submit" loading={busy} loadingText="核对中…">按 ID 核对</Button>
+      <Button type="submit" loading={busy} loadingText="核对中…" reserveLoadingWidth>按 ID 核对</Button>
     </form>
     {info && <div className="deck-subpanel flex flex-col gap-2" aria-busy={busy}>
       <strong role="status">{info.name} · {info.is_dir ? "目录" : "文件"} · {formatBytes(info.size)}</strong>

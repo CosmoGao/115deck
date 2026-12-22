@@ -75,7 +75,9 @@ export function FileOpsPreview({ policy, actions, selection, onClose, onCreated 
       description="预览仅保存到本地。请在下一步核对每项变更，确认后才会写入云端。"
       onClose={draft.requestClose} footer={<>
         <Button disabled={busy} onClick={draft.requestClose}>取消</Button>
-        <Button type="submit" form="fileops-preview" variant="primary" loading={busy} loadingText="生成中…">生成预览（{count}）</Button>
+        <Button type="submit" form="fileops-preview" variant="primary" loading={busy} loadingText="生成中…" reserveLoadingWidth>
+          生成预览（{count}）
+        </Button>
       </>}>
       <form id="fileops-preview" onSubmit={preview} noValidate className="flex flex-col gap-4 wrap-anywhere">
         {error && <div id="preview-error" tabIndex={-1}><AlertBanner tone="danger">{error}</AlertBanner></div>}
