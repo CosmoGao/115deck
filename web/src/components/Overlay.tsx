@@ -256,6 +256,7 @@ export function ConfirmDialog({
   cancelLabel = "取消",
   danger = true,
   loading = false,
+  reserveLoadingWidth,
   onConfirm,
   onCancel,
   children,
@@ -268,6 +269,7 @@ export function ConfirmDialog({
   cancelLabel?: string;
   danger?: boolean;
   loading?: boolean;
+  reserveLoadingWidth?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
   children?: ReactNode;
@@ -300,6 +302,7 @@ export function ConfirmDialog({
             disabled={confirmDisabled}
             loading={loading}
             loadingText="处理中…"
+            reserveLoadingWidth={reserveLoadingWidth}
             onClick={onConfirm}
           >
             {confirmLabel}
