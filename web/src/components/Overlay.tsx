@@ -105,11 +105,20 @@ function useOverlayFocusManagement({
       }
     };
 
+    // 调整视口时，已有焦点不会再次触发 onFocus，需主动避开操作底栏。
+    const revealField = () => {
+      const field = document.activeElement;
+      if (field?.matches("input, textarea, select") && containerRef.current?.contains(field)) {
+        field.scrollIntoView({ block: "nearest" });
+      }
+    };
+    window.addEventListener("resize", revealField);
     document.addEventListener("keydown", onKeyDown, true);
 
     return () => {
       window.cancelAnimationFrame(frame);
       document.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("resize", revealField);
       const idx = overlayStack.lastIndexOf(token);
       if (idx === -1) return;
       overlayStack.splice(idx, 1);
@@ -149,8 +158,8 @@ function OverlayContent({
     <div
       className="deck-overlay-content"
       onFocus={(event) => {
-        // 短视口中浏览器可能只滚动到插入点，确保多行输入的整个焦点环可见。
-        if (event.target instanceof HTMLTextAreaElement && event.currentTarget.clientHeight) {
+        // 短视口中浏览器可能只滚动到插入点，确保字段的整个焦点环可见。
+        if (event.currentTarget.clientHeight && event.target.matches("textarea, input, select")) {
           event.target.scrollIntoView({ block: "nearest" });
         }
       }}
@@ -243,9 +252,11 @@ export function ConfirmDialog({
   title,
   description,
   confirmLabel,
+  confirmDisabled = false,
   cancelLabel = "取消",
   danger = true,
   loading = false,
+  reserveLoadingWidth,
   onConfirm,
   onCancel,
   children,
@@ -254,9 +265,11 @@ export function ConfirmDialog({
   title: string;
   description: string;
   confirmLabel: string;
+  confirmDisabled?: boolean;
   cancelLabel?: string;
   danger?: boolean;
   loading?: boolean;
+  reserveLoadingWidth?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
   children?: ReactNode;
@@ -286,8 +299,10 @@ export function ConfirmDialog({
           </button>
           <Button
             variant={danger ? "danger" : "primary"}
+            disabled={confirmDisabled}
             loading={loading}
             loadingText="处理中…"
+            reserveLoadingWidth={reserveLoadingWidth}
             onClick={onConfirm}
           >
             {confirmLabel}

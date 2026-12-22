@@ -222,7 +222,8 @@ function AppInner() {
     );
   }, [capabilities]);
 
-  const tasksEnabled = downloadEnabled || offlineEnabled;
+  const fileOpsEnabled = capabilities?.fileops_enabled === true;
+  const tasksEnabled = downloadEnabled || offlineEnabled || capabilities?.fileops_enabled !== undefined;
 
   const notifyEnabled = useMemo(() => {
     if (!capabilities) return false;
@@ -243,7 +244,7 @@ function AppInner() {
       list.push({ route: "insights", label: "盘库与治理", icon: <IconInsights size={20} /> });
     }
     if (tasksEnabled) {
-      list.push({ route: "tasks", label: "下载与离线", icon: <IconCloudDownload size={20} /> });
+      list.push({ route: "tasks", label: "下载与云端任务", icon: <IconCloudDownload size={20} /> });
     }
     list.push({ route: "connections", label: "连接与凭证", icon: <IconLink size={20} /> });
     list.push({ route: "settings", label: "通知与设置", icon: <IconSettings size={20} /> });
@@ -428,6 +429,7 @@ function AppInner() {
                 }
               >
                 <InsightsPage
+                  fileOpsEnabled={fileOpsEnabled}
                   initialParams={location.params}
                   syncEnabled={syncEnabled}
                   downloadEnabled={downloadEnabled}
@@ -441,12 +443,13 @@ function AppInner() {
                   <div className="deck-main-inner">
                     <div className="deck-card flex items-center gap-2" role="status" aria-live="polite">
                       <span className="deck-spinner" aria-hidden="true" />
-                      <span className="deck-text-muted">正在加载下载与离线模块…</span>
+                      <span className="deck-text-muted">正在加载任务模块…</span>
                     </div>
                   </div>
                 }
               >
                 <TasksPage
+                  fileOpsEnabled={fileOpsEnabled}
                   initialParams={location.params}
                   downloadEnabled={downloadEnabled}
                   offlineEnabled={offlineEnabled}
@@ -458,6 +461,8 @@ function AppInner() {
               <ConnectionsPage onAccountsChanged={() => void refreshCapabilities()} />
             ) : (
               <SettingsPage
+                isAdmin={capabilities?.auth?.is_admin === true}
+                fileOpsEnabled={fileOpsEnabled}
                 notifyEnabled={notifyEnabled}
                 initialParams={location.params}
                 onNavigateTab={(query) => navigate("settings", query)}

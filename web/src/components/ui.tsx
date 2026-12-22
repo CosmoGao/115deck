@@ -10,6 +10,7 @@ interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   iconOnly?: boolean;
   loading?: boolean;
   loadingText?: string;
+  reserveLoadingWidth?: boolean;
 }
 
 export function Button({
@@ -18,6 +19,7 @@ export function Button({
   iconOnly = false,
   loading = false,
   loadingText,
+  reserveLoadingWidth = false,
   disabled,
   className = "",
   children,
@@ -36,6 +38,7 @@ export function Button({
     .filter(Boolean)
     .join(" ");
 
+  const spinner = loading ? <span className="deck-spinner" aria-hidden="true" /> : null;
   return (
     <button
       type={type}
@@ -44,8 +47,18 @@ export function Button({
       aria-busy={loading ? "true" : undefined}
       {...rest}
     >
-      {loading ? <span className="deck-spinner" aria-hidden="true" /> : null}
-      {loading && loadingText ? loadingText : children}
+      {reserveLoadingWidth && loadingText ? (
+        // 两种文案占同一格，按较宽的一种布局。隐藏的内容不参与无障碍名称计算。
+        <span className="inline-grid place-items-center">
+          <span className={`col-start-1 row-start-1 ${loading ? "invisible" : ""}`}>{children}</span>
+          <span className={`col-start-1 row-start-1 inline-flex items-center gap-2 ${loading ? "" : "invisible"}`}>
+            {spinner ?? <span className="size-[var(--icon-sm)]" />}
+            {loadingText}
+          </span>
+        </span>
+      ) : (
+        <>{spinner}{loading && loadingText ? loadingText : children}</>
+      )}
     </button>
   );
 }

@@ -18,6 +18,7 @@ import {
   IconTrash,
 } from "../components/Icons";
 import { ConfirmDialog, Drawer } from "../components/Overlay";
+import { FileOpsPolicyTab } from "../components/settings/FileOpsPolicyTab";
 import { ApiKeysTab } from "../components/settings/ApiKeysTab";
 import { useToast } from "../components/Toast";
 import {
@@ -31,10 +32,10 @@ import {
 } from "../components/ui";
 import { ALL_NOTIFY_EVENTS, formatDateTime, notifyEventLabel } from "../utils/format";
 
-type SettingsTab = "notify" | "api-keys" | "risk" | "security" | "diagnostics";
+type SettingsTab = "fileops" | "notify" | "api-keys" | "risk" | "security" | "diagnostics";
 
 function parseSettingsTab(raw: string | null, notifyEnabled: boolean): SettingsTab {
-  if (raw === "api-keys" || raw === "risk" || raw === "security" || raw === "diagnostics") {
+  if (raw === "fileops" || raw === "api-keys" || raw === "risk" || raw === "security" || raw === "diagnostics") {
     return raw;
   }
   if (raw === "notify" && notifyEnabled) {
@@ -49,12 +50,16 @@ interface HeaderPair {
 }
 
 export function SettingsPage({
+  isAdmin,
+  fileOpsEnabled,
   notifyEnabled,
   initialParams,
   onNavigateTab,
   themePreference,
   onChangeThemePreference,
 }: {
+  isAdmin: boolean;
+  fileOpsEnabled: boolean;
   notifyEnabled: boolean;
   initialParams: URLSearchParams;
   onNavigateTab: (query: Record<string, string | undefined>) => void;
@@ -455,6 +460,7 @@ export function SettingsPage({
   const tabs: Array<{ id: SettingsTab; label: string; count?: number }> = [
     ...(notifyEnabled ? [{ id: "notify" as const, label: "通知告警渠道", count: channels.length }] : []),
     { id: "api-keys", label: "API Key 与 CLI / MCP", count: apiKeysCount },
+    { id: "fileops", label: "云端整理策略" },
     { id: "risk", label: "全局风控阈值" },
     { id: "security", label: "安全与外观" },
     { id: "diagnostics", label: "脱敏诊断导出" },
@@ -664,6 +670,10 @@ export function SettingsPage({
           onCloseCreateDrawer={() => setApiKeyCreateOpen(false)}
           onCountChange={setApiKeysCount}
         />
+      ) : null}
+
+      {activeTab === "fileops" ? (
+        <FileOpsPolicyTab isAdmin={isAdmin} enabled={fileOpsEnabled} initialAccount={initialParams.get("account_id")} />
       ) : null}
 
       {/* 3. 全局风控默认阈值 */}

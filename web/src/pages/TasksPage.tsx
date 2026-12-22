@@ -3,19 +3,21 @@ import { api, type AccountView, type DownloadStorageStatus } from "../api";
 import { IconLink, IconPlus, IconRefresh, IconShield } from "../components/Icons";
 import { useTaskQuery } from "../components/tasks/useTaskQuery";
 import { DownloadTab } from "../components/tasks/DownloadTab";
+import { FileOpsTab } from "../components/tasks/FileOpsTab";
 import { OfflineTab } from "../components/tasks/OfflineTab";
 import { AlertBanner, Badge, Button } from "../components/ui";
 import type { AppRoute } from "../router";
 import { useLiveStream } from "../sse";
 import { accountStatusBadge, formatChannelName, formatRoutingMode } from "../utils/format";
 
-export type TasksTabKey = "download" | "offline";
+export type TasksTabKey = "download" | "offline" | "fileops";
 
 function resolveTasksTab(
   raw: string | null,
   downloadEnabled: boolean,
   offlineEnabled: boolean
 ): TasksTabKey {
+  if (raw === "fileops" || (!downloadEnabled && !offlineEnabled)) return "fileops";
   if (raw === "offline" && offlineEnabled) return "offline";
   if (raw === "download" && downloadEnabled) return "download";
   return downloadEnabled ? "download" : "offline";
@@ -23,12 +25,14 @@ function resolveTasksTab(
 
 export function TasksPage({
   initialParams,
+  fileOpsEnabled,
   downloadEnabled,
   offlineEnabled,
   onNavigateTab,
   onNavigate,
 }: {
   initialParams: URLSearchParams;
+  fileOpsEnabled: boolean;
   downloadEnabled: boolean;
   offlineEnabled: boolean;
   onNavigateTab: (query: Record<string, string | undefined>) => void;
@@ -41,7 +45,7 @@ export function TasksPage({
   );
   const [selectedAccountId, setSelectedAccountId] = useState<string>(() => initialParams.get("account_id") ?? "");
   const [pendingCompareRunId, setPendingCompareRunId] = useState<string | undefined>(
-    () => initialParams.get("compare_run_id") ?? undefined
+    () => activeTab === "download" ? initialParams.get("compare_run_id") ?? undefined : undefined
   );
 
   const [accounts, setAccounts] = useState<AccountView[]>([]);
@@ -65,7 +69,7 @@ export function TasksPage({
       setSelectedAccountId(paramAcc);
     }
     const cmpId = initialParams.get("compare_run_id");
-    if (cmpId && downloadEnabled && consumedCompareRef.current !== cmpId) {
+    if (nextTab === "download" && cmpId && downloadEnabled && consumedCompareRef.current !== cmpId) {
       consumedCompareRef.current = cmpId;
       setPendingCompareRunId(cmpId);
       setActiveTab("download");
@@ -139,12 +143,17 @@ export function TasksPage({
         activeCount: offlineSummary?.active_tasks,
       });
     }
+    list.push({ id: "fileops", label: "云端整理" });
     return list;
   }, [downloadEnabled, offlineEnabled, downloadSummary, offlineSummary]);
 
+  const runId = activeTab === "fileops" ? initialParams.get("compare_run_id") : null;
+  const queryCompare = useCallback(() => api.getCompare(runId!), [runId]);
+  const compare = useTaskQuery(runId ? queryCompare : null, refreshSignal);
+  const accountId = compare.data?.run.account_id ?? selectedAccountId;
   const selectedAccount = useMemo(
-    () => accounts.find((a) => a.id === selectedAccountId) ?? null,
-    [accounts, selectedAccountId]
+    () => accounts.find((a) => a.id === accountId) ?? null,
+    [accounts, accountId]
   );
 
   const storageReady = Boolean(
@@ -156,6 +165,7 @@ export function TasksPage({
   );
 
   const switchTab = (tab: TasksTabKey) => {
+    if (tab === activeTab) return;
     setActiveTab(tab);
     onNavigateTab({
       tab,
@@ -202,14 +212,13 @@ export function TasksPage({
   }, [initialParams, onNavigateTab, selectedAccountId]);
 
   return (
-    <div className="deck-main-inner">
+    <div className={activeTab === "fileops" ? "deck-main-inner deck-fileops-page" : "deck-main-inner"}>
       {/* 统一页面头部（全局刷新 + 唯一主操作按钮） */}
       <div className="deck-page-header">
         <div className="deck-page-header-copy">
-          <h1 className="deck-page-title">下载与离线</h1>
+          <h1 className="deck-page-title">下载与云端任务</h1>
           <p className="deck-page-desc">
-            在独立物理隔离的 <span className="font-mono-code">/downloads</span> 卷执行带全量 SHA-1
-            校验的断点续传补全下载，并统一编排 115 云端离线下载任务。
+            管理校验补全下载、离线任务和授权范围内的云端整理计划。
           </p>
         </div>
         <div className="deck-page-actions">
@@ -251,7 +260,7 @@ export function TasksPage({
       ) : null}
 
       {/* 顶部全局账号筛选器与安全红线上下文条 */}
-      <section className="deck-insights-bar" aria-label="下载与离线账号筛选及安全边界">
+      <section className="deck-insights-bar" aria-label="任务账号筛选及安全边界">
         <div className="deck-insights-bar-main">
           <div className="deck-insights-account-picker">
             <label htmlFor="tasks-account-select" className="deck-label whitespace-nowrap">
@@ -260,8 +269,11 @@ export function TasksPage({
             <select
               id="tasks-account-select"
               className="deck-select deck-select-compact deck-select-auto min-w-[200px]"
-              value={selectedAccountId}
-              onChange={(e) => setSelectedAccountId(e.target.value)}
+              value={accountId}
+              onChange={(e) => {
+                setSelectedAccountId(e.target.value);
+                if (activeTab === "fileops") onNavigateTab({ tab: activeTab, account_id: e.target.value });
+              }}
               disabled={accounts.length === 0}
             >
               {accounts.length === 0 ? (
@@ -295,7 +307,7 @@ export function TasksPage({
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <Badge tone="info">
             <IconShield size={16} />
-            <span>源盘 :ro 零写入 · 云端零删改</span>
+            <span>{activeTab === "fileops" ? (fileOpsEnabled ? "已开启 · 确认后执行" : "当前只读") : "源盘 :ro 零写入 · 云端零删改"}</span>
           </Badge>
         </div>
       </section>
@@ -319,7 +331,7 @@ export function TasksPage({
       <div
         className="deck-tabs"
         role="tablist"
-        aria-label="下载与离线子视图"
+        aria-label="任务子视图"
         onKeyDown={(e) => {
           const idx = tabDefs.findIndex((t) => t.id === activeTab);
           if (idx === -1) return;
@@ -391,6 +403,21 @@ export function TasksPage({
           onCloseCreateDrawer={() => setDownloadCreateOpen(false)}
           onDataChanged={download.retry}
           onNavigate={onNavigate}
+        />
+      ) : activeTab === "fileops" ? (
+        <FileOpsTab
+          key={accountId + initialParams.toString()}
+          account={selectedAccount}
+          accounts={accounts}
+          enabled={fileOpsEnabled}
+          refreshSignal={refreshSignal}
+          compare={compare}
+          params={initialParams}
+          onSettings={() => onNavigate("settings", { tab: "fileops", account_id: accountId })}
+          onClearCompare={() => {
+            setSelectedAccountId(accountId);
+            onNavigateTab({ tab: "fileops", account_id: accountId });
+          }}
         />
       ) : offlineEnabled ? (
         <OfflineTab

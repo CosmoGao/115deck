@@ -10,6 +10,7 @@ import {
   type TreeSnapshot,
 } from "../../api";
 import type { AppRoute } from "../../router";
+import { useTaskQuery } from "../tasks/useTaskQuery";
 import { useLiveStream } from "../../sse";
 import {
   COMPARE_CATEGORIES,
@@ -47,6 +48,7 @@ export function CompareTab({
   accounts,
   syncJobs,
   selectedAccountId,
+  fileOpsEnabled,
   downloadEnabled,
   refreshSignal,
   createDrawerOpen,
@@ -58,6 +60,7 @@ export function CompareTab({
   accounts: AccountView[];
   syncJobs: SyncJobView[];
   selectedAccountId: string;
+  fileOpsEnabled: boolean;
   downloadEnabled: boolean;
   refreshSignal: number;
   createDrawerOpen: boolean;
@@ -149,6 +152,21 @@ export function CompareTab({
     () => visibleRuns.find((r) => r.id === selectedRunId) ?? visibleRuns[0] ?? null,
     [visibleRuns, selectedRunId]
   );
+
+  const runAccount = selectedRun?.account_id;
+  const loadPolicy = useCallback(() => api.getFileOpsPolicy(runAccount!), [runAccount]);
+  const policy = useTaskQuery(fileOpsEnabled && runAccount ? loadPolicy : null, refreshSignal);
+  const [selection, setSelection] = useState<{ action: "organize" | "recycle"; ids: number[] } | null>(null);
+  useEffect(() => setSelection(null), [selectedRun?.id, selectedAccountId]);
+  const canOrganize = policy.data?.allowed_actions.some((a) => a !== "mkdir");
+  const canRecycle = policy.data?.allow_recycle;
+  const disabledReason = !fileOpsEnabled ? "云端文件管理默认关闭，需配置 DECK_ENABLE_CLOUD_FILEOPS=true。"
+    : selectedRun?.status !== "completed" ? "比对完成后可勾选条目。"
+    : policy.loading ? "正在读取账号策略…"
+    : policy.error ? "读取账号策略失败，请刷新后重试。"
+    : !policy.data?.enabled ? "请先在设置中启用此账号的云端整理策略。"
+    : !canOrganize && !canRecycle ? "此账号未授权移动、改名或回收。"
+    : "";
 
   const loadRuns = useCallback(
     async (silent = false) => {
@@ -685,6 +703,28 @@ export function CompareTab({
             </form>
           </div>
 
+          <div className="deck-subpanel flex flex-col gap-2 wrap-anywhere">
+            <div className="flex flex-wrap items-center gap-2">
+              <Button disabled={!!disabledReason || !selection?.ids.length}
+                onClick={() => selection && onNavigate("tasks", {
+                  tab: "fileops", account_id: selectedRun.account_id,
+                  compare_run_id: selectedRun.id, item_ids: selection.ids.join(","), action: selection.action,
+                })}>
+                预览云端整理计划
+              </Button>
+              <span role="status">跨页已选 {selection?.ids.length ?? 0} 项
+                {selection && (selection.action === "recycle" ? " · 移入回收站" : " · 按本地路径整理")}
+              </span>
+              {selection && <Button compact variant="ghost" onClick={() => setSelection(null)}>清除选择</Button>}
+            </div>
+            <p className="m-0 deck-text-muted">
+              {disabledReason || [
+                canOrganize && "匹配或移动改名项可按本地相对路径整理。",
+                canRecycle && "云端独有项可单独预览回收。",
+                "两类操作分批勾选，仅处理显式选择的文件。每批最多 " + policy.data?.max_batch_items + " 项。",
+              ].filter(Boolean).join("")}
+            </p>
+          </div>
           {itemsError ? (
             <AlertBanner
               tone="danger"
@@ -739,11 +779,13 @@ export function CompareTab({
             />
           ) : (
             <>
+              <p className="m-0 deck-text-muted lg:hidden">可左右滑动表格查看完整对照。</p>
               <div className="deck-table-wrap">
                 <table className="deck-table">
                   <caption className="deck-table-caption-sr">本地与云端离线比对五分类明细列表</caption>
                   <thead>
                     <tr>
+                      <th scope="col">选择</th>
                       <th scope="col">分类</th>
                       <th scope="col">路径对照（本地 / 云端）</th>
                       <th scope="col" className="num">
@@ -759,9 +801,28 @@ export function CompareTab({
                   <tbody>
                     {items.map((item) => {
                       const meta = compareCategoryMeta(item.category);
+                      const action = item.category === "remote_only" ? "recycle"
+                        : ["matched", "moved_or_renamed"].includes(item.category) ? "organize" : null;
+                      const checked = selection?.ids.includes(item.id) ?? false;
+                      const allowed = action === "organize" ? canOrganize : canRecycle;
                       const primarySha1 = item.local_sha1 || item.remote_sha1 || "";
                       return (
-                        <tr key={item.id}>
+                        <tr key={item.id} data-selected={checked}>
+                          <td>
+                            {action && item.remote_file_id && item.run_id === selectedRun.id ? (
+                              <label className="deck-check-label min-w-11 justify-center">
+                                <input className="deck-checkbox" type="checkbox" checked={checked}
+                                  aria-label={`选择${item.rel_path || item.remote_path}（${action === "recycle" ? "回收" : "整理"}）`}
+                                  disabled={!!disabledReason || !allowed || itemsLoading || (!!selection && !checked &&
+                                    (selection.action !== action || selection.ids.length >= (policy.data?.max_batch_items ?? 0)))}
+                                  onChange={() => {
+                                    const ids = checked ? selection!.ids.filter((id) => id !== item.id)
+                                      : [...(selection?.ids ?? []), item.id];
+                                    setSelection(ids.length ? { ids, action } : null);
+                                  }} />
+                              </label>
+                            ) : "—"}
+                          </td>
                           <td>
                             <Badge tone={meta.tone}>{meta.shortLabel}</Badge>
                           </td>

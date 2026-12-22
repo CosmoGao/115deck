@@ -31,12 +31,14 @@ function parseInsightsTab(raw: string | null): InsightsTabKey {
 export function InsightsPage({
   initialParams,
   syncEnabled,
+  fileOpsEnabled,
   downloadEnabled,
   onNavigateTab,
   onNavigate,
 }: {
   initialParams: URLSearchParams;
   syncEnabled: boolean;
+  fileOpsEnabled: boolean;
   downloadEnabled: boolean;
   onNavigateTab: (query: Record<string, string | undefined>) => void;
   onNavigate: (route: AppRoute, query?: Record<string, string | undefined>) => void;
@@ -378,6 +380,7 @@ export function InsightsPage({
           accounts={accounts}
           syncJobs={syncJobs}
           selectedAccountId={selectedAccountId}
+          fileOpsEnabled={fileOpsEnabled}
           downloadEnabled={downloadEnabled}
           refreshSignal={refreshSignal}
           createDrawerOpen={compareCreateOpen}
