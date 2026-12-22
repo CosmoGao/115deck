@@ -32,55 +32,142 @@ func matchesEntry(i *Item, e provider.RecycleBinEntry) bool {
 		(!i.ChecksumAvailable || strings.EqualFold(i.BeforeSHA1, e.SHA1)) && !e.DeletedAt.IsZero()
 }
 
+// 回收站不保证按时间排序。完整分页取得 ID 集合，防止同秒的旧候选藏在后续页。
+// 只保留当前文件的候选明细。翻页时列表漂移、出现重复 ID 或页码异常均不可用于绑定。
+type binSnapshot struct {
+	ids        map[string]bool
+	candidates []provider.RecycleBinEntry
+	firstID    string
+}
+
+func (b binSnapshot) idsDigest() string {
+	ids := make([]string, 0, len(b.ids))
+	for id := range b.ids {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return digest(ids)
+}
+
+func (r remote) snapshotBin(ctx context.Context, i *Item) (binSnapshot, error) {
+	b := binSnapshot{ids: make(map[string]bool)}
+	var total int64
+	for {
+		offset := int64(len(b.ids))
+		page, err := r.bin(ctx, offset, provider.MaxListDirLimit)
+		if err != nil {
+			return binSnapshot{}, err
+		}
+		if offset == 0 {
+			total = page.Total
+		}
+		end := offset + int64(len(page.Entries))
+		if page.Total != total || end > total || page.HasMore != (end < total) {
+			return binSnapshot{}, ErrManual
+		}
+		for _, e := range page.Entries {
+			if !validCID(e.ID) || e.ID == "0" || b.ids[e.ID] {
+				return binSnapshot{}, ErrManual
+			}
+			if b.firstID == "" {
+				b.firstID = e.ID
+			}
+			b.ids[e.ID] = true
+			if matchesEntry(i, e) {
+				b.candidates = append(b.candidates, e)
+			}
+		}
+		if !page.HasMore {
+			return b, nil
+		}
+	}
+}
+
 func (x *execution) recycle(ctx context.Context, i *Item) error {
-	if i.StepState == "pending" {
-		if err := x.wait(ctx); err != nil {
-			return err
-		}
-		if err := x.checkSource(ctx, i); err != nil {
-			return err
-		}
-		probe, err := x.bin(ctx, 0, 1)
-		if err != nil {
-			return err
-		}
-		if err := x.guard(ctx, "recycle"); err != nil {
-			return err
-		}
-		started := x.svc.now()
-		res, err := x.pin.Recycle(ctx, i.FileID, i.BeforeParentCID)
-		if err != nil {
-			return err
-		}
-		// 先记回执，再读回收站。后续遇到风控或网络故障只恢复核验，不再移入。
-		i.StepState = "recycled_pending_verification"
-		i.receipt = res.RecycleItemID
-		if len(probe.Entries) > 0 {
-			i.previousID = probe.Entries[0].ID
-		}
-		i.RecoveryHint = &RecoveryHint{ParentCID: i.BeforeParentCID, DeletedAt: started,
-			Instructions: "保留期以 115 官方回收站为准，请在到期前通过官方客户端核对原目录、名称和时间后还原。"}
-		if err = x.save(i, "recycle_submitted"); err != nil {
+	switch i.StepState {
+	case "recycle_requested", "recycled_pending_verification":
+		// 重启、响应丢失或入站核验中断后，只允许读回核验。
+		return x.verifyReceipt(ctx, i)
+	case "pending":
+	default:
+		return ErrManual
+	}
+	if err := x.wait(ctx); err != nil {
+		return err
+	}
+	before, err := x.snapshotBin(ctx, i)
+	if errors.Is(err, ErrManual) {
+		return ErrRecoverability
+	}
+	if err != nil {
+		return err
+	}
+	// 长列表读完后再核实文件和原父目录，复用还原时的目录授权检查。
+	if err = x.checkSource(ctx, i); err != nil {
+		return err
+	}
+	if _, err = x.directory(ctx, i.BeforeParentCID); err != nil {
+		return err
+	}
+	probe, err := x.bin(ctx, 0, 1)
+	if err != nil {
+		return err
+	}
+	if probe.Total != int64(len(before.ids)) || len(probe.Entries) != min(1, len(before.ids)) ||
+		len(probe.Entries) > 0 && probe.Entries[0].ID != before.firstID {
+		return ErrRecoverability
+	}
+	// 先提交断点再发请求。即使进程在收到响应之前退出，也不能根据源文件消失判断跳过。
+	cp := &recycleCheckpoint{IDsDigest: before.idsDigest(), PreviousMatches: map[string]bool{}}
+	for _, e := range before.candidates {
+		cp.PreviousMatches[e.ID] = true
+	}
+	i.StepState, i.checkpoint = "recycle_requested", cp
+	i.RecoveryHint = &RecoveryHint{ParentCID: i.BeforeParentCID, DeletedAt: x.svc.now(),
+		Instructions: "保留期以 115 官方回收站为准，请在到期前通过官方客户端核对原目录、名称和时间后还原。"}
+	if err = x.save(i, "recycle_requested"); err != nil {
+		return err
+	}
+	// 提交断点期间也可能收到取消或策略变更，发请求前最后复查。
+	if err = x.guard(ctx, "recycle"); err != nil {
+		i.StepState, i.checkpoint, i.RecoveryHint = "pending", nil, nil
+		return err
+	}
+	res, err := x.pin.Recycle(ctx, i.FileID, i.BeforeParentCID)
+	if err != nil {
+		if ctx.Err() != nil || isRisk(err) || provider.IsAuthExpired(err) || errors.Is(err, provider.ErrRecycleWarning) {
 			return err
 		}
 		return x.verifyReceipt(ctx, i)
 	}
-	if i.StepState != "recycled_pending_verification" || i.RecoveryHint == nil {
-		return ErrManual
+	i.StepState = "recycled_pending_verification"
+	cp.Receipt = res.RecycleItemID
+	if err = x.save(i, "recycle_submitted"); err != nil {
+		return err
 	}
 	return x.verifyReceipt(ctx, i)
 }
 
 func (x *execution) verifyReceipt(ctx context.Context, i *Item) error {
-	page, err := x.bin(ctx, 0, 100)
+	cp := i.checkpoint
+	if cp == nil || cp.IDsDigest == "" || i.RecoveryHint == nil {
+		return ErrManual
+	}
+	if _, err := x.pin.GetFileInfo(ctx, i.FileID); !errors.Is(err, provider.ErrNotFound) {
+		if err != nil {
+			return err
+		}
+		return ErrManual
+	}
+	after, err := x.snapshotBin(ctx, i)
 	if err != nil {
 		return err
 	}
 	start := i.RecoveryHint.DeletedAt
 	var match *provider.RecycleBinEntry
-	for j := range page.Entries {
-		e := &page.Entries[j]
-		if e.ID == i.previousID || !matchesEntry(i, *e) || e.DeletedAt.Before(start.Truncate(time.Second)) || e.DeletedAt.After(start.Add(2*time.Minute)) {
+	for j := range after.candidates {
+		e := &after.candidates[j]
+		if cp.PreviousMatches[e.ID] || e.DeletedAt.Before(start.Truncate(time.Second)) || e.DeletedAt.After(start.Add(2*time.Minute)) {
 			continue
 		}
 		if match != nil {
@@ -88,11 +175,16 @@ func (x *execution) verifyReceipt(ctx context.Context, i *Item) error {
 		}
 		match = e
 	}
-	if match == nil || i.receipt != "" && i.receipt != match.ID {
+	if match == nil || cp.Receipt != "" && cp.Receipt != match.ID {
+		return ErrManual
+	}
+	// 去掉唯一候选后必须与移入前的全部 ID 完全一致。列表延迟或并发增删均交人工确认。
+	delete(after.ids, match.ID)
+	if after.idsDigest() != cp.IDsDigest {
 		return ErrManual
 	}
 	i.RecycleItemID = match.ID
-	i.receipt, i.previousID = "", ""
+	i.checkpoint = nil
 	i.RecoveryHint.DeletedAt = match.DeletedAt
 	i.RecoveryHint.RevertEndpoint = "/api/v1/modules/fileops/plans/" + x.plan.ID + "/items/" + i.ID + "/revert"
 	return nil
@@ -166,7 +258,7 @@ func (s *Service) RevertRecycledItem(ctx context.Context, a ActorAuth, id, itemI
 	if err = r.free(ctx, i.BeforeParentCID, i.BeforeName); err != nil {
 		return nil, err
 	}
-	if err = x.refresh(ctx, "recycle"); err != nil {
+	if err = x.refresh(ctx, "recycle", 1); err != nil {
 		return nil, err
 	}
 	if err = x.save(i, "revert_requested"); err != nil {

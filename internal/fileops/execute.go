@@ -28,10 +28,10 @@ func (x *execution) guard(ctx context.Context, action string) error {
 	if status != "running" {
 		return ErrState
 	}
-	return x.refresh(ctx, action)
+	return x.refresh(ctx, action, p.TotalItems)
 }
 
-func (x *execution) refresh(ctx context.Context, action string) error {
+func (x *execution) refresh(ctx context.Context, action string, batchSize int) error {
 	p, err := x.svc.GetPolicy(ctx, x.plan.AccountID)
 	if err != nil {
 		return err
@@ -40,7 +40,7 @@ func (x *execution) refresh(ctx context.Context, action string) error {
 	if err = g.allow(action); err != nil {
 		return err
 	}
-	if !slices.Equal(p.AllowedRootCIDs, x.policy.AllowedRootCIDs) || p.MaxBatchItems < x.plan.TotalItems {
+	if !slices.Equal(p.AllowedRootCIDs, x.policy.AllowedRootCIDs) || p.MaxBatchItems < batchSize {
 		return ErrOutOfScope
 	}
 	return nil
@@ -177,7 +177,7 @@ func (x *execution) child(ctx context.Context, i *Item, parent, name string, d *
 			if err = x.guard(ctx, i.Action); err != nil {
 				return "", err
 			}
-			if err = x.refresh(ctx, "mkdir"); err != nil {
+			if err = x.refresh(ctx, "mkdir", x.plan.TotalItems); err != nil {
 				return "", err
 			}
 			res, err := x.pin.Mkdir(ctx, parent, name)

@@ -273,6 +273,10 @@ func (s *Service) InspectFile(ctx context.Context, a ActorAuth, account, id stri
 		if err == nil {
 			err = g.scope(f)
 		}
+		// 根自身没有可复核的祖先链，无法保证根下文件移入后的受控还原。
+		if err == nil && op == "recycle" && f.ParentCID == "0" && !f.IsDir {
+			err = ErrAncestors
+		}
 		if err == nil && f.IsDir != (op == "mkdir") {
 			err = ErrorCode("incompatible_file_type")
 		}

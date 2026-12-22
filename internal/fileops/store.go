@@ -203,7 +203,7 @@ func scanItem(row scanner) (Item, error) {
 	if err == nil && hint != "" {
 		var rec recoveryRecord
 		err = json.Unmarshal([]byte(hint), &rec)
-		i.RecoveryHint, i.receipt, i.previousID = &rec.RecoveryHint, rec.Receipt, rec.PreviousID
+		i.RecoveryHint, i.checkpoint = &rec.RecoveryHint, rec.Checkpoint
 	}
 	return i, err
 }

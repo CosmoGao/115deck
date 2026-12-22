@@ -126,28 +126,33 @@ type RecoveryHint struct {
 	RevertEndpoint string    `json:"revert_endpoint,omitempty"`
 }
 
-// 未经列表核实的回执和探测时已存在的条目只供内部断点使用。
+// 只持久化核对所需的标识与摘要，不在计划响应中暴露回收站历史。
+type recycleCheckpoint struct {
+	IDsDigest       string          `json:"ids_digest"`
+	PreviousMatches map[string]bool `json:"previous_matches,omitempty"`
+	Receipt         string          `json:"receipt,omitempty"`
+}
+
 type recoveryRecord struct {
 	RecoveryHint
-	Receipt    string `json:"receipt,omitempty"`
-	PreviousID string `json:"previous_id,omitempty"`
+	Checkpoint *recycleCheckpoint `json:"checkpoint,omitempty"`
 }
 
 type Item struct {
 	ItemSpec
-	receipt, previousID string
-	StepState           string               `json:"step_state"`
-	ActualParentCID     string               `json:"actual_parent_cid"`
-	ActualName          string               `json:"actual_name"`
-	RecycleItemID       string               `json:"recycle_item_id,omitempty"`
-	RecoveryHint        *RecoveryHint        `json:"recovery_hint,omitempty"`
-	RevertedAt          string               `json:"reverted_at,omitempty"`
-	Status              string               `json:"status"`
-	ReasonCode          string               `json:"reason_code"`
-	ErrorMessage        string               `json:"error_message"`
-	Attempts            int                  `json:"attempts"`
-	ChannelUsed         provider.ChannelType `json:"channel_used"`
-	ExecutedAt          string               `json:"executed_at,omitempty"`
+	checkpoint      *recycleCheckpoint
+	StepState       string               `json:"step_state"`
+	ActualParentCID string               `json:"actual_parent_cid"`
+	ActualName      string               `json:"actual_name"`
+	RecycleItemID   string               `json:"recycle_item_id,omitempty"`
+	RecoveryHint    *RecoveryHint        `json:"recovery_hint,omitempty"`
+	RevertedAt      string               `json:"reverted_at,omitempty"`
+	Status          string               `json:"status"`
+	ReasonCode      string               `json:"reason_code"`
+	ErrorMessage    string               `json:"error_message"`
+	Attempts        int                  `json:"attempts"`
+	ChannelUsed     provider.ChannelType `json:"channel_used"`
+	ExecutedAt      string               `json:"executed_at,omitempty"`
 }
 
 type Counts struct {

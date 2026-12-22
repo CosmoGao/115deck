@@ -23,7 +23,7 @@ func (x *execution) save(i *Item, event string) error {
 	ts := s.timestamp()
 	hint := ""
 	if i.RecoveryHint != nil {
-		hint = encode(recoveryRecord{*i.RecoveryHint, i.receipt, i.previousID})
+		hint = encode(recoveryRecord{RecoveryHint: *i.RecoveryHint, Checkpoint: i.checkpoint})
 	}
 	err := s.immediate(ctx, func(c *sql.Conn) error {
 		res, err := c.ExecContext(ctx, `UPDATE fileops_plan_items SET step_state=?,actual_parent_cid=?,actual_name=?,recycle_item_id=?,

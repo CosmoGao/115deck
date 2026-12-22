@@ -367,6 +367,9 @@ func (b *preview) build(ctx context.Context, inputs []ItemInput, ids []int64) er
 			return err
 		}
 		if i.Action == "recycle" {
+			if _, err := b.directory(ctx, i.BeforeParentCID); err != nil {
+				return err
+			}
 			continue
 		}
 		key, err := b.target(ctx, i)
