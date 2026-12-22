@@ -25,7 +25,7 @@ type CloudProvider interface {
 }
 
 // DirTreeExporter 定义可选的云端目录树异步导出协议扩展接口（仅用于 v0.2 只读盘库能力探测）。
-// 严禁在此接口或底层适配器扩展任何云端删除、移动、覆盖或重命名方法。
+// 本接口保持只读，不得通过它提供文件管理写操作。
 type DirTreeExporter interface {
 	// StartExportDir 提交指定根目录的异步目录树导出请求，返回导出任务 ID。
 	StartExportDir(ctx context.Context, req ExportDirRequest) (*ExportDirTask, error)
@@ -35,7 +35,7 @@ type DirTreeExporter interface {
 }
 
 // DownloadURLProvider 定义可选的 115 文件临时下载直链获取协议扩展接口（v0.3）。
-// 严禁在此接口或底层适配器扩展任何云端删除、移动、覆盖或重命名方法。
+// 本接口保持只读，不得通过它提供文件管理写操作。
 type DownloadURLProvider interface {
 	// GetDownloadURL 根据文件 PickCode 获取绑定 User-Agent 的临时下载直链。
 	GetDownloadURL(ctx context.Context, pickCode string) (*DownloadURLResult, error)
@@ -52,4 +52,22 @@ type OfflineTaskProvider interface {
 
 	// OfflineQuota 只读查询当前账号的离线下载配额信息。
 	OfflineQuota(ctx context.Context) (*OfflineQuotaInfo, error)
+}
+
+// FileInfoProvider 提供单项实时只读核验。权限判断必须使用真实祖先链。
+type FileInfoProvider interface {
+	GetFileInfo(ctx context.Context, fileID string) (*FileInfo, error)
+}
+
+// CloudFileMutator 每次只操作一个文件。业务层须通过锁定通道执行。
+type CloudFileMutator interface {
+	Rename(ctx context.Context, fileID, newName string) (*RenameResult, error)
+	Move(ctx context.Context, fileID, targetCID string) (*MoveResult, error)
+}
+
+// CloudRecycleProvider 仅支持移入、分页探测和单项还原。
+type CloudRecycleProvider interface {
+	Recycle(ctx context.Context, fileID, parentCID string) (*RecycleResult, error)
+	ListRecycleBin(ctx context.Context, offset, limit int64) (*RecycleBinListing, error)
+	RevertRecycleBin(ctx context.Context, recycleItemID string) (*RevertRecycleResult, error)
 }

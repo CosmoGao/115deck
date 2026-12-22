@@ -708,6 +708,19 @@ func (m *Manager) ResumeRisk(ctx context.Context, accountID string) (*AccountVie
 	return m.GetAccount(ctx, accountID)
 }
 
+// InspectRemoteFile 只读查询实时文件详情，认证失效时沿用列目录的状态更新与通知逻辑。
+func (m *Manager) InspectRemoteFile(ctx context.Context, accountID, fileID string) (*provider.FileInfo, error) {
+	router, err := m.GetRouter(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	info, err := router.GetFileInfo(ctx, fileID)
+	if provider.IsAuthExpired(err) {
+		_ = m.MarkAuthExpired(ctx, accountID, resolveAuthChannel(err, router), err.Error())
+	}
+	return info, err
+}
+
 // ListRemoteDirs 经双模通道路由器列举 115 远端目录内容。
 func (m *Manager) ListRemoteDirs(ctx context.Context, accountID, cid string, offset, limit int64, onlyDirs bool) (*provider.DirListing, error) {
 	router, err := m.GetRouter(ctx, accountID)

@@ -6,15 +6,20 @@ import (
 	"strings"
 )
 
+// 文件管理字段还可能以表单或带转义引号的 JSON 形式出现在错误摘要中。
+const fileOpsFields = `plan_digest|(?:preview_|execute_)?idempotency_key|(?:confirm|confirmation|fileops|revert|recycle)_token|pick_?code|recycle_item_id|rb_pass|before_sha1|before_name|actual_name|target_name|dir_name|file_name|new_name|parent_name|before_path_display|target_rel_path|rel_dir|recovery_hint|files_new_name\[[0-9]+\]`
+
 var (
-	cookieKVPattern   = regexp.MustCompile(`(?i)\b(UID|CID|SEID|KID)\s*=\s*[^;\s,'"]+`)
-	bearerPattern     = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+`)
-	apiKeyPattern     = regexp.MustCompile(`dk_live_[A-Za-z0-9_-]+`)
-	jsonSecretPattern = regexp.MustCompile(`(?i)"(access_token|refresh_token|app_id|appid|client_id|secret|password|cookie|authorization|token|webhook_url)"\s*:\s*"[^"]*"`)
-	kvSecretPattern   = regexp.MustCompile(`(?i)\b(access_token|refresh_token|app_id|appid|client_id|secret|password|cookie|token)\s*[:=]\s*[^\s;,&"']+`)
-	unixPathPattern   = regexp.MustCompile(`(?:^|[\s"'(=:,])(/(?:sources|downloads|data|mnt|share|volume\d*|media|srv|var|tmp|opt|etc|root|home|Users|proc|private)(?:/[^\s"'(),;<>|]+)+)`)
-	winPathPattern    = regexp.MustCompile(`(?i)\b[A-Z]:\\(?:[^\s"'(),;<>|]+\\)*[^\s"'(),;<>|]*`)
-	webhookURLPattern = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	fileOpsJSONPattern = regexp.MustCompile(`(?i)"(` + fileOpsFields + `)"\s*:\s*(?:"(?:\\.|[^"\\])*"|[0-9]+)`)
+	fileOpsKVPattern   = regexp.MustCompile(`(?i)\b(` + fileOpsFields + `)\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s;,&"']+)`)
+	cookieKVPattern    = regexp.MustCompile(`(?i)\b(UID|CID|SEID|KID)\s*=\s*[^;\s,'"]+`)
+	bearerPattern      = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+`)
+	apiKeyPattern      = regexp.MustCompile(`dk_live_[A-Za-z0-9_-]+`)
+	jsonSecretPattern  = regexp.MustCompile(`(?i)"(access_token|refresh_token|app_id|appid|client_id|secret|password|cookie|authorization|token|webhook_url)"\s*:\s*"[^"]*"`)
+	kvSecretPattern    = regexp.MustCompile(`(?i)\b(access_token|refresh_token|app_id|appid|client_id|secret|password|cookie|token)\s*[:=]\s*[^\s;,&"']+`)
+	unixPathPattern    = regexp.MustCompile(`(?:^|[\s"'(=:,])(/(?:sources|downloads|data|mnt|share|volume\d*|media|srv|var|tmp|opt|etc|root|home|Users|proc|private)(?:/[^\s"'(),;<>|]+)+)`)
+	winPathPattern     = regexp.MustCompile(`(?i)\b[A-Z]:\\(?:[^\s"'(),;<>|]+\\)*[^\s"'(),;<>|]*`)
+	webhookURLPattern  = regexp.MustCompile(`https?://[^\s"'<>]+`)
 )
 
 // Text 对通知文本、错误摘要与诊断日志执行严格脱敏，移除 Cookie、Token、API Key、AppID、Secret、Webhook/下载直链凭据与宿主机路径。
@@ -22,7 +27,8 @@ func Text(input string) string {
 	if strings.TrimSpace(input) == "" {
 		return ""
 	}
-	out := input
+	out := fileOpsJSONPattern.ReplaceAllString(input, `"$1":"[REDACTED]"`)
+	out = fileOpsKVPattern.ReplaceAllString(out, "$1=[REDACTED]")
 	out = cookieKVPattern.ReplaceAllString(out, "$1=[REDACTED]")
 	out = bearerPattern.ReplaceAllString(out, "Bearer [REDACTED]")
 	out = apiKeyPattern.ReplaceAllString(out, "dk_live_[REDACTED]")

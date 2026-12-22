@@ -157,7 +157,7 @@ db.execute("ATTACH DATABASE ? AS old", (f"file:{root}/seed/115deck.db?mode=ro",)
 assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
 assert not db.execute("PRAGMA foreign_key_check").fetchall()
 assert db.execute("SELECT max(version) FROM old.schema_migrations").fetchone() == (int(old_version),)
-assert db.execute("SELECT version FROM main.schema_migrations ORDER BY version").fetchall() == [(1,), (2,), (3,)]
+assert db.execute("SELECT version FROM main.schema_migrations ORDER BY version").fetchall() == [(1,), (2,), (3,), (4,)]
 count = 0
 for (table,) in db.execute("SELECT name FROM old.sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"):
     names = [col[1] for col in db.execute(f'PRAGMA old.table_info("{table}")')]
@@ -363,14 +363,14 @@ def snapshot_host_tree(root_dir: str):
 
 
 def verify_health_and_webui():
-    # 1. Public health check: WAL mode + schema_version == 3 + flock held
+    # 1. Public health check: WAL mode + schema_version == 4 + flock held
     st, _, body = req_raw("GET", "/api/v1/health", use_cookies=False)
     assert st == 200, f"GET /api/v1/health expected 200, got {st}: {body!r}"
     health = json.loads(body.decode("utf-8"))
     assert health.get("status") == "ok", f"unexpected health status: {health}"
     db_info = health.get("db", {})
     assert db_info.get("journal_mode") == "wal", f"expected WAL mode: {health}"
-    assert int(db_info.get("schema_version", 0)) == 3, f"expected schema_version == 3: {health}"
+    assert int(db_info.get("schema_version", 0)) == 4, f"expected schema_version == 4: {health}"
     assert health.get("lock", {}).get("held") is True, f"expected flock held=true: {health}"
     print(
         f"[smoke:{mode}] health OK (version={health.get('version')}, "
@@ -512,7 +512,7 @@ def verify_mcp(key, scopes):
         result = replies[2]["result"]
         assert not result.get("isError")
         status = json.loads(result["content"][0]["text"])
-        assert status["status"] == "ok" and status["db"]["schema_version"] == 3
+        assert status["status"] == "ok" and status["db"]["schema_version"] == 4
         assert status["auth"]["scopes"] == scopes and not status["auth"]["is_admin"]
         if read_only:
             denied = replies[3]["error"]
@@ -896,7 +896,7 @@ if mode in ("upgrade-v01", "upgrade-v02"):
     assert st == 200
     diag_text = body.decode("utf-8")
     diag = json.loads(diag_text)
-    assert diag.get("sanitized") is True and diag["db"]["schema_version"] == 3
+    assert diag.get("sanitized") is True and diag["db"]["schema_version"] == 4
     for secret in (
         source_dir,
         host_source_dir,
@@ -1183,7 +1183,7 @@ assert "attachment" in hdrs.get("Content-Disposition", ""), f"missing attachment
 diag_text = body.decode("utf-8")
 diag = json.loads(diag_text)
 assert diag.get("sanitized") is True, "diagnostics must report sanitized=true"
-assert int(diag.get("db", {}).get("schema_version", 0)) == 3, diag.get("db")
+assert int(diag.get("db", {}).get("schema_version", 0)) == 4, diag.get("db")
 insights_diag = diag.get("insights", {})
 assert len(insights_diag.get("patrol_schedules", [])) == 1, insights_diag
 assert len(insights_diag.get("recent_compare_runs", [])) >= 1, insights_diag

@@ -7,6 +7,10 @@ import (
 )
 
 var (
+	// ErrRecycleWarning 表示上游警告或拒绝回收，不允许绕过警告重试。
+	ErrRecycleWarning      = errors.New("115 recycle request rejected or requires confirmation")
+	ErrInvalidFileID       = errors.New("115 invalid file or directory ID")
+	ErrInvalidFileResponse = errors.New("115 incomplete or inconsistent file operation response")
 	// ErrAuthExpired 表示访问令牌或 Cookie 凭据已失效，需要重新授权。
 	ErrAuthExpired = errors.New("115 authentication expired")
 	// ErrRateLimited 表示触发 HTTP 405/429 或业务频率限制。

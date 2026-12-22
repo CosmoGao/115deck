@@ -80,3 +80,17 @@ func TestLoadValidationErrors(t *testing.T) {
 		t.Fatalf("expected error for invalid DECK_ALLOW_INSECURE_HTTP")
 	}
 }
+
+func TestCloudFileOpsOptIn(t *testing.T) {
+	for _, tc := range []struct {
+		value         string
+		want, invalid bool
+	}{
+		{"", false, false}, {"  ", false, false}, {"true", true, false}, {"false", false, false}, {"maybe", false, true},
+	} {
+		cfg, err := Load(func(k string) (string, bool) { return tc.value, k == "DECK_ENABLE_CLOUD_FILEOPS" && tc.value != "" })
+		if (err != nil) != tc.invalid || cfg.EnableCloudFileOps != tc.want {
+			t.Errorf("%q: enabled=%v err=%v", tc.value, cfg.EnableCloudFileOps, err)
+		}
+	}
+}

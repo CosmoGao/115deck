@@ -4,6 +4,7 @@ import (
 	"context"
 	"io/fs"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -47,11 +48,11 @@ func TestOpenPragmasAndMigrateIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SchemaVersion failed: %v", err)
 	}
-	if ver != 3 {
-		t.Fatalf("expected schema version == 3, got %d", ver)
+	if ver != 4 {
+		t.Fatalf("expected schema version == 4, got %d", ver)
 	}
 
-	// 校验 001_init.sql + 002_insights.sql + 003_v03_tasks.sql 全部核心表已创建。
+	// 校验 001_init.sql + 002_insights.sql + 003_v03_tasks.sql + 004_v04_fileops.sql 全部核心表已创建。
 	expectedTables := []string{
 		"accounts",
 		"auth_credentials",
@@ -78,6 +79,8 @@ func TestOpenPragmasAndMigrateIdempotent(t *testing.T) {
 		"download_tasks",
 		"download_items",
 		"offline_tasks",
+		"cloud_fileops_policies", "api_key_fileops_grants", "fileops_plans",
+		"fileops_plan_dirs", "fileops_plan_items",
 	}
 	for _, tbl := range expectedTables {
 		var name string
@@ -87,7 +90,7 @@ func TestOpenPragmasAndMigrateIdempotent(t *testing.T) {
 		}
 	}
 
-	// 校验 003_v03_tasks.sql 全部索引已创建（含 api_keys 补齐索引）。
+	// 校验 003 与 004 全部索引已创建（含 api_keys 补齐索引）。
 	expectedIndexes := []string{
 		"idx_download_tasks_account_created",
 		"idx_download_tasks_status",
@@ -97,6 +100,10 @@ func TestOpenPragmasAndMigrateIdempotent(t *testing.T) {
 		"idx_offline_tasks_account_infohash",
 		"idx_offline_tasks_status",
 		"idx_api_keys_active",
+		"idx_api_key_fileops_grants_account", "idx_fileops_plans_account_created",
+		"idx_fileops_plans_status", "idx_fileops_plans_preview_idempotency",
+		"idx_fileops_plans_execute_idempotency", "idx_fileops_plan_items_plan_seq",
+		"idx_fileops_plan_items_plan_status",
 	}
 	for _, idx := range expectedIndexes {
 		var name string
@@ -132,9 +139,9 @@ func TestOpenPragmasAndMigrateIdempotent(t *testing.T) {
 	}
 }
 
-func TestForwardUpgradeV01ToV02PreservesAllDataAndEnforcesConstraints(t *testing.T) {
+func TestForwardUpgradeV01ToV04PreservesAllDataAndEnforcesConstraints(t *testing.T) {
 	ctx := context.Background()
-	dbPath := filepath.Join(t.TempDir(), "upgrade_v01_to_v02.db")
+	dbPath := filepath.Join(t.TempDir(), "upgrade_v01_to_v04.db")
 
 	d, err := Open(ctx, dbPath)
 	if err != nil {
@@ -189,17 +196,17 @@ func TestForwardUpgradeV01ToV02PreservesAllDataAndEnforcesConstraints(t *testing
 		}
 	}
 
-	// 3. 执行前向迁移升级至 v0.3（并重复执行验证幂等性）。
+	// 3. 执行前向迁移升级至 v0.4（并重复执行验证幂等性）。
 	if err := d.Migrate(ctx); err != nil {
-		t.Fatalf("upgrade Migrate (001 -> 003) failed: %v", err)
+		t.Fatalf("upgrade Migrate (001 -> 004) failed: %v", err)
 	}
 	if err := d.Migrate(ctx); err != nil {
 		t.Fatalf("repeated Migrate after upgrade must be idempotent, got: %v", err)
 	}
 
 	verAfter, err := d.SchemaVersion(ctx)
-	if err != nil || verAfter != 3 {
-		t.Fatalf("expected upgraded schema version == 3, got %d err=%v", verAfter, err)
+	if err != nil || verAfter != 4 {
+		t.Fatalf("expected upgraded schema version == 4, got %d err=%v", verAfter, err)
 	}
 
 	// 4. 断言全部既有 v0.1 数据完整保留无损，且 remote_tree_cache 新列带空字符串默认值。
@@ -345,7 +352,7 @@ func TestForwardUpgradeV01ToV02PreservesAllDataAndEnforcesConstraints(t *testing
 	}
 }
 
-func TestForwardUpgradeV01ToV02FullFixtureAndReopen(t *testing.T) {
+func TestForwardUpgradeV01ToV04FullFixtureAndReopen(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "upgrade_full_v01.db")
 
@@ -419,16 +426,16 @@ func TestForwardUpgradeV01ToV02FullFixtureAndReopen(t *testing.T) {
 		t.Fatalf("close v0.1 db: %v", err)
 	}
 
-	// 2. 模拟 v0.3 容器冷启动打开既有 v0.1 库并自动迁移至 schema_version = 3。
+	// 2. 模拟 v0.4 容器冷启动打开既有 v0.1 库并自动迁移至 schema_version = 4。
 	d2, err := Open(ctx, dbPath)
 	if err != nil {
-		t.Fatalf("reopen db for v0.3 upgrade: %v", err)
+		t.Fatalf("reopen db for v0.4 upgrade: %v", err)
 	}
 	if err := d2.Migrate(ctx); err != nil {
-		t.Fatalf("v0.3 Migrate failed: %v", err)
+		t.Fatalf("v0.4 Migrate failed: %v", err)
 	}
-	if ver, err := d2.SchemaVersion(ctx); err != nil || ver != 3 {
-		t.Fatalf("expected schema_version == 3 after upgrade, got %d err=%v", ver, err)
+	if ver, err := d2.SchemaVersion(ctx); err != nil || ver != 4 {
+		t.Fatalf("expected schema_version == 4 after upgrade, got %d err=%v", ver, err)
 	}
 	if err := d2.Close(); err != nil {
 		t.Fatalf("close upgraded db: %v", err)
@@ -457,7 +464,7 @@ func TestForwardUpgradeV01ToV02FullFixtureAndReopen(t *testing.T) {
 		"notification_channels": 1,
 		"audit_events":          1,
 		"app_settings":          1,
-		"schema_migrations":     3,
+		"schema_migrations":     4,
 	}
 	for table, want := range expectedCounts {
 		var got int
@@ -480,9 +487,9 @@ func TestForwardUpgradeV01ToV02FullFixtureAndReopen(t *testing.T) {
 	}
 }
 
-func TestForwardUpgradeV02ToV03PreservesAllDataAndEnforcesV03Constraints(t *testing.T) {
+func TestForwardUpgradeV02ToV04PreservesAllDataAndEnforcesV03Constraints(t *testing.T) {
 	ctx := context.Background()
-	dbPath := filepath.Join(t.TempDir(), "upgrade_v02_to_v03.db")
+	dbPath := filepath.Join(t.TempDir(), "upgrade_v02_to_v04.db")
 
 	// 1. 以真实 001_init.sql + 002_insights.sql 构造 v0.2 存量数据库（schema_version=2）。
 	d1, err := Open(ctx, dbPath)
@@ -543,20 +550,20 @@ func TestForwardUpgradeV02ToV03PreservesAllDataAndEnforcesV03Constraints(t *test
 		t.Fatalf("close v0.2 db: %v", err)
 	}
 
-	// 2. 重新打开并自动前向迁移至 v0.3（schema_version == 3），重复执行保持幂等。
+	// 2. 重新打开并自动前向迁移至 v0.4（schema_version == 4），重复执行保持幂等。
 	d2, err := Open(ctx, dbPath)
 	if err != nil {
-		t.Fatalf("reopen db for v0.3 upgrade: %v", err)
+		t.Fatalf("reopen db for v0.4 upgrade: %v", err)
 	}
 	defer func() { _ = d2.Close() }()
 	if err := d2.Migrate(ctx); err != nil {
-		t.Fatalf("upgrade Migrate (002 -> 003) failed: %v", err)
+		t.Fatalf("upgrade Migrate (002 -> 004) failed: %v", err)
 	}
 	if err := d2.Migrate(ctx); err != nil {
-		t.Fatalf("repeated Migrate (v0.3) must be idempotent: %v", err)
+		t.Fatalf("repeated Migrate (v0.4) must be idempotent: %v", err)
 	}
-	if ver, err := d2.SchemaVersion(ctx); err != nil || ver != 3 {
-		t.Fatalf("expected upgraded schema_version == 3, got %d err=%v", ver, err)
+	if ver, err := d2.SchemaVersion(ctx); err != nil || ver != 4 {
+		t.Fatalf("expected upgraded schema_version == 4, got %d err=%v", ver, err)
 	}
 
 	// 3. 断言所有 v0.2 既有表记录（含 api_keys 与 compare_runs/items）100% 无损保留。
@@ -644,4 +651,108 @@ func TestForwardUpgradeV02ToV03PreservesAllDataAndEnforcesV03Constraints(t *test
 		VALUES ('off-1', 'acc-v02', 'magnet:?xt=urn:btih:0123456789abcdef', 'sha256-hash', 'magnet', '0', '/', '0123456789abcdef', 'downloading', 42.5, 'openapi', 0, ?, ?)`, ts, ts); err != nil {
 		t.Fatalf("valid offline_tasks insert failed: %v", err)
 	}
+}
+
+func TestForwardUpgradeV03ToV04FileOps(t *testing.T) {
+	ctx := context.Background()
+	d, err := Open(ctx, filepath.Join(t.TempDir(), "upgrade.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := d.ExecContext(ctx, query, args...); err != nil {
+			t.Fatalf("%s: %v", query, err)
+		}
+	}
+	check := func(query string, want int) {
+		t.Helper()
+		var n int
+		if err := d.QueryRowContext(ctx, query).Scan(&n); err != nil || n != want {
+			t.Fatalf("%s: got %d want %d err=%v", query, n, want, err)
+		}
+	}
+	exec("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)")
+	migs, err := loadMigrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range migs {
+		if m.version > 3 {
+			break
+		}
+		exec(m.sql)
+		exec("INSERT INTO schema_migrations VALUES(?,?,CURRENT_TIMESTAMP)", m.version, m.name)
+	}
+	check("SELECT max(version) FROM schema_migrations", 3)
+	exec(`INSERT INTO accounts(id,name,created_at,updated_at) VALUES('a','demo','t','t');
+    INSERT INTO api_keys(id,name,key_prefix,key_hash,scopes_json,created_at) VALUES('k','demo','demo','mock','["read","operate"]','t');
+    INSERT INTO tree_snapshots(id,account_id,root_cid,mode_requested,strategy_used,status,started_at,updated_at)
+      VALUES('s','a','0','auto','paged_bfs','completed','t','t');
+    INSERT INTO compare_runs(id,account_id,snapshot_id,local_root,status,started_at,updated_at)
+      VALUES('c','a','s','demo','completed','t','t');
+    INSERT INTO download_tasks(id,account_id,name,source_type,created_at,updated_at) VALUES('d','a','demo','file','t','t');
+    INSERT INTO download_items(id,task_id,account_id,remote_pick_code,file_name,rel_path,downloaded_bytes,created_at,updated_at)
+      VALUES('i','d','a','demo','clip.mkv','clip.mkv',42,'t','t');
+    INSERT INTO offline_tasks(id,account_id,source_url_masked,source_url_hash,progress_percent,submitted_at,updated_at)
+      VALUES('o','a','demo','mock',75,'t','t')`)
+	if err := d.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check("SELECT max(version) FROM schema_migrations", 4)
+	check(`SELECT count(*) FROM api_keys WHERE id='k' AND key_hash='mock' AND scopes_json='["read","operate"]'`, 1)
+	check("SELECT downloaded_bytes FROM download_items WHERE id='i' AND task_id='d'", 42)
+	check("SELECT progress_percent FROM offline_tasks WHERE id='o' AND account_id='a'", 75)
+	check("SELECT count(*) FROM api_key_fileops_grants", 0)
+	check("SELECT count(*) FROM cloud_fileops_policies", 0)
+	exec(`INSERT INTO cloud_fileops_policies(account_id,updated_at) VALUES('a','t');
+    INSERT INTO api_key_fileops_grants(api_key_id,account_id,created_at,updated_at) VALUES('k','a','t','t');
+    INSERT INTO fileops_plans(id,account_id,compare_run_id,actor_kind,plan_digest,channel_planned,expires_at,created_at,updated_at)
+      VALUES('p','a','c','admin','digest','openapi','t','t','t'),('q','a',NULL,'admin','digest','cookie','t','t','t');
+    INSERT INTO fileops_plan_dirs(id,plan_id,seq,root_cid,rel_dir,dir_name,updated_at) VALUES('dir','p',1,'7','demo','demo','t');
+    INSERT INTO fileops_plan_items(id,plan_id,seq,action,updated_at) VALUES('item','p',1,'move_and_rename','t')`)
+	if err := d.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check("SELECT count(*) FROM schema_migrations", 4)
+	check("SELECT max_batch_items FROM cloud_fileops_policies WHERE enabled=0 AND allow_recycle=0 AND allowed_root_cids_json='[]' AND allowed_actions_json='[]'", 200)
+	check("SELECT count(*) FROM fileops_plans WHERE status='previewed' AND has_recycle=0", 2)
+	check("SELECT count(*) FROM fileops_plan_items WHERE status='planned' AND step_state='pending' AND attempts=0", 1)
+	for _, q := range []string{
+		"UPDATE cloud_fileops_policies SET enabled=2",
+		"UPDATE cloud_fileops_policies SET allow_recycle=-1",
+		"UPDATE cloud_fileops_policies SET max_batch_items=0",
+		"UPDATE cloud_fileops_policies SET max_batch_items=2001",
+		"UPDATE api_key_fileops_grants SET account_id='bad'",
+		"UPDATE api_key_fileops_grants SET api_key_id='bad'",
+		"UPDATE fileops_plans SET account_id='bad'",
+		"UPDATE fileops_plans SET status='bad'",
+		"UPDATE fileops_plans SET has_recycle=2",
+		"UPDATE fileops_plans SET failed_count=-1",
+		"UPDATE fileops_plans SET preview_idempotency_key='same'",
+		"UPDATE fileops_plans SET execute_idempotency_key='same'",
+		"UPDATE fileops_plan_dirs SET status='bad'",
+		"UPDATE fileops_plan_dirs SET plan_id='bad'",
+		"INSERT INTO fileops_plan_dirs(id,plan_id,seq,root_cid,rel_dir,dir_name,updated_at) VALUES('dir2','p',2,'7','demo','demo','t')",
+		"UPDATE fileops_plan_items SET plan_id='bad'",
+		"UPDATE fileops_plan_items SET action='purge'",
+		"UPDATE fileops_plan_items SET status='bad'",
+		"UPDATE fileops_plan_items SET is_dir=2",
+		"UPDATE fileops_plan_items SET checksum_available=2",
+		"UPDATE fileops_plan_items SET attempts=-1",
+	} {
+		if _, err := d.ExecContext(ctx, q); err == nil || !strings.Contains(err.Error(), "constraint") {
+			t.Errorf("expected constraint: %s, got %v", q, err)
+		}
+	}
+	exec("DELETE FROM compare_runs WHERE id='c'")
+	check("SELECT count(*) FROM fileops_plans WHERE id='p' AND compare_run_id IS NULL", 1)
+	exec("DELETE FROM api_keys WHERE id='k'")
+	check("SELECT count(*) FROM api_key_fileops_grants", 0)
+	exec("DELETE FROM accounts WHERE id='a'")
+	for _, table := range []string{"cloud_fileops_policies", "fileops_plans", "fileops_plan_dirs", "fileops_plan_items"} {
+		check("SELECT count(*) FROM "+table, 0)
+	}
+	check("SELECT count(*) FROM pragma_foreign_key_check", 0)
 }

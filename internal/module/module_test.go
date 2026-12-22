@@ -92,3 +92,16 @@ func TestCapInsightsRegistrationAndEnabledCapabilities(t *testing.T) {
 		t.Fatalf("expected sorted [export_dir insights], got %+v", caps)
 	}
 }
+
+func TestCloudFileOpsRequiresEnabledModule(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		reg := NewRegistry()
+		if err := reg.Register(stubModule{meta: ModuleMeta{ID: "fileops", Enabled: enabled, ProvidedCapabilities: []Capability{CapCloudFileOps}}}); err != nil {
+			t.Fatal(err)
+		}
+		caps := reg.EnabledCapabilities()
+		if enabled && (len(caps) != 1 || caps[0] != "cloud_fileops") || !enabled && len(caps) != 0 {
+			t.Errorf("enabled=%v caps=%v", enabled, caps)
+		}
+	}
+}

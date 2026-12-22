@@ -18,12 +18,19 @@ import (
 )
 
 type stubProvider struct {
-	ch   provider.ChannelType
-	down atomic.Bool
+	ch      provider.ChannelType
+	down    atomic.Bool
+	expired atomic.Bool
 }
 
 func (s *stubProvider) Capabilities() provider.Capabilities {
-	return provider.Capabilities{Channel: s.ch, UserInfo: true, ListDir: true, Mkdir: true, UploadInit: true}
+	return provider.Capabilities{Channel: s.ch, UserInfo: true, FileInfo: true, ListDir: true, Mkdir: true, UploadInit: true}
+}
+func (s *stubProvider) GetFileInfo(_ context.Context, id string) (*provider.FileInfo, error) {
+	if s.expired.Load() {
+		return nil, &provider.APIError{Channel: s.ch, Sentinel: provider.ErrAuthExpired}
+	}
+	return &provider.FileInfo{FileID: id, ParentCID: "42", Name: "demo.mkv"}, nil
 }
 func (s *stubProvider) UserInfo(_ context.Context) (*provider.UserInfo, error) {
 	if s.down.Load() {
@@ -141,6 +148,20 @@ func TestAccountManagerLifecycleRoutingDegradationAndDeleteCleanup(t *testing.T)
 	caps, err := mgr.ListCapabilitySummaries(ctx)
 	if err != nil || len(caps) != 1 || caps[0].ActiveChannel != provider.ChannelOpenAPI {
 		t.Fatalf("unexpected capability summaries: %+v err=%v", caps, err)
+	}
+
+	file, err := mgr.InspectRemoteFile(ctx, acc.ID, "7")
+	if err != nil || file.FileID != "7" || file.ChannelUsed != provider.ChannelOpenAPI {
+		t.Fatalf("inspect: %+v %v", file, err)
+	}
+	oaStub.expired.Store(true)
+	ckStub.expired.Store(true)
+	if _, err := mgr.InspectRemoteFile(ctx, acc.ID, "7"); !provider.IsAuthExpired(err) {
+		t.Fatalf("inspect expired: %v", err)
+	}
+	var status string
+	if err := database.QueryRowContext(ctx, "SELECT refresh_status FROM auth_credentials WHERE account_id=? AND auth_type='cookie'", acc.ID).Scan(&status); err != nil || status != auth.RefreshStatusExpired {
+		t.Fatalf("cookie status=%s err=%v", status, err)
 	}
 
 	// 删除账号应连带清理 .enc 备份文件。

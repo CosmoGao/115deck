@@ -614,7 +614,7 @@ func TestCLIIntegrationAllGroupsAndPermissions(t *testing.T) {
 		if code != cli.ExitOK {
 			t.Fatalf("status(read) failed: code=%d stderr=%q", code, errOut)
 		}
-		for _, want := range []string{"journal=wal", "schema_version=3", "scopes=[read]", "download", "offline", "isolated=yes"} {
+		for _, want := range []string{"journal=wal", "schema_version=4", "scopes=[read]", "download", "offline", "isolated=yes"} {
 			if !strings.Contains(out, want) {
 				t.Fatalf("status text missing %q:\n%s", want, out)
 			}

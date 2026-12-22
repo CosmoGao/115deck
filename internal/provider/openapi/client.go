@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/CosmoGao/115deck/internal/provider"
+	"github.com/CosmoGao/115deck/internal/provider/internal/fileopshttp"
 )
 
 const (
@@ -118,6 +119,12 @@ func (c *Client) Capabilities() provider.Capabilities {
 		ExportDir:       false,
 		DownloadURL:     true,
 		OfflineTask:     true,
+		FileInfo:        true,
+		Rename:          true,
+		Move:            true,
+		Recycle:         true,
+		RecycleList:     true,
+		RecycleRevert:   true,
 	}
 }
 
@@ -607,6 +614,11 @@ func (c *Client) doAuthenticated(ctx context.Context, op, method, endpoint strin
 	}
 
 	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			if err := fileopshttp.WaitExtra(ctx); err != nil {
+				return err
+			}
+		}
 		bodyBytes, httpStatus, retryAfter, reqErr := c.execHTTP(ctx, op, method, endpoint, query, form, token)
 		if reqErr != nil {
 			return reqErr
@@ -636,7 +648,7 @@ func (c *Client) doAuthenticated(ctx context.Context, op, method, endpoint strin
 
 		var env struct {
 			State   flexBool        `json:"state"`
-			Code    int64           `json:"code"`
+			Code    flexInt64       `json:"code"`
 			Message string          `json:"message"`
 			Data    json.RawMessage `json:"data"`
 		}
@@ -652,7 +664,7 @@ func (c *Client) doAuthenticated(ctx context.Context, op, method, endpoint strin
 		}
 
 		if !env.State.val {
-			if isTokenExpiredCode(env.Code) && attempt == 0 {
+			if isTokenExpiredCode(int64(env.Code)) && attempt == 0 {
 				nextToken, nextVer, refErr := c.tokenSource.RefreshAccessToken(ctx, version)
 				if refErr != nil {
 					return refErr
@@ -660,7 +672,7 @@ func (c *Client) doAuthenticated(ctx context.Context, op, method, endpoint strin
 				token, version = nextToken, nextVer
 				continue
 			}
-			return mapBusinessError(op, httpStatus, env.Code, env.Message)
+			return mapBusinessError(op, httpStatus, int64(env.Code), env.Message)
 		}
 
 		if dst != nil {
@@ -711,7 +723,7 @@ func (c *Client) execHTTP(ctx context.Context, op, method, endpoint string, quer
 		req.Header.Set("Authorization", "Bearer "+bearerToken)
 	}
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := fileopshttp.Client(ctx, c.httpClient).Do(req)
 	if err != nil {
 		// 仅当调用方自身 ctx 取消/到期时原样返回；http.Client.Timeout 超时（ctx.Err() == nil）应映射为 ErrOpenAPIUnavailable。
 		if ctx.Err() != nil {

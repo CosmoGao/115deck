@@ -18,6 +18,7 @@ const (
 	EventInsightsPatrol = "insights_patrol"
 	EventDownloadTask   = "download_task"
 	EventOfflineTask    = "offline_task"
+	EventFileOps        = "fileops"
 	EventTest           = "test"
 
 	// 进程内同步模块向事件总线广播的告警事件类型。
@@ -33,6 +34,10 @@ const (
 	BusEventDownloadTaskFailed    = "download.task_failed"
 	BusEventOfflineTaskCompleted  = "offline.task_completed"
 	BusEventOfflineTaskFailed     = "offline.task_failed"
+
+	BusEventFileOpsPlanCompleted = "fileops.plan_completed"
+	BusEventFileOpsPlanFailed    = "fileops.plan_failed"
+	BusEventFileOpsItemReverted  = "fileops.item_reverted"
 
 	utcTimestampLayout = "2006-01-02T15:04:05.000000000Z"
 )
@@ -90,15 +95,16 @@ type UpdateChannelInput struct {
 
 // Alert 描述一条结构化告警消息（在发送前强制执行严格脱敏）。
 type Alert struct {
-	EventType  string         `json:"event_type"`
-	Severity   string         `json:"severity"`
-	Title      string         `json:"title"`
-	Message    string         `json:"message"`
-	AccountID  string         `json:"account_id,omitempty"`
-	JobID      string         `json:"job_id,omitempty"`
-	RunID      string         `json:"run_id,omitempty"`
-	Details    map[string]any `json:"details,omitempty"`
-	OccurredAt time.Time      `json:"occurred_at"`
+	fileOpsEvent string
+	EventType    string         `json:"event_type"`
+	Severity     string         `json:"severity"`
+	Title        string         `json:"title"`
+	Message      string         `json:"message"`
+	AccountID    string         `json:"account_id,omitempty"`
+	JobID        string         `json:"job_id,omitempty"`
+	RunID        string         `json:"run_id,omitempty"`
+	Details      map[string]any `json:"details,omitempty"`
+	OccurredAt   time.Time      `json:"occurred_at"`
 }
 
 // DeliveryResult 表示单次通知发送的结果。
@@ -198,7 +204,7 @@ func NormalizeEvents(raw []string) ([]string, error) {
 			continue
 		}
 		switch norm {
-		case EventAuthExpired, EventRiskCircuit, EventSyncFailed, EventSyncConflict, EventInsightsPatrol, EventDownloadTask, EventOfflineTask:
+		case EventAuthExpired, EventRiskCircuit, EventSyncFailed, EventSyncConflict, EventInsightsPatrol, EventDownloadTask, EventOfflineTask, EventFileOps:
 		default:
 			return nil, errors.New("unsupported alert event type: " + ev)
 		}

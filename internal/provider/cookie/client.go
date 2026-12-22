@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/CosmoGao/115deck/internal/provider"
+	"github.com/CosmoGao/115deck/internal/provider/internal/fileopshttp"
 )
 
 const (
@@ -189,6 +190,12 @@ func (c *Client) Capabilities() provider.Capabilities {
 		ExportDir:       true,
 		DownloadURL:     true,
 		OfflineTask:     true,
+		FileInfo:        true,
+		Rename:          true,
+		Move:            true,
+		Recycle:         true,
+		RecycleList:     true,
+		RecycleRevert:   true,
 	}
 }
 
@@ -865,9 +872,9 @@ func (c *Client) doCookieJSON(ctx context.Context, op, method, endpoint string, 
 		State   flexBool        `json:"state"`
 		HasStat bool            `json:"-"`
 		Errno   flexInt64       `json:"errno"`
-		ErrNo   int64           `json:"errNo"`
-		ErrCode int64           `json:"errcode"`
-		Code    int64           `json:"code"`
+		ErrNo   flexInt64       `json:"errNo"`
+		ErrCode flexInt64       `json:"errcode"`
+		Code    flexInt64       `json:"code"`
 		Error   string          `json:"error"`
 		Message string          `json:"message"`
 		ErrMsg  string          `json:"error_msg"`
@@ -878,7 +885,7 @@ func (c *Client) doCookieJSON(ctx context.Context, op, method, endpoint string, 
 	}
 
 	// 部分接口不带 state 字段（如 uploadinfo 仅带 errno=0）；存在 state=false 或非零错误码时按错误映射。
-	errCode := nonZero(int64(env.Errno), env.ErrNo, env.ErrCode, env.Code)
+	errCode := nonZero(int64(env.Errno), int64(env.ErrNo), int64(env.ErrCode), int64(env.Code))
 	errMsg := nonEmpty(env.Error, env.Message, env.ErrMsg)
 	if (env.State.set && !env.State.val) || errCode != 0 {
 		return mapCookieBusinessError(op, status, errCode, errMsg)
@@ -939,7 +946,7 @@ func (c *Client) execHTTPBytes(ctx context.Context, op, method, endpoint string,
 		req.Header.Set("Cookie", cookieHeader)
 	}
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := fileopshttp.Client(ctx, c.httpClient).Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, 0, 0, ctx.Err()

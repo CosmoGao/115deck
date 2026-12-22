@@ -72,3 +72,12 @@ func TestTextRedactsAPIKeyDownloadPathAndSignedDownloadURL(t *testing.T) {
 		t.Fatalf("expected Text to be idempotent: first=%q second=%q", got, again)
 	}
 }
+
+func TestFileOpsSensitiveFields(t *testing.T) {
+	raw := `{"plan_digest":"hidden","target_name":"a \"hidden\" clip","before_name":"hidden","recycle_item_id":7788,"pick_code":"hidden","before_path_display":"hidden/demo","target_rel_path":"demo/hidden","actual_name":"hidden","recovery_hint":"hidden"}` +
+		` preview_idempotency_key=hidden execute_idempotency_key=hidden idempotency_key=hidden confirm_token=hidden revert_token='hidden here' file_name="demo hidden.mkv" files_new_name[12]=hidden`
+	got := Text(raw)
+	if strings.Contains(got, "hidden") || strings.Contains(got, "7788") || Text(got) != got {
+		t.Fatal(got)
+	}
+}
