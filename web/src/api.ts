@@ -62,6 +62,12 @@ export interface ProviderCapabilities {
   export_dir: boolean;
   download_url?: boolean;
   offline_task?: boolean;
+  file_info: boolean;
+  rename: boolean;
+  move: boolean;
+  recycle: boolean;
+  recycle_list: boolean;
+  recycle_revert: boolean;
 }
 
 export interface AccountCapabilitySummary {
@@ -94,6 +100,7 @@ export interface CapabilitiesResponse {
   accounts?: AccountCapabilitySummary[];
   auth?: CapabilitiesAuthSummary;
   download_storage?: DownloadStorageStatus;
+  fileops_enabled: boolean;
 }
 
 export interface OpenAPICredentialView {
@@ -1077,13 +1084,114 @@ export interface OfflineSyncResult {
 
 // --- 分级 API Key（v0.3，Admin Session 独占管理）契约类型 ---
 
-export type ApiKeyScope = "read" | "operate";
+export type OrganizeAction = "mkdir" | "rename" | "move" | "move_and_rename";
+export type FileOpsAction = OrganizeAction | "recycle";
+
+export interface FileOpsGrant {
+  account_id: string;
+  allowed_root_cids: string[];
+}
+
+export interface FileOpsPolicy extends FileOpsGrant {
+  enabled: boolean;
+  allowed_actions: OrganizeAction[];
+  allow_recycle: boolean;
+  max_batch_items: number;
+  updated_at?: string;
+}
+
+export interface RemoteFileInspection {
+  file_id: string;
+  parent_cid: string;
+  ancestors: { cid: string; name: string }[] | null;
+  name: string;
+  is_dir: boolean;
+  size: number;
+  sha1: string;
+  checksum_available: boolean;
+  channel_used: ChannelType;
+  allowed_operations: FileOpsAction[];
+  unavailable_reasons: Partial<Record<FileOpsAction, string>>;
+}
+
+export interface FileOpsItemInput {
+  action: FileOpsAction;
+  file_id?: string;
+  target_root_cid?: string;
+  target_rel_path?: string;
+  target_parent_cid?: string;
+  target_name?: string;
+}
+
+export type CreateFileOpsPlanInput = { account_id: string; preview_idempotency_key?: string } & (
+  | { items: FileOpsItemInput[] }
+  | { compare_run_id: string; compare_item_ids: number[]; action: "organize" | "recycle"; target_root_cid?: string }
+);
+
+export interface FileOpsPlanItem extends FileOpsItemInput {
+  item_id: string;
+  seq: number;
+  compare_item_id?: number;
+  before_parent_cid: string;
+  before_name: string;
+  before_path_display: string;
+  before_sha1: string;
+  before_size: number;
+  checksum_available: boolean;
+  actual_parent_cid: string;
+  actual_name: string;
+  status: string;
+  reason_code: string;
+  step_state: string;
+  error_message: string;
+  attempts: number;
+  channel_used: ChannelType;
+  executed_at?: string;
+  recycle_item_id?: string;
+  recovery_hint?: { parent_cid: string; deleted_at: string; instructions: string; revert_endpoint?: string };
+  reverted_at?: string;
+}
+
+export interface FileOpsPlan {
+  plan_id: string;
+  account_id: string;
+  compare_run_id?: string;
+  plan_digest: string;
+  channel_planned: ChannelType;
+  channel_used: ChannelType;
+  channel_capabilities: ProviderCapabilities;
+  has_recycle: boolean;
+  recycle_count: number;
+  status: string;
+  total_items: number;
+  planned_mkdir_count: number;
+  succeeded_count: number;
+  skipped_count: number;
+  failed_count: number;
+  needs_manual_count: number;
+  reverted_count: number;
+  preserved_siblings: { parent_cid: string; count: number; names: string[] }[];
+  planned_mkdirs: {
+    id: string; root_cid: string; rel_dir: string; status: string; created_cid: string; reason_code: string;
+  }[] | null;
+  items?: FileOpsPlanItem[];
+  error_message: string;
+  expires_at: string;
+  confirmed_at?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+type FileOpsPage = { status?: string; page?: number; page_size?: number };
+
+export type ApiKeyScope = "read" | "operate" | "cloud_organize" | "cloud_recycle";
 
 export interface ApiKeyView {
   id: string;
   name: string;
   key_prefix: string;
   scopes: ApiKeyScope[];
+  fileops_grant?: FileOpsGrant;
   expires_at?: string | null;
   revoked_at?: string | null;
   last_used_at?: string | null;
@@ -1094,6 +1202,7 @@ export interface ApiKeyView {
 export interface CreateApiKeyInput {
   name: string;
   scopes?: ApiKeyScope[];
+  fileops_grant?: FileOpsGrant;
   expires_in_days?: number;
   expires_at?: string;
 }
@@ -1222,7 +1331,36 @@ async function requestAttachment(url: string, fallbackFilename: string): Promise
   return { blob, filename };
 }
 
+const fileOpsPath = "/api/v1/modules/fileops";
+const planPath = (id: string) => `${fileOpsPath}/plans/${encodeURIComponent(id)}`;
+
 export const api = {
+  inspectRemoteFile: (accountId: string, fileId: string) =>
+    requestJSON<RemoteFileInspection>(`/api/v1/accounts/${encodeURIComponent(accountId)}/files/${encodeURIComponent(fileId)}`),
+  getFileOpsPolicy: (accountId: string) =>
+    requestJSON<FileOpsPolicy>(`${fileOpsPath}/policies/${encodeURIComponent(accountId)}`),
+  updateFileOpsPolicy: (accountId: string, input: FileOpsPolicy & { confirm_root_cid_zero?: boolean }) =>
+    requestJSON<FileOpsPolicy>(`${fileOpsPath}/policies/${encodeURIComponent(accountId)}`, {
+      method: "PUT", body: JSON.stringify(input),
+    }),
+  createFileOpsPlan: (input: CreateFileOpsPlanInput) =>
+    requestJSON<FileOpsPlan>(`${fileOpsPath}/plans`, { method: "POST", body: JSON.stringify(input) }),
+  listFileOpsPlans: (params: FileOpsPage & { account_id?: string } = {}) =>
+    requestJSON<PaginatedResponse<FileOpsPlan>>(withQuery(`${fileOpsPath}/plans`, params)),
+  getFileOpsPlan: (id: string) => requestJSON<FileOpsPlan>(planPath(id)),
+  listFileOpsPlanItems: (id: string, params: FileOpsPage = {}) =>
+    requestJSON<PaginatedResponse<FileOpsPlanItem>>(withQuery(`${planPath(id)}/items`, params)),
+  executeFileOpsPlan: (id: string, input: {
+    plan_digest: string; idempotency_key: string; confirm_recycle?: boolean; expected_recycle_count?: number;
+  }) => requestJSON<FileOpsPlan>(`${planPath(id)}/execute`, { method: "POST", body: JSON.stringify(input) }),
+  cancelFileOpsPlan: (id: string) => requestJSON<FileOpsPlan>(`${planPath(id)}/cancel`, { method: "POST" }),
+  retryFileOpsPlanFailed: (id: string, key: string) =>
+    requestJSON<FileOpsPlan>(`${planPath(id)}/retry-failed`, {
+      method: "POST", body: JSON.stringify({ idempotency_key: key }),
+    }),
+  revertFileOpsRecycledItem: (id: string, itemId: string) =>
+    requestJSON<FileOpsPlanItem>(`${planPath(id)}/items/${encodeURIComponent(itemId)}/revert`, { method: "POST" }),
+
   // 健康检查与认证
   getHealth: () => requestJSON<HealthResponse>("/api/v1/health", { skipAuthRedirect: true }),
   getAuthStatus: () => requestJSON<AuthStatusResponse>("/api/v1/auth/status", { skipAuthRedirect: true }),

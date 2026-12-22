@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { api, type ApiKeyScope, type ApiKeyView, type CreateApiKeyResponse } from "../../api";
+import { AccountSelect, RootSelection } from "./CloudGrant";
+import { api, type ApiKeyScope, type FileOpsGrant, type ApiKeyView, type CreateApiKeyResponse } from "../../api";
 import { apiKeyStatusBadge, formatDateTime } from "../../utils/format";
 import { IconBan, IconKey, IconPlus, IconShield, IconTerminal, IconTrash } from "../Icons";
 import { ConfirmDialog, Drawer, Modal } from "../Overlay";
@@ -17,7 +18,25 @@ import {
 } from "../ui";
 
 type ExpiryOption = "never" | "7" | "30" | "90" | "365";
-type ExampleTier = "read" | "operate";
+type ExampleTier = "read" | "operate" | "fileops";
+
+const permissions = [
+  ["read", "只读（默认）", "包含文件核对、计划历史与盘库报告。所有密钥均含只读权限。"],
+  ["operate", "受控触发", "允许触发同步、巡检、补全下载与离线任务。"],
+  ["cloud_organize", "云端整理", "允许预览并确认建目录、改名和移动。"],
+  ["cloud_recycle", "云端回收", "允许单独确认移入回收站，并按记录还原。"],
+] as const;
+
+function GrantSummary({ item }: { item: ApiKeyView }) {
+  return <>
+    {permissions.map(([scope, label]) => item.scopes.includes(scope) && (
+      <Badge key={scope} tone={scope === "read" ? "info" : "warning"}>{label} {scope}</Badge>
+    ))}
+    {item.fileops_grant && <span className="w-full wrap-anywhere">
+      账号 {item.fileops_grant.account_id} · CID {item.fileops_grant.allowed_root_cids.join("、")}
+    </span>}
+  </>;
+}
 
 const EXPIRY_OPTIONS: ReadonlyArray<{ value: ExpiryOption; label: string }> = [
   { value: "never", label: "永不过期" },
@@ -48,7 +67,13 @@ export function ApiKeysTab({
 
   // 创建抽屉表单状态
   const [formName, setFormName] = useState("");
-  const [formTier, setFormTier] = useState<ApiKeyScope>("read");
+  const [scopes, setScopes] = useState<ApiKeyScope[]>(["read"]);
+  const [grant, setGrant] = useState<FileOpsGrant>({ account_id: "", allowed_root_cids: [] });
+  const [checkGrant, setCheckGrant] = useState(false);
+  const [confirmRoot, setConfirmRoot] = useState(false);
+  const cloud = scopes.includes("cloud_organize") || scopes.includes("cloud_recycle");
+  const rootError = !grant.allowed_root_cids.length ? "请选择授权目录。" :
+    grant.allowed_root_cids.length > 50 ? "每个密钥最多绑定 50 个目录。" : "";
   const [formExpiry, setFormExpiry] = useState<ExpiryOption>("90");
   const [formNameErr, setFormNameErr] = useState<string | null>(null);
   const [formSubmitErr, setFormSubmitErr] = useState<string | null>(null);
@@ -100,14 +125,18 @@ export function ApiKeysTab({
     wasCreateOpenRef.current = createDrawerOpen;
     if (!justOpened) return;
     setFormName("");
-    setFormTier("read");
+    setScopes(["read"]);
+    setGrant({ account_id: "", allowed_root_cids: [] });
+    setCheckGrant(false);
+    setConfirmRoot(false);
     setFormExpiry("90");
     setFormNameErr(null);
     setFormSubmitErr(null);
   }, [createDrawerOpen]);
 
-  const handleCreate = async (e: FormEvent) => {
-    e.preventDefault();
+  const handleCreate = async (e?: FormEvent) => {
+    e?.preventDefault();
+    if (creating) return;
     setFormSubmitErr(null);
 
     const trimmed = formName.trim();
@@ -123,20 +152,28 @@ export function ApiKeysTab({
     }
     setFormNameErr(null);
 
+    if (cloud) {
+      setCheckGrant(true);
+      if (!grant.account_id || rootError) {
+        focusInvalidField(!grant.account_id ? "grant-account" : "cloud-roots");
+        return;
+      }
+      if (grant.allowed_root_cids.includes("0") && !confirmRoot) {
+        setConfirmRoot(true);
+        return;
+      }
+    }
     setCreating(true);
     try {
-      const scopes: ApiKeyScope[] = formTier === "operate" ? ["read", "operate"] : ["read"];
       const expiresInDays = formExpiry === "never" ? undefined : Number(formExpiry);
       const res = await api.createApiKey({
         name: trimmed,
         scopes,
+        fileops_grant: cloud ? grant : undefined,
         ...(expiresInDays !== undefined ? { expires_in_days: expiresInDays } : {}),
       });
-      setKeys((prev) => {
-        const next = [res.api_key, ...prev];
-        onCountChange?.(next.length);
-        return next;
-      });
+      setKeys((prev) => [res.api_key, ...prev]);
+      onCountChange?.(keys.length + 1);
       onCloseCreateDrawer();
       setCreatedSecret(res);
       pushToast(`已签发 API Key「${res.api_key.name}」，请立即复制保存明文密钥。`, "success");
@@ -144,6 +181,7 @@ export function ApiKeysTab({
       setFormSubmitErr(err instanceof Error ? err.message : "创建 API Key 失败");
       window.requestAnimationFrame(() => focusInvalidField("apikey-form-error"));
     } finally {
+      setConfirmRoot(false);
       setCreating(false);
     }
   };
@@ -187,6 +225,14 @@ export function ApiKeysTab({
   };
 
   const cliSnippet = useMemo(() => {
+    if (exampleTier === "fileops") {
+      return [
+        "# 使用单账号、目录受限的 cloud_organize 密钥。以下仅核对和预览。",
+        'export DECK_API_KEY="<YOUR_API_KEY>"',
+        "115deck --server http://127.0.0.1:8115 fileops inspect --account-id demo --file-id 21",
+        "115deck --server http://127.0.0.1:8115 fileops preview --account-id demo --compare-run run-demo --item-ids 7 --target-root-cid 10",
+      ].join("\n");
+    }
     if (exampleTier === "read") {
       return [
         "# 推荐：使用只读（read）API Key 查询状态、盘库审计与任务队列",
@@ -209,7 +255,7 @@ export function ApiKeysTab({
   }, [exampleTier]);
 
   const mcpStdioSnippet = useMemo(() => {
-    const serverName = exampleTier === "read" ? "115deck-readonly" : "115deck-operate";
+    const serverName = `115deck-${exampleTier}`;
     return JSON.stringify(
       {
         mcpServers: {
@@ -228,7 +274,7 @@ export function ApiKeysTab({
   }, [exampleTier]);
 
   const mcpHttpConfigSnippet = useMemo(() => {
-    const serverName = exampleTier === "read" ? "115deck-http-readonly" : "115deck-http-operate";
+    const serverName = `115deck-http-${exampleTier}`;
     return JSON.stringify(
       {
         mcpServers: {
@@ -246,17 +292,8 @@ export function ApiKeysTab({
   }, [exampleTier]);
 
   const mcpHttpCurlSnippet = useMemo(() => {
-    if (exampleTier === "read") {
-      return [
-        "# 1) 发现当前只读 API Key 可见工具（仅返回 11 个只读/盘库审计工具）",
-        "curl -sS -X POST http://127.0.0.1:8115/api/v1/mcp \\",
-        "  -H 'Content-Type: application/json' \\",
-        "  -H 'Authorization: Bearer <YOUR_API_KEY>' \\",
-        '  -d \'{"jsonrpc":"2.0","id":1,"method":"tools/list"}\'',
-      ].join("\n");
-    }
     return [
-      "# 1) 发现 operate API Key 可见工具（返回全部 17 个工具；绝无高敏管理与云端删改工具）",
+      `# 查询 ${exampleTier} 示例密钥的可见工具，实际权限以服务端为准`,
       "curl -sS -X POST http://127.0.0.1:8115/api/v1/mcp \\",
       "  -H 'Content-Type: application/json' \\",
       "  -H 'Authorization: Bearer <YOUR_API_KEY>' \\",
@@ -272,24 +309,9 @@ export function ApiKeysTab({
       className="flex flex-col gap-5"
     >
       {/* 最小权限安全说明横幅 */}
-      <AlertBanner tone="info" title="分级 API Key 最小权限与管理员会话隔离红线">
-        <ul className="m-0 pl-5 flex flex-col gap-1">
-          <li>
-            <strong>只读（read · 默认最小权限）</strong>：允许查询系统状态、脱敏账号摘要（自动擦除{" "}
-            <span className="font-mono-code">app_id</span>）、同步/盘库/下载/离线报告与{" "}
-            <strong>11 个 MCP 只读与盘库审计工具</strong>；调用写操作一律拒绝（HTTP 403 / MCP{" "}
-            <span className="font-mono-code">-32003</span>）。
-          </li>
-          <li>
-            <strong>受控触发（operate · 显式授权）</strong>：在只读权限基础上额外开放触发同步、发起快照/比对/命名体检、创建补全下载任务、提交离线下载及{" "}
-            <strong>全部 17 个 MCP 工具</strong>。
-          </li>
-          <li>
-            <strong>高敏操作仅限管理员 Session</strong>：任何 API Key（即使持有{" "}
-            <span className="font-mono-code">operate</span>）均<strong>不可</strong>修改管理员密码、增删/导入 115
-            账号凭据、读取明文 Token/Cookie、修改通知渠道敏感配置或创建/吊销 API Key；全平台<strong>不存在</strong>删除或覆盖 115 云端文件的接口。
-          </li>
-        </ul>
+      <AlertBanner tone="info" title="按需授权，旧密钥权限不变">
+        默认仅授予 read。operate 可触发同步、盘库、补全与离线任务。旧版 read / operate 密钥不会获得云端写权限。
+        云端整理和回收需分别授权，均不能管理凭据、账号策略或密钥。
       </AlertBanner>
 
       {error ? (
@@ -338,6 +360,8 @@ export function ApiKeysTab({
             }
           />
         ) : (
+          <>
+          <p className="deck-text-muted lg:hidden">可左右滑动表格查看全部权限与操作。</p>
           <div className="deck-table-wrap">
             <table className="deck-table">
               <caption className="deck-table-caption-sr">已签发的分级 API Key 元数据列表</caption>
@@ -356,7 +380,6 @@ export function ApiKeysTab({
               <tbody>
                 {keys.map((item) => {
                   const st = apiKeyStatusBadge(item);
-                  const hasOperate = item.scopes.includes("operate");
                   return (
                     <tr key={item.id}>
                       <td>
@@ -369,8 +392,7 @@ export function ApiKeysTab({
                       </td>
                       <td>
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <Badge tone="info">只读 read</Badge>
-                          {hasOperate ? <Badge tone="warning">受控触发 operate</Badge> : null}
+                          <GrantSummary item={item} />
                         </div>
                       </td>
                       <td>
@@ -417,6 +439,7 @@ export function ApiKeysTab({
               </tbody>
             </table>
           </div>
+          </>
         )}
       </section>
 
@@ -458,13 +481,21 @@ export function ApiKeysTab({
             >
               受控触发配置（operate）
             </Button>
+            <Button compact aria-pressed={exampleTier === "fileops"} onClick={() => setExampleTier("fileops")}>
+              云端整理配置
+            </Button>
           </div>
         </div>
 
         {exampleTier === "read" ? (
           <AlertBanner tone="success" title="当前展示：只读推荐配置（read）">
             推荐日常排查与 AI 盘库问答使用只读 Key。服务端在 <span className="font-mono-code">tools/list</span>{" "}
-            中仅暴露 11 个只读/审计工具，任何越权写调用均会被服务端二次强检拒绝。
+            中仅展示只读工具，任何越权写调用均会被服务端二次强检拒绝。
+          </AlertBanner>
+        ) : exampleTier === "fileops" ? (
+          <AlertBanner tone="warning" title="云端整理 · 单账号与目录绑定">
+            启用管理开关后，使用 cloud_organize 密钥连接下方任一 MCP 配置。先用 deck_preview_cloud_fileops
+            预览，再核对全部明细，确认后才调用 deck_execute_cloud_fileops。回收另需 cloud_recycle 和明确的回收数量确认。
           </AlertBanner>
         ) : (
           <AlertBanner tone="warning" title="当前展示：受控触发配置（operate）">
@@ -596,55 +627,42 @@ export function ApiKeysTab({
             />
           </Field>
 
-          <fieldset className="border-0 p-0 m-0 flex flex-col gap-2">
-            <legend className="deck-label mb-1">
-              <span>权限等级（最小权限原则）</span>
-              <span className="deck-required-tag">（必填）</span>
-            </legend>
-            <div className="flex flex-col gap-2">
-              <label className="deck-radio-card" data-selected={formTier === "read" ? "true" : "false"}>
-                <input
-                  type="radio"
-                  name="apikey-tier"
-                  className="deck-radio mt-0.5"
-                  checked={formTier === "read"}
-                  onChange={() => setFormTier("read")}
-                  disabled={creating}
-                />
-                <span className="flex flex-col gap-0.5 min-w-0">
-                  <span className="font-medium">只读（read · 默认推荐）</span>
-                  <span className="deck-small-text deck-text-muted">
-                    仅允许只读查询状态、脱敏账号摘要、盘库/下载/离线报告及 11 个 MCP 只读工具。
-                  </span>
+          <fieldset className="min-w-0 flex flex-col gap-2" disabled={creating}>
+            <legend className="deck-label mb-1">权限范围（必填）</legend>
+            {permissions.map(([scope, label, help]) => (
+              <label key={scope} className="deck-radio-card" data-selected={scopes.includes(scope)}>
+                <input type="checkbox" className="deck-checkbox" checked={scopes.includes(scope)}
+                  disabled={scope === "read"} onChange={(e) => {
+                    const next = e.target.checked ? [...scopes, scope] : scopes.filter((s) => s !== scope);
+                    setScopes(next);
+                    if (!next.some((s) => s.startsWith("cloud_"))) {
+                      setGrant({ account_id: "", allowed_root_cids: [] });
+                      setCheckGrant(false);
+                    }
+                  }} />
+                <span className="flex flex-col gap-1 min-w-0 wrap-anywhere">
+                  <strong>{label} · {scope}</strong>
+                  <span>{help}</span>
                 </span>
               </label>
-
-              <label className="deck-radio-card" data-selected={formTier === "operate" ? "true" : "false"}>
-                <input
-                  type="radio"
-                  name="apikey-tier"
-                  className="deck-radio mt-0.5"
-                  checked={formTier === "operate"}
-                  onChange={() => setFormTier("operate")}
-                  disabled={creating}
-                />
-                <span className="flex flex-col gap-0.5 min-w-0">
-                  <span className="font-medium">受控触发（operate · 含只读）</span>
-                  <span className="deck-small-text deck-text-muted">
-                    额外允许触发同步、发起快照/比对/命名体检、创建补全下载任务、提交离线任务及全部 17 个 MCP 工具。
-                  </span>
-                </span>
-              </label>
-            </div>
+            ))}
           </fieldset>
-
-          {formTier === "operate" ? (
-            <AlertBanner tone="warning" title="受控触发权限二次风险说明">
-              授予 <span className="font-mono-code">operate</span> 权限后，持有该 Key 的 CLI 或 AI Agent
-              可主动触发同步、补全下载至 <span className="font-mono-code">/downloads</span> 与提交 115
-              离线任务（依然无法改密、管理 115 凭据、修改通知配置或删除云端文件）。请确认确有自动化触发需求并优先设置有限有效期。
+          {scopes.includes("operate") && <AlertBanner tone="warning">
+            受控触发允许脚本和 AI 客户端启动任务，建议设置有限有效期。
+          </AlertBanner>}
+          {cloud && <>
+            <AlertBanner tone="warning" title="绑定单个账号及 1 至 50 个目录">
+              云端写权限与账号策略取交集，源目录和目标目录都需获授权。旧版密钥不会自动提权。仅在部署开关开启后生效。
             </AlertBanner>
-          ) : null}
+            <AccountSelect id="grant-account" value={grant.account_id} disabled={creating}
+              error={checkGrant && !grant.account_id ? "请选择绑定账号。" : ""}
+              onChange={(account_id) => setGrant({ account_id, allowed_root_cids: [] })} />
+            <RootSelection key={grant.account_id} grant={grant} disabled={creating} required
+              error={checkGrant && grant.account_id ? rootError : ""} onChange={(allowed_root_cids) => {
+                draft.markDirty();
+                setGrant({ ...grant, allowed_root_cids });
+              }} />
+          </>}
 
           <Field
             id="apikey-expiry"
@@ -655,6 +673,8 @@ export function ApiKeysTab({
             <select
               id="apikey-expiry"
               className="deck-select"
+              required
+              aria-describedby="apikey-expiry-help"
               value={formExpiry}
               onChange={(e) => setFormExpiry(e.target.value as ExpiryOption)}
               disabled={creating}
@@ -669,6 +689,12 @@ export function ApiKeysTab({
         </form>
       </Drawer>
       {draft.confirmation}
+      <ConfirmDialog open={confirmRoot} title="确认密钥绑定整个网盘？"
+        description="CID 0 涵盖账号下所有现有及新增目录，写权限仍受账号策略限制。"
+        confirmLabel="确认整盘绑定并签发" loading={creating} onCancel={() => setConfirmRoot(false)}
+        onConfirm={() => void handleCreate()}>
+        <p className="wrap-anywhere">即将为「{formName}」绑定账号 {grant.account_id} 整盘范围，授予 {scopes.join("、")}。若无必要，请取消并选择子目录。</p>
+      </ConfirmDialog>
 
       {/* 一次性明文展示弹窗（关闭后立即清除前端内存中的 secret_key） */}
       <Modal
@@ -696,10 +722,7 @@ export function ApiKeysTab({
               <div className="deck-kv-item">
                 <span className="deck-kv-label">权限等级与有效期</span>
                 <span className="deck-kv-value flex flex-wrap items-center gap-1.5">
-                  <Badge tone="info">只读 read</Badge>
-                  {createdSecret.api_key.scopes.includes("operate") ? (
-                    <Badge tone="warning">受控触发 operate</Badge>
-                  ) : null}
+                  <GrantSummary item={createdSecret.api_key} />
                   <span className="deck-text-muted">
                     ·{" "}
                     {createdSecret.api_key.expires_at

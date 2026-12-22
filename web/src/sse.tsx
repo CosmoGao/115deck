@@ -146,6 +146,7 @@ export interface LiveStreamState {
   accountVersion: number;
   insightsVersion: number;
   tasksVersion: number;
+  fileOpsVersion: number;
 }
 
 const initialStreamState: LiveStreamState = {
@@ -161,6 +162,7 @@ const initialStreamState: LiveStreamState = {
   accountVersion: 0,
   insightsVersion: 0,
   tasksVersion: 0,
+  fileOpsVersion: 0,
 };
 
 const LiveStreamContext = createContext<LiveStreamState>(initialStreamState);
@@ -192,6 +194,8 @@ const BUS_EVENT_TYPES = [
   "offline.task_updated",
   "offline.task_completed",
   "offline.task_failed",
+  "fileops.plan_updated",
+  "fileops.item_reverted",
 ] as const;
 
 interface Envelope {
@@ -377,6 +381,7 @@ export function LiveStreamProvider({ enabled, children }: { enabled: boolean; ch
           let accountVersion = prev.accountVersion;
           let insightsVersion = prev.insightsVersion;
           let tasksVersion = prev.tasksVersion;
+          let fileOpsVersion = prev.fileOpsVersion;
           let pushRecord = true;
 
           const terminalStatuses = [
@@ -487,6 +492,9 @@ export function LiveStreamProvider({ enabled, children }: { enabled: boolean; ch
                 delete nextDownloadByTask[taskId];
               }
             }
+          } else if (eventType.startsWith("fileops.")) {
+            fileOpsVersion += 1;
+            pushRecord = false;
           } else if (eventType.startsWith("offline.")) {
             tasksVersion += 1;
           } else if (
@@ -522,6 +530,7 @@ export function LiveStreamProvider({ enabled, children }: { enabled: boolean; ch
             accountVersion,
             insightsVersion,
             tasksVersion,
+            fileOpsVersion,
           };
         });
       };

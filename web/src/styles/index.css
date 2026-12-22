@@ -1612,3 +1612,94 @@ body {
     min-height: var(--control-h-touch);
   }
 }
+
+/* 云端整理与授权：复用现有表格和弹层，长路径与 CID 允许完整换行。 */
+.deck-fileops-tools {
+  display: grid;
+  gap: var(--space-5);
+  align-items: start;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+@media (min-width: 1200px) {
+  .deck-fileops-tools {
+    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+    align-items: stretch;
+  }
+}
+
+#fileops-heading {
+  scroll-margin-block-start: var(--space-5);
+}
+
+.deck-fileops .deck-badge,
+#settings-panel-api-keys .deck-badge,
+#settings-panel-fileops .deck-badge,
+body:has(.deck-fileops, #settings-panel-api-keys) .deck-dialog .deck-badge {
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
+}
+
+#insights-panel-compare .deck-table tr[data-selected="true"] .deck-text-muted {
+  color: var(--color-selected-fg);
+}
+
+.deck-fileops .deck-table td {
+  height: var(--table-row-h);
+}
+
+.deck-fileops .deck-btn,
+#settings-panel-api-keys .deck-btn,
+body:has(.deck-fileops, #settings-panel-fileops, #settings-panel-api-keys) :is(.deck-dialog, .deck-drawer) .deck-btn {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+
+#cloud-roots[aria-invalid="true"] {
+  border-color: var(--color-danger-text);
+}
+
+@media (max-width: 767px) {
+  .deck-main-scroll:has(.deck-fileops-page) {
+    padding: var(--space-4);
+  }
+  .deck-fileops-page,
+  .deck-fileops-tools {
+    gap: var(--space-4);
+  }
+  .deck-fileops-page .deck-page-header-copy {
+    flex-basis: auto;
+  }
+  .deck-fileops-page .deck-page-desc {
+    display: none;
+  }
+  .deck-fileops-page .deck-insights-bar-main {
+    gap: var(--space-2);
+  }
+  .deck-fileops-page .deck-tab {
+    padding-inline: var(--space-1);
+  }
+  :is(.deck-fileops, #insights-panel-compare, #settings-panel-api-keys) .deck-table {
+    font-size: var(--font-size-mobile);
+    line-height: var(--line-height-mobile);
+  }
+  body:has(.deck-fileops, #settings-panel-fileops, #settings-panel-api-keys) .deck-overlay {
+    padding: var(--space-4);
+  }
+}
+
+/* 原生复选框保留系统勾选与高对比度模式，常规模式为未选框补上可辨轮廓。 */
+@media (forced-colors: none) {
+  :is(#insights-panel-compare, #policy-edit, #deck-apikey-create-form, #deck-notify-channel-form,
+    body:has(.deck-fileops) .deck-dialog) .deck-checkbox:not(:checked):enabled {
+    appearance: none;
+    border: var(--border-width) solid var(--color-control-border);
+    border-radius: var(--space-1);
+    background: var(--color-surface);
+  }
+  :is(#insights-panel-compare, #policy-edit, #deck-apikey-create-form, #deck-notify-channel-form,
+    body:has(.deck-fileops) .deck-dialog) .deck-checkbox:not(:checked):enabled:hover {
+    border-color: var(--color-control-border-hover);
+  }
+}

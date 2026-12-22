@@ -196,6 +196,8 @@ export function notifyEventLabel(ev: string): string {
       return "盘库巡检摘要";
     case "download_task":
       return "校验补全下载通知";
+    case "fileops":
+      return "云端文件整理/回收摘要";
     case "offline_task":
       return "离线下载编排通知";
     default:
@@ -204,6 +206,7 @@ export function notifyEventLabel(ev: string): string {
 }
 
 export const ALL_NOTIFY_EVENTS: ReadonlyArray<{ value: string; label: string; description: string }> = [
+  { value: "fileops", label: "云端文件整理/回收摘要", description: "计划完成、失败或还原时发送脱敏计数" },
   { value: "auth_expired", label: "凭据过期", description: "OpenAPI 或独立端 Cookie 失效需要重新授权" },
   { value: "risk_circuit", label: "风控熔断", description: "触发 405/429 限流或验证码进入退避窗口" },
   { value: "sync_failed", label: "同步失败", description: "同步批次扫描或上传发生异常失败" },
