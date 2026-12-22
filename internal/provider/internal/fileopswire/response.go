@@ -72,30 +72,6 @@ func Page(offset, limit int64) url.Values {
 	return url.Values{"offset": {strconv.FormatInt(max(offset, 0), 10)}, "limit": {strconv.FormatInt(min(limit, provider.MaxListDirLimit), 10)}}
 }
 
-// SafeError 保留分类、状态码和退避时间，避免透传上游回显的文件名、请求地址或认证信息。
-func SafeError(err error, ch provider.ChannelType, op string) error {
-	if err == nil {
-		return nil
-	}
-	var api *provider.APIError
-	if errors.As(err, &api) {
-		sentinel := api.Sentinel
-		if api.HTTPStatus == 911 {
-			sentinel = provider.ErrCaptchaRequired
-		}
-		if api.HTTPStatus == 404 || api.Code == 430004 || api.Code == 20018 || strings.Contains(api.Message, "不存在") || strings.Contains(strings.ToLower(api.Message), "not found") {
-			if !provider.IsRiskTrigger(err) && !provider.IsAuthExpired(err) {
-				sentinel = provider.ErrNotFound
-			}
-		}
-		if op == "recycle" && ch == provider.ChannelCookie && sentinel == nil && api.HTTPStatus == 200 {
-			sentinel = provider.ErrRecycleWarning
-		}
-		return &provider.APIError{Channel: ch, Operation: op, HTTPStatus: api.HTTPStatus, Code: api.Code, Sentinel: sentinel, RetryAfter: api.RetryAfter}
-	}
-	return &provider.APIError{Channel: ch, Operation: op, Message: "file operation request failed", Cause: err}
-}
-
 // single 兼容详情对象和单元素数组。多项响应无法确认唯一身份。
 func (o Object) single() (Object, error) {
 	v, ok := o["data"]
@@ -139,9 +115,21 @@ func (o Object) FileInfo(ch provider.ChannelType, id string, category bool) (*pr
 	if fileID != id || (ch == provider.ChannelOpenAPI && kind != "0" && kind != "1") || (category && kind == "1") {
 		return nil, provider.ErrInvalidFileResponse
 	}
-	parent := item.text("parent_id", "parent_cid", "pid")
-	if ch == provider.ChannelCookie && !isDir && item.text("cid") != "" {
-		parent = item.text("cid")
+	// Cookie 文件的 cid 也是父目录。目录的 cid 则代表自身，不能参与父目录校验。
+	parentKeys := []string{"parent_id", "parent_cid", "pid"}
+	if ch == provider.ChannelCookie && !isDir {
+		parentKeys = append(parentKeys, "cid")
+	}
+	var parent string
+	for _, key := range parentKeys {
+		if _, ok := item[key]; !ok {
+			continue
+		}
+		candidate := item.text(key)
+		if !ValidID(candidate, true) || (parent != "" && parent != candidate) {
+			return nil, provider.ErrInvalidFileResponse
+		}
+		parent = candidate
 	}
 	name := item.text("file_name", "category_name", "name", "n")
 	if name == "" && id != "0" {
@@ -202,8 +190,33 @@ func (o Object) FileInfo(ch provider.ChannelType, id string, category bool) (*pr
 		SHA1: sha, ChecksumAvailable: sha != "", PickCode: item.text("pick_code", "pc"), UpdatedAt: updated, ChannelUsed: ch}, nil
 }
 
+type errorMapper func(string, int, int64, string) error
+
+// CheckStatus 每层独立校验。业务错误优先于成功标志、列表内容和回收站锁状态。
+func (o Object) CheckStatus(ch provider.ChannelType, op string, mapError errorMapper) error {
+	code, err := o.errorCode()
+	if err != nil {
+		return err
+	}
+	_, hasState := o["state"]
+	state := o.text("state")
+	if code != 0 || (hasState && (state == "0" || state == "false")) {
+		if mapError == nil {
+			return provider.ErrInvalidFileResponse
+		}
+		return provider.SafeFileOpError(mapError(op, 200, code, o.text("error", "message", "error_msg")), ch, op)
+	}
+	if hasState && state != "true" && state != "1" {
+		return provider.ErrInvalidFileResponse
+	}
+	return nil
+}
+
 // WriteResult 逐项核对内层状态，特别是还原时按回收项 ID 返回的独立结果。
-func (o Object) WriteResult(id string, ch provider.ChannelType, op string, mapError func(string, int, int64, string) error) (string, error) {
+func (o Object) WriteResult(id string, ch provider.ChannelType, op string, mapError errorMapper) (string, error) {
+	if err := o.CheckStatus(ch, op, mapError); err != nil {
+		return "", err
+	}
 	if o.text("state") != "true" && o.text("state") != "1" {
 		return "", provider.ErrInvalidFileResponse
 	}
@@ -211,20 +224,31 @@ func (o Object) WriteResult(id string, ch provider.ChannelType, op string, mapEr
 	if err != nil && !errors.Is(err, provider.ErrNotFound) {
 		return "", err
 	}
-	// 还原回执可能按回收项 ID 分组，不能将其他项的成功视为本项成功。
+	if err := data.CheckStatus(ch, op, mapError); err != nil {
+		return "", err
+	}
+	// OpenAPI 的还原回执按回收项 ID 分组。Cookie 允许只返回顶层成功标志。
+	// 一旦返回分项结果，两端都必须有且仅有本项，并且其状态明确成功。
+	raw, keyed := data[id]
 	if op == "revertRecycle" {
+		if !keyed && (ch == provider.ChannelOpenAPI || o["data"] != nil) {
+			return "", provider.ErrInvalidFileResponse
+		}
 		for key := range data {
 			if ValidID(key, true) && key != id {
 				return "", provider.ErrInvalidFileResponse
 			}
 		}
 	}
-	if raw, ok := data[id]; ok && len(raw) > 0 && raw[0] == '{' {
+	if keyed {
 		var inner Object
-		if json.Unmarshal(raw, &inner) != nil {
+		if json.Unmarshal(raw, &inner) != nil || inner == nil {
 			return "", provider.ErrInvalidFileResponse
 		}
-		if op == "revertRecycle" && inner.text("state") == "" {
+		if err := inner.CheckStatus(ch, op, mapError); err != nil {
+			return "", err
+		}
+		if op == "revertRecycle" && inner["state"] == nil {
 			return "", provider.ErrInvalidFileResponse
 		}
 		data = inner
@@ -235,14 +259,6 @@ func (o Object) WriteResult(id string, ch provider.ChannelType, op string, mapEr
 				return "", provider.ErrRecycleWarning
 			}
 		}
-	}
-	state := data.text("state")
-	code, err := data.errorCode()
-	if err != nil {
-		return "", err
-	}
-	if (state != "" && state != "1" && state != "true") || code != 0 {
-		return "", SafeError(mapError(op, 200, code, data.text("error", "message", "error_msg")), ch, op)
 	}
 	rid := data.text("recycle_item_id", "rid", "tid", "id")
 	if rid == "" {
@@ -255,7 +271,10 @@ func (o Object) WriteResult(id string, ch provider.ChannelType, op string, mapEr
 }
 
 // RecycleBin 兼容顶层列表、嵌套列表和按数字键排列的对象。缺少锁状态不能证明可恢复。
-func (o Object) RecycleBin(ch provider.ChannelType, page url.Values) (*provider.RecycleBinListing, error) {
+func (o Object) RecycleBin(ch provider.ChannelType, page url.Values, mapError errorMapper) (*provider.RecycleBinListing, error) {
+	if err := o.CheckStatus(ch, "listRecycleBin", mapError); err != nil {
+		return nil, err
+	}
 	raw := o["data"]
 	if raw == nil {
 		raw = o["list"]
@@ -265,6 +284,9 @@ func (o Object) RecycleBin(ch provider.ChannelType, page url.Values) (*provider.
 		var nested Object
 		if json.Unmarshal(raw, &nested) != nil {
 			return nil, provider.ErrInvalidFileResponse
+		}
+		if err := nested.CheckStatus(ch, "listRecycleBin", mapError); err != nil {
+			return nil, err
 		}
 		meta = nested
 		raw = nested["list"]
@@ -344,18 +366,6 @@ func (o Object) RecycleBin(ch provider.ChannelType, page url.Values) (*provider.
 		return nil, provider.ErrInvalidFileResponse
 	}
 	return result, nil
-}
-
-// CheckCode 防止上游同时返回成功标志与非零错误码时误记成功。
-func (o Object) CheckCode(op string, mapError func(string, int, int64, string) error) error {
-	code, err := o.errorCode()
-	if err != nil {
-		return err
-	}
-	if code != 0 {
-		return mapError(op, 200, code, o.text("message"))
-	}
-	return nil
 }
 
 func (o Object) errorCode() (int64, error) {

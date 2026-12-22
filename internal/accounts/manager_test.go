@@ -2,6 +2,7 @@ package accounts
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -154,6 +155,30 @@ func TestAccountManagerLifecycleRoutingDegradationAndDeleteCleanup(t *testing.T)
 	if err != nil || file.FileID != "7" || file.ChannelUsed != provider.ChannelOpenAPI {
 		t.Fatalf("inspect: %+v %v", file, err)
 	}
+	// 真实的账号策略变更会替换路由。即使执行器持有旧引用，也不能继续使用已停用的通道。
+	original, err := mgr.GetRouter(ctx, acc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := original.PinnedChannel(provider.ChannelOpenAPI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mode := provider.RoutingCookieOnly
+	if _, err := mgr.UpdateAccount(ctx, acc.ID, UpdateAccountInput{RoutingMode: &mode}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pinned.Mkdir(ctx, "12", "demo"); !errors.Is(err, provider.ErrChannelNotConfigured) {
+		t.Fatalf("stale pin: %v", err)
+	}
+	if _, err := original.PinnedChannel(provider.ChannelOpenAPI); !errors.Is(err, provider.ErrChannelNotConfigured) {
+		t.Fatalf("stale router: %v", err)
+	}
+	mode = provider.RoutingOpenAPIPreferred
+	if _, err := mgr.UpdateAccount(ctx, acc.ID, UpdateAccountInput{RoutingMode: &mode}); err != nil {
+		t.Fatal(err)
+	}
+
 	oaStub.expired.Store(true)
 	ckStub.expired.Store(true)
 	if _, err := mgr.InspectRemoteFile(ctx, acc.ID, "7"); !provider.IsAuthExpired(err) {
@@ -164,9 +189,20 @@ func TestAccountManagerLifecycleRoutingDegradationAndDeleteCleanup(t *testing.T)
 		t.Fatalf("cookie status=%s err=%v", status, err)
 	}
 
+	current, err := mgr.GetRouter(ctx, acc.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	currentPin, err := current.PinnedChannel(provider.ChannelOpenAPI)
+	if err != nil {
+		t.Fatal(err)
+	}
 	// 删除账号应连带清理 .enc 备份文件。
 	if err := mgr.DeleteAccount(ctx, acc.ID); err != nil {
 		t.Fatalf("DeleteAccount: %v", err)
+	}
+	if _, err := currentPin.Mkdir(ctx, "12", "demo"); !errors.Is(err, provider.ErrChannelNotConfigured) {
+		t.Fatalf("deleted account pin: %v", err)
 	}
 	if _, err := os.Stat(backupPath); !os.IsNotExist(err) {
 		t.Fatalf("expected backup file %s removed on DeleteAccount, err=%v", backupPath, err)

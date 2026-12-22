@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/CosmoGao/115deck/internal/risk"
 )
@@ -224,5 +225,19 @@ func TestNoPermanentRecycleEndpoints(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestFileOpsPreserveRiskMetadataOnly(t *testing.T) {
+	r, oa, _ := fileOpsRouter()
+	p, err := r.PinnedChannel(ChannelOpenAPI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oa.setErr(&APIError{Sentinel: ErrRateLimited, HTTPStatus: 429, Code: 405, RetryAfter: 3 * time.Second, Message: "demo-private.mkv"})
+	_, err = p.ListDir(t.Context(), "12", 0, 1)
+	var api *APIError
+	if !errors.As(err, &api) || !IsRateLimited(err) || api.HTTPStatus != 429 || api.Code != 405 || api.RetryAfter != 3*time.Second || api.Message != "" || strings.Contains(r.riskGuard.State("demo").Reason, "demo-private.mkv") {
+		t.Fatalf("unexpected error or circuit metadata: %v %+v", err, r.riskGuard.State("demo"))
 	}
 }

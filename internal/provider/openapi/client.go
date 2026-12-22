@@ -663,6 +663,13 @@ func (c *Client) doAuthenticated(ctx context.Context, op, method, endpoint strin
 			}
 		}
 
+		// 文件管理复用的建目录、列目录也必须在解码成功载荷前拒绝风控码。
+		if env.Code == 405 || env.Code == 429 || env.Code == 911 || env.Code == 700001 {
+			return mapBusinessError(op, httpStatus, int64(env.Code), "")
+		}
+		if env.State.val && env.Code != 0 && (op == "mkdir" || op == "listDir") {
+			return mapBusinessError(op, httpStatus, int64(env.Code), env.Message)
+		}
 		if !env.State.val {
 			if isTokenExpiredCode(int64(env.Code)) && attempt == 0 {
 				nextToken, nextVer, refErr := c.tokenSource.RefreshAccessToken(ctx, version)
@@ -739,6 +746,11 @@ func (c *Client) execHTTP(ctx context.Context, op, method, endpoint string, quer
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	// 先处理响应头中的限流信号，避免截断或阻塞的响应体掩盖账号风控。
+	if resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusTooManyRequests {
+		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+		return nil, resp.StatusCode, retryAfter, mapHTTPStatusError(op, resp.StatusCode, retryAfter)
+	}
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
 	if readErr != nil {
 		if ctx.Err() != nil {

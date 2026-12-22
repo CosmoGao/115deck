@@ -20,13 +20,10 @@ func (c *Client) fileRequest(ctx context.Context, op, method, path string, query
 	ctx = fileopshttp.ForRequest(ctx)
 	var raw fileopswire.Object
 	err := c.doAuthRawRequest(ctx, op, method, c.apiBaseURL+path, query, form, &raw)
-	if err == nil {
-		err = raw.CheckCode(op, mapBusinessError)
-	}
 	if err != nil {
-		return nil, fileopswire.SafeError(err, provider.ChannelOpenAPI, op)
+		return nil, provider.SafeFileOpError(err, provider.ChannelOpenAPI, op)
 	}
-	return raw, nil
+	return raw, raw.CheckStatus(provider.ChannelOpenAPI, op, mapBusinessError)
 }
 
 func (c *Client) GetFileInfo(ctx context.Context, fileID string) (*provider.FileInfo, error) {
@@ -46,7 +43,7 @@ func (c *Client) ListRecycleBin(ctx context.Context, offset, limit int64) (*prov
 	if err != nil {
 		return nil, err
 	}
-	return raw.RecycleBin(provider.ChannelOpenAPI, page)
+	return raw.RecycleBin(provider.ChannelOpenAPI, page, mapBusinessError)
 }
 
 func (c *Client) fileWrite(ctx context.Context, op, path, id string, form url.Values) (string, error) {

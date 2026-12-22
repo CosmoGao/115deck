@@ -514,8 +514,11 @@ func (m *Manager) RefreshRouter(ctx context.Context, accountID string) (*provide
 
 	var stopProber context.CancelFunc
 	m.mu.Lock()
-	if old, exists := m.routers[accountID]; exists && old.stopProber != nil {
-		old.stopProber()
+	if old, exists := m.routers[accountID]; exists {
+		old.router.InvalidatePinnedChannels()
+		if old.stopProber != nil {
+			old.stopProber()
+		}
 	}
 	if m.bgCtx != nil {
 		pCtx, cancel := context.WithCancel(m.bgCtx)
@@ -816,6 +819,9 @@ func (m *Manager) MarkAuthExpired(ctx context.Context, accountID, authType, reas
 func (m *Manager) removeRouter(accountID string) {
 	m.mu.Lock()
 	mr, ok := m.routers[accountID]
+	if ok {
+		mr.router.InvalidatePinnedChannels()
+	}
 	delete(m.routers, accountID)
 	m.mu.Unlock()
 	if ok && mr.stopProber != nil {

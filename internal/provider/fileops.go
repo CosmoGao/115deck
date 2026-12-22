@@ -56,10 +56,20 @@ func (r *Router) PinnedChannel(ch ChannelType) (*PinnedChannel, error) {
 	return p, nil
 }
 
+// InvalidatePinnedChannels 在账号路由被替换或移除时使旧实例上的文件管理计划失效。
+func (r *Router) InvalidatePinnedChannels() {
+	r.mu.Lock()
+	r.pinsInvalidated = true
+	r.mu.Unlock()
+}
+
 func (p *PinnedChannel) client() CloudProvider {
 	r := p.router
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.pinsInvalidated {
+		return nil
+	}
 	switch p.ch {
 	case ChannelOpenAPI:
 		if r.mode != RoutingCookieOnly {
@@ -80,24 +90,39 @@ func (p *PinnedChannel) Capabilities() Capabilities {
 	return Capabilities{}
 }
 
-// 先等待账号配额，再复查通道策略。绕开常规降级与恢复探测，单次调用绝不换端。
-func pinnedCall[T any](ctx context.Context, p *PinnedChannel, op string, supported func(Capabilities) bool, call func(context.Context, CloudProvider) (*T, error)) (*T, error) {
-	r := p.router
-	if err := r.waitRiskQuota(ctx); err != nil {
+// 每次取得配额后复查原通道和能力，等待或刷新令牌期间策略都可能变化。
+func (p *PinnedChannel) prepare(ctx context.Context, op string, supported func(Capabilities) bool) (CloudProvider, error) {
+	if err := p.router.waitRiskQuota(ctx); err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	c := p.client()
-	if c == nil {
+	client := p.client()
+	if client == nil {
 		return nil, ErrChannelNotConfigured
 	}
-	if !supported(channelCapabilities(c)) {
+	if !supported(channelCapabilities(client)) {
 		return nil, &APIError{Channel: p.ch, Operation: op, Sentinel: ErrUnsupportedCapability}
 	}
-	result, err := call(fileopshttp.WithQuota(ctx, r.waitRiskQuota), c)
+	return client, nil
+}
+
+// 绕开常规降级与恢复探测，内部补查和重试仍绑定原通道。
+func pinnedCall[T any](ctx context.Context, p *PinnedChannel, op string, supported func(Capabilities) bool, call func(context.Context, CloudProvider) (*T, error)) (*T, error) {
+	r := p.router
+	client, err := p.prepare(ctx, op, supported)
 	if err != nil {
+		return nil, err
+	}
+	ctx = fileopshttp.WithQuota(ctx, func(ctx context.Context) error {
+		_, err := p.prepare(ctx, op, supported)
+		return err
+	})
+	result, err := call(ctx, client)
+	if err != nil {
+		// 包括复用的 Mkdir 和 ListDir，风控事件和状态迁移均不得持有上游原文。
+		err = SafeFileOpError(err, p.ch, op)
 		if !r.handleRiskIfNeeded(err) && IsAuthExpired(err) && p.ch == r.ActiveChannel() {
 			r.transitionTo(StatusAuthExpired, p.ch, "pinned channel auth expired")
 		}

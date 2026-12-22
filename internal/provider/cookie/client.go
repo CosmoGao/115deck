@@ -955,6 +955,11 @@ func (c *Client) execHTTPBytes(ctx context.Context, op, method, endpoint string,
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	// 先处理响应头中的限流信号，避免截断或阻塞的响应体掩盖账号风控。
+	if resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusTooManyRequests {
+		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+		return nil, resp.StatusCode, retryAfter, mapCookieHTTPStatus(op, resp.StatusCode, retryAfter)
+	}
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
 	if readErr != nil {
 		if ctx.Err() != nil {

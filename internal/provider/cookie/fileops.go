@@ -26,7 +26,7 @@ func (c *Client) fileRequest(ctx context.Context, op, method, path string, query
 	}
 	err = c.doCookieJSON(ctx, op, method, c.webapiBaseURL+path, query, form, header, false, &raw)
 	if err != nil {
-		return nil, fileopswire.SafeError(err, provider.ChannelCookie, op)
+		return nil, provider.SafeFileOpError(err, provider.ChannelCookie, op)
 	}
 	return raw, nil
 }
@@ -63,7 +63,7 @@ func (c *Client) ListRecycleBin(ctx context.Context, offset, limit int64) (*prov
 	if err != nil {
 		return nil, err
 	}
-	return raw.RecycleBin(provider.ChannelCookie, page)
+	return raw.RecycleBin(provider.ChannelCookie, page, mapCookieBusinessError)
 }
 
 func (c *Client) fileWrite(ctx context.Context, op, path, id string, form url.Values) (string, error) {

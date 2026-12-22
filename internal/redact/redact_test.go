@@ -75,7 +75,7 @@ func TestTextRedactsAPIKeyDownloadPathAndSignedDownloadURL(t *testing.T) {
 
 func TestFileOpsSensitiveFields(t *testing.T) {
 	raw := `{"plan_digest":"hidden","target_name":"a \"hidden\" clip","before_name":"hidden","recycle_item_id":7788,"pick_code":"hidden","before_path_display":"hidden/demo","target_rel_path":"demo/hidden","actual_name":"hidden","recovery_hint":"hidden"}` +
-		` preview_idempotency_key=hidden execute_idempotency_key=hidden idempotency_key=hidden confirm_token=hidden revert_token='hidden here' file_name="demo hidden.mkv" files_new_name[12]=hidden`
+		` preview_idempotency_key=hidden execute_idempotency_key=hidden idempotency_key=hidden confirm_token=hidden revert_token='hidden here' file_name="demo hidden.mkv" files_new_name[12]=hidden files_new_name%5b7%5d=hidden+file%26demo.mkv&files_new_name%5B21%5D=hidden`
 	got := Text(raw)
 	if strings.Contains(got, "hidden") || strings.Contains(got, "7788") || Text(got) != got {
 		t.Fatal(got)

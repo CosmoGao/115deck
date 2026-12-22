@@ -36,23 +36,32 @@ func TestRecycleBinFailClosed(t *testing.T) {
 	for _, body := range []string{
 		`{"state":true,"data":[]}`,
 		`{"state":true,"rb_pass":"unknown","data":[]}`,
+		`{"state":true,"data":{"state":false,"rb_pass":0,"list":[]}}`,
+		`{"state":true,"data":{"state":true,"errcode":"123","rb_pass":0,"list":[]}}`,
+		`{"state":true,"data":{"state":null,"rb_pass":0,"list":[]}}`,
 		`{"state":true,"data":{"rb_pass":0,"count":1,"list":[]}}`,
 		`{"state":true,"data":{"rb_pass":0,"list":[{"id":"1,2","file_size":2}]}}`,
 		`{"rb_pass":0,"count":0}`,
 	} {
-		if _, err := response(t, body).RecycleBin(provider.ChannelOpenAPI, page); !errors.Is(err, provider.ErrInvalidFileResponse) {
+		if _, err := response(t, body).RecycleBin(provider.ChannelOpenAPI, page, nil); !errors.Is(err, provider.ErrInvalidFileResponse) {
 			t.Errorf("%s: %v", body, err)
 		}
 	}
-	bin, err := response(t, `{"state":true,"rb_pass":1,"data":{"rb_pass":0,"list":[]}}`).RecycleBin(provider.ChannelOpenAPI, page)
+	bin, err := response(t, `{"state":true,"rb_pass":1,"data":{"rb_pass":0,"list":[]}}`).RecycleBin(provider.ChannelOpenAPI, page, nil)
 	if err != nil || !bin.PasswordLocked {
 		t.Fatal(bin, err)
 	}
-	bin, err = response(t, `{"state":true,"data":{"rb_pass":"0","count":"0","list":[]}}`).RecycleBin(provider.ChannelOpenAPI, page)
+	bin, err = response(t, `{"state":true,"data":{"rb_pass":"0","count":"0","list":[]}}`).RecycleBin(provider.ChannelOpenAPI, page, nil)
 	if err != nil || bin.PasswordLocked || bin.Total != 0 || bin.HasMore {
 		t.Fatal(bin, err)
 	}
 	for _, body := range []string{
+		`{"state":true,"data":null}`,
+		`{"state":true,"data":[]}`,
+		`{"state":true,"data":{"1":true}}`,
+		`{"state":true,"data":{"1":{"state":null}}}`,
+		`{"state":true,"data":{"state":false,"1":{"state":true}}}`,
+		`{"state":true,"data":{"1":{"state":true},"2":{"state":true}}}`,
 		`{"state":true,"data":{"2":{"state":true}}}`,
 		`{"state":true,"data":{"1":{}}}`,
 		`{"state":true,"data":{"1":{"state":true,"errno":"bad"}}}`,
@@ -60,5 +69,21 @@ func TestRecycleBinFailClosed(t *testing.T) {
 		if _, err := response(t, body).WriteResult("1", provider.ChannelOpenAPI, "revertRecycle", nil); !errors.Is(err, provider.ErrInvalidFileResponse) {
 			t.Errorf("%s: %v", body, err)
 		}
+	}
+}
+
+func TestFileParentAliases(t *testing.T) {
+	for _, body := range []string{
+		`{"file_id":7,"pid":12,"parent_id":13,"file_name":"demo","file_size":1}`,
+		`{"file_id":7,"cid":12,"parent_cid":13,"file_name":"demo","file_size":1}`,
+		`{"file_id":7,"cid":12,"parent_id":null,"file_name":"demo","file_size":1}`,
+	} {
+		if _, err := response(t, body).FileInfo(provider.ChannelCookie, "7", false); !errors.Is(err, provider.ErrInvalidFileResponse) {
+			t.Fatalf("conflicting parent accepted %s: %v", body, err)
+		}
+	}
+	item, err := response(t, `{"file_id":7,"cid":12,"parent_id":"12","pid":12,"file_name":"demo","file_size":1,"path":[{"cid":0},{"cid":12}]}`).FileInfo(provider.ChannelCookie, "7", false)
+	if err != nil || item.ParentCID != "12" {
+		t.Fatal(item, err)
 	}
 }

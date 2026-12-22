@@ -7,7 +7,7 @@ import (
 )
 
 // 文件管理字段还可能以表单或带转义引号的 JSON 形式出现在错误摘要中。
-const fileOpsFields = `plan_digest|(?:preview_|execute_)?idempotency_key|(?:confirm|confirmation|fileops|revert|recycle)_token|pick_?code|recycle_item_id|rb_pass|before_sha1|before_name|actual_name|target_name|dir_name|file_name|new_name|parent_name|before_path_display|target_rel_path|rel_dir|recovery_hint|files_new_name\[[0-9]+\]`
+const fileOpsFields = `plan_digest|(?:preview_|execute_)?idempotency_key|(?:confirm|confirmation|fileops|revert|recycle)_token|pick_?code|recycle_item_id|rb_pass|before_sha1|before_name|actual_name|target_name|dir_name|file_name|new_name|parent_name|before_path_display|target_rel_path|rel_dir|recovery_hint|files_new_name(?:\[|%5B)[0-9]+(?:\]|%5D)`
 
 var (
 	fileOpsJSONPattern = regexp.MustCompile(`(?i)"(` + fileOpsFields + `)"\s*:\s*(?:"(?:\\.|[^"\\])*"|[0-9]+)`)

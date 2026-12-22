@@ -70,6 +70,7 @@ type Router struct {
 	onStatusChange   func(tr StatusTransition)
 
 	mu                sync.Mutex
+	pinsInvalidated   bool
 	mode              RoutingMode
 	allowFallback     bool
 	status            AccountStatus
