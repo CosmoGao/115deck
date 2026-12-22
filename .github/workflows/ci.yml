@@ -63,6 +63,7 @@ jobs:
       - name: Go Vet & Race Tests
         run: |
           go vet ./...
+          go vet scripts/seed_v03_fixture.go
           go test -race -count=1 ./...
 
       - name: Build Embedded Single Binary
@@ -81,7 +82,7 @@ jobs:
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Setup Go 1.24 (for v0.1 / v0.2 Upgrade Fixtures)
+      - name: Setup Go 1.24 for upgrade fixtures and simulated upstreams
         uses: actions/setup-go@v5
         with:
           go-version: "1.24"
@@ -114,8 +115,14 @@ jobs:
       - name: Isolated /downloads, reject /sources and /data, permissions and restart
         run: bash scripts/smoke-e2e.sh --image 115deck:ci --mode downloads
 
-      - name: v0.1 -> v0.3 lossless upgrade and restart
+      - name: v0.1 -> v0.4 lossless upgrade and restart
         run: bash scripts/smoke-e2e.sh --image 115deck:ci --mode upgrade-v01
 
-      - name: v0.2 -> v0.3 lossless upgrade, Range + SHA-1, offline orchestration and restart
+      - name: v0.2 -> v0.4 lossless upgrade, Range + SHA-1, offline orchestration and restart
         run: bash scripts/smoke-e2e.sh --image 115deck:ci --mode upgrade-v02
+
+      - name: v0.3 -> v0.4 lossless upgrade, default off and legacy key permissions
+        run: bash scripts/smoke-e2e.sh --image 115deck:ci --mode upgrade-v03
+
+      - name: File operations with simulated OpenAPI and Cookie upstreams, REST, CLI and both MCP transports
+        run: bash scripts/smoke-e2e.sh --image 115deck:ci --mode fileops

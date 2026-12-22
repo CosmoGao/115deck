@@ -11,7 +11,7 @@
 ## 核心安全红线
 
 1. **源目录强制只读挂载（`:ro`）与零写入红线**：所有本地源目录（覆盖单向同步、离线树比对与本地命名深度体检）均按只读（`:ro`）前提设计，115Deck 绝不在源目录执行创建、修改、重命名或删除操作。挂载状态仅通过读取 `/proc/self/mountinfo` 判定（零写文件探测）；若检测到源目录以可写（`rw`）挂载，WebUI 将醒目告警。命名体检生成的安全 POSIX 修复脚本仅限本地体检导出，绝不由容器自动执行，不硬编码宿主机路径，且默认处于 `--dry-run`（`DRY_RUN=1`）预演模式供宿主机人工核对。
-2. **云端只增不删与云端只读审计红线**：同步引擎在 API 层与 SQLite `CHECK` 约束层双保险锁定 `conflict_policy = skip_and_record`；盘库治理（`Insights`）模块全程坚持纯只读审计，严禁暴露任何删除、移动、覆盖或静默重命名 115 云端文件的后端接口、协议方法或前端按钮。远端存在同名但 SHA-1 不同的文件时，仅非破坏性记入冲突队列供人工确认。
+2. **同步只增不删，盘库只读审计**。同步在 API 和 SQLite 两层锁定 `conflict_policy = skip_and_record`，同名异 SHA-1 文件只记入冲突队列。盘库基于元数据缓存审计。只有单独授权的[云端整理模块](#云端整理v04尚未发布)可以在确认后修改选定的云端文件。
 3. **零硬编码第三方公共 `AppID`**：仓库与镜像绝不内置任何第三方公共 `AppID`。使用 115 OpenAPI 通道时，由用户在运行时自行填写个人在 115 开放平台申请的 `AppID`。
 4. **单实例 `flock` 与滚动 `refresh_token` 四重防作废**：115 OpenAPI 的 `refresh_token` 刷新后旧令牌立即作废。115Deck 通过进程级独占锁 `flock`（`/data/115deck.lock`，拒绝多实例共享同一 `/data`）、账号级内存互斥锁、单调递增 `token_version` Double-Check、SQLite `BEGIN IMMEDIATE` 事务原子回写与 `/data/auth_state.<account_id>.enc` 加密双写自愈四重防护确保零掉线。
 5. **AES-256-GCM 凭据加密与宽松开源许可基线**：全部 115 令牌、Cookie 与通知密钥均使用 32 字节主密钥（`DECK_MASTER_KEY` 或首次启动原子生成的 `0600` 权限 `/data/.master.key`）加密存储。Go 与前端运行时依赖 100% 遵循宽松开源白名单，零 `GPL`/`AGPL`/`LGPL`/`SSPL` 残留（完整清单见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。
@@ -49,7 +49,7 @@
   - 仅限 `local` 体检支持预览与下载安全 POSIX `/bin/sh` 修复脚本（云端快照体检强制拒绝返回 `400 fix_script_local_only`）：采用 POSIX 单引号转义、路径深度倒序、不硬编码宿主机路径（通过 `--root` 传入）、默认 `DRY_RUN=1` 预演模式及每条防覆盖冲突跳过（`mv -n --`）。
 - **云端 SHA-1 查重与目录容量 / 类别 / 冷热空间洞察（纯离线只读）**：
   - 直接基于本地 SQLite `remote_tree_cache` 零网络输出：按 SHA-1 聚合重复文件分组与可回收冗余空间、目录容量 Top-N 递归汇总与逐层下钻、7 大文件类别与 Top-N 扩展名容量占比、按修改时间划分的 6 档冷热分布。
-  - **云端只读审计红线**：绝不提供任何删除、移动、覆盖或重命名云端文件的接口或按钮。
+  - **只读审计**。勾选比对条目仅向独立预览入口传递选中的条目 ID，审计本身不修改云端文件。
 - **定时盘库巡检编排与飞书 / Webhook 脱敏摘要**：
   - 支持 Cron 定时盘库巡检计划（串联云端快照 → 可选离线比对 → 可选命名体检 → 可选空间洞察 → 脱敏通知）与热重载、重启自愈。
   - 通知渠道新增 `insights_patrol` 订阅，仅推送脱敏后的聚合计数与可回收容量，绝不泄露真实文件名、相对路径、`local_root` 路径或凭据。
@@ -126,6 +126,7 @@ docker compose ps
 | --- | --- | --- | --- |
 | `DECK_DATA_DIR` | `/data` | 否 | 读写持久化目录，存放 `115deck.db`（WAL）、`115deck.lock`、`.master.key` 与 `auth_state.*.enc`。严禁被多个活跃实例同时挂载。 |
 | `DECK_DOWNLOAD_DIR` | *（空）* | 否 | 仅启用校验补全下载时配置为独立读写挂载点 `/downloads`。 |
+| `DECK_ENABLE_CLOUD_FILEOPS` | `false` | 否 | 开启云端文件管理流程，仍须配置账号策略并逐份确认计划。 |
 | `DECK_LISTEN_ADDR` | `:8115` | 否 | 容器内 HTTP 监听地址（内置 `115deck healthcheck` 同步读取此配置）。 |
 | `DECK_MASTER_KEY` | *（自动生成）* | 否 | 可选 32 字节 AES-256-GCM 主密钥（64 位十六进制或 Base64）。未提供时，首次启动会在 `/data/.master.key` 原子生成并设权限 `0600`。 |
 | `DECK_ALLOW_INSECURE_HTTP` | `false` | 否 | 为 `false` 时，管理员会话 Cookie 强制 `Secure=true`（须经 HTTPS 反向代理访问）。**仅限**在受信任局域网通过明文 HTTP 直接访问时显式设为 `true`。 |
@@ -198,6 +199,8 @@ chown -R 10001:10001 /share/Container/115deck/data
    - `openapi_only`：严格仅走 OpenAPI。
    - `cookie_only`：严格仅走独立端 Cookie。
 
+即使启用了降级，云端整理计划也始终锁定预览时的通道。
+
 ---
 
 ## 校验补全下载与离线任务快速上手
@@ -251,13 +254,62 @@ Streamable HTTP 客户端可直接配置下列地址与请求头。跨主机请�
 }
 ```
 
-两种传输共用权限检查。`initialize` 后用 `tools/list` 检查工具范围。`read` 可见 11 个只读工具，包括 `deck_get_status`，直接调用写工具返回 `-32003 insufficient_scope`。`operate` 增加 6 个触发工具，包括 `deck_submit_offline_task`。两级均不能改密、管理凭据、通知配置或 API Key，均无云端删改工具。吊销后下一次请求即返回 HTTP 401。
+两种传输共用权限检查。`initialize` 后用 `tools/list` 检查工具范围。v0.4 中 `read` 可见 13 个只读工具，包括 `deck_get_status`，直接调用写工具返回 `-32003 insufficient_scope`。`operate` 增加 6 个触发工具，包括 `deck_submit_offline_task`。两级均不能改密、管理凭据、通知配置或 API Key，均无云端删改工具。吊销后下一次请求即返回 HTTP 401。
 
 ---
 
-## v0.1 / v0.2 → v0.3.0 停服冷备份升级与回退
+## 云端整理（v0.4，尚未发布）
 
-启动时按序执行缺失的 `001_init.sql`、`002_insights.sql`、`003_v03_tasks.sql`，迁移至 schema 3。保留管理员、账号、加密凭据、同步任务、本地索引、远端缓存、通知和设置，以及 v0.2 快照、比对、命名体检和巡检记录。数据库仅支持前向迁移。
+快速开始中的 v0.3 镜像不含此功能。请先[停服冷备份](#升级)，再使用包含[云端整理模块](docs/design-v0.4.md)的构建。集成测试使用模拟上游，尚未验证真实账号。
+
+### 按需开启四层授权
+
+1. **部署开关**。默认不设置 `DECK_ENABLE_CLOUD_FILEOPS` 或保持 `false`，此时可只读核对文件和查看历史计划。启用时在 Compose 环境变量中设为 `"true"`，执行 `docker compose up -d 115deck` 重建服务。登录后查看 `GET /api/v1/capabilities` 的 `fileops_enabled`。改回 `"false"` 并重建即可关闭写入。
+2. **账号策略**。管理员在「设置 → 云端整理策略」打开 `/settings?tab=fileops`，启用指定账号，限定授权根目录 ID（CID）、动作和单批上限。根目录 `0` 覆盖整个网盘，需额外确认。回收默认单独关闭。
+3. **调用方权限**。自动化客户端在 `/settings?tab=api-keys` 新签发密钥，绑定单个账号和必要的目录。源和目标均须同时满足策略与密钥授权。建目录、改名和移动用 `cloud_organize`，回收和还原用 `cloud_recycle`，两者各自只隐含 `read`。旧 `read` 和 `operate` 密钥仍无法通过本模块写入（REST `403`，MCP `-32003 insufficient_scope`）。
+4. **逐份确认**。在比对报告中明确勾选条目，或打开 `/tasks?tab=fileops`。预览仅在本地保存计划，不写云端。核对源、目标、冲突、拟建目录 `planned_mkdirs`、同目录保留项 `preserved_siblings` 和锁定通道 `channel_planned`。仅原调用方可在有效期内（默认 30 分钟）用原摘要 `plan_digest` 确认。重复提交同一次确认时沿用相同幂等键。
+
+### 用 CLI 或 MCP 预览单个文件
+
+按上文方式注入具有对应权限的 `DECK_API_KEY`。将以下虚构示例保存为 `items.json`。只移动文件 `1001`（`ep01_cutA.mkv`），另一版本、字幕、海报和元数据均保留原位。若目标目录缺失，策略还需允许 `mkdir`。
+
+```json
+[
+  {"action":"move_and_rename","file_id":"1001","target_root_cid":"10","target_rel_path":"Season 01/Demo Show - S01E01.mkv"}
+]
+```
+
+```bash
+115deck fileops inspect --account-id demo --file-id 1001 --json
+115deck fileops preview --account-id demo --items-file items.json --json
+```
+
+**下一条命令会写入云端。** 核对预览后，将返回的计划 ID 和摘要分别赋给 `PLAN_ID` 和 `PLAN_DIGEST`。CLI 会根据摘要生成可复用的执行幂等键。
+
+```bash
+115deck fileops execute --plan-id "$PLAN_ID" --digest "$PLAN_DIGEST" --confirm --json
+115deck fileops status --plan-id "$PLAN_ID" --items --json
+```
+
+使用 Streamable HTTP 或 `115deck mcp` stdio 桥接时，初始化后发送以下请求即可预览相同操作。
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"deck_preview_cloud_fileops","arguments":{"account_id":"demo","items":[{"action":"move_and_rename","file_id":"1001","target_root_cid":"10","target_rel_path":"Season 01/Demo Show - S01E01.mkv"}]}}}
+```
+
+用 `deck_get_fileops_plan` 逐页读完清单，直到 `has_more=false`。确认后将 `plan_id`、`plan_digest` 和 `idempotency_key` 传给 `deck_execute_cloud_fileops`。REST 入口为 `POST /api/v1/modules/fileops/plans`，再用摘要和幂等键调用 `POST /api/v1/modules/fileops/plans/{id}/execute`。分页、取消和逐项结果见 [API 契约](docs/api.md)。
+
+### 写前复核、回收还原与重试
+
+- OpenAPI 使用开放平台文件和回收站接口。Cookie 在文件查询未命中时补查目录，批量接口每次只传一个文件。[两个通道](docs/protocol-spike-v0.4.md)均锁定预览通道，缺少能力时拒绝操作，限流时计划进入 `paused_risk`，不会自动切换通道。
+- 每次写入前复核祖先链、文件 ID、父目录 CID、名称、大小与可用的 SHA-1。若 `checksum_available=false`，则要求前四项文件属性一致。来源变化或目标重名时跳过。核对逐项结果后，用 `115deck fileops retry-failed --plan-id "$PLAN_ID" --confirm` 仅补跑失败或中断的步骤。移动成功后改名失败，重试只补改名。
+- 回收另需 `confirm_recycle=true` 和与预览一致的 `expected_recycle_count`（CLI 使用 `--confirm-recycle --recycle-count N`）。回收站不可读或有密码锁（`rb_pass=1`）时拒绝回收。成功后及时核对 `recycle_item_id` 和 `recovery_hint`。使用**本地计划明细**的 `item_id` 执行 `115deck fileops revert --plan-id "$PLAN_ID" --item-id "$ITEM_ID" --confirm`，逐条还原已核验的回收项。原目录仍须获授权且无同名冲突。禁止永久删除和清空回收站。
+
+---
+
+## v0.3 → v0.4 停服冷备份升级与回退
+
+包含 `004_v04_fileops.sql` 的构建启动时会将 schema 3 升级到 4，即使云端整理关闭也会迁移。账号、加密凭据、同步任务、比对、下载、离线历史与 API Key 均保留。更早版本按序补齐缺失的迁移。数据库仅支持前向迁移。
 
 ### `/data` 目录关键文件清单
 - `115deck.db`、`115deck.db-wal`、`115deck.db-shm`：SQLite 主库与 WAL 日志/共享内存文件。
@@ -278,7 +330,7 @@ tar -cpzf "$backup" -C ./data .
 tar -tzf "$backup" >/dev/null
 ```
 
-在 Compose 中指定已验证的新镜像，若使用远程镜像先执行 `docker compose pull 115deck`。执行下列检查，确认 `db.schema_version=3`、`journal_mode=wal`、`lock.held=true`，登录检查账号、任务、快照和巡检记录再恢复调度。
+在 Compose 中指定已验证的新镜像，若使用远程镜像先执行 `docker compose pull 115deck`。执行下列检查，确认 `db.schema_version=4`、`journal_mode=wal`、`lock.held=true`，登录检查账号、同步、比对、下载、离线历史、密钥权限及默认的 `fileops_enabled=false`再恢复调度。
 
 ```bash
 docker compose config -q
@@ -304,7 +356,7 @@ docker compose up -d --wait 115deck
 docker compose exec -T 115deck /usr/local/bin/115deck healthcheck
 ```
 
-核对属主、`.master.key` 权限（自动生成时为 `0600`）、原 schema 和历史任务。单独保留 `/downloads` 卷，回退不会撤销已经提交的云端任务。如升级后滚动令牌已刷新，需重新授权对应账号。
+核对属主、`.master.key` 权限（自动生成时为 `0600`）、原 schema 和历史任务。单独保留 `/downloads` 卷，回退不会撤销已提交的云端任务或已执行的云端文件操作。如升级后滚动令牌已刷新，需重新授权对应账号。
 
 ---
 
@@ -335,6 +387,7 @@ bash scripts/check-licenses.sh
 
 # 5. Go 静态检查、竞态单元测试与单二进制静态构建
 go vet ./...
+go vet scripts/seed_v03_fixture.go
 go test -race -count=1 ./...
 CGO_ENABLED=0 go build -trimpath -o ./115deck ./cmd/115deck
 
@@ -344,11 +397,11 @@ docker compose -f deploy/qnap-portainer-compose.yaml config -q
 docker buildx build --platform linux/amd64,linux/arm64 .
 ```
 
-在 Linux 上使用临时容器验证冷启动、卷隔离、CLI、MCP、升级及重启。需要 Python 3、GNU tar 和 OpenSSL。测试使用模拟上游和独立数据卷，禁止指向在用实例。
+在 Linux 上使用临时容器验证冷启动、卷隔离、CLI、MCP、升级及重启。需要 Python 3、GNU tar 和 OpenSSL。测试使用模拟上游和独立数据卷，禁止指向在用实例。`upgrade-v03` 和 `fileops` 模式要求 Linux 主机可直连 Docker 内部网桥。
 
 ```bash
 docker build --build-arg VERSION=dev -t 115deck:smoke .
-for mode in full downloads upgrade-v01 upgrade-v02; do
+for mode in full downloads upgrade-v01 upgrade-v02 upgrade-v03 fileops; do
   bash scripts/smoke-e2e.sh --image 115deck:smoke --mode "$mode" || exit 1
 done
 ```
@@ -360,11 +413,12 @@ done
 - [技术架构设计方案](docs/design.md) — 已确认的 D1–D5 架构基线、六层架构与 SQLite 数据模型。
 - [v0.2 盘库治理技术架构设计](docs/design-v0.2.md) — `002_insights.sql` 数据模型、双策略快照、五分类离线比对、命名深度体检与安全脚本、查重空间洞察与定时巡检设计。
 - [v0.3 技术架构](docs/design-v0.3.md) · [下载与离线协议核验](docs/protocol-spike-v0.3.md) · [OpenAPI 3.1](docs/openapi.yaml)
+- [v0.4 云端文件管理架构](docs/design-v0.4.md) · [双通道协议核验](docs/protocol-spike-v0.4.md)
 - [REST API、MCP 与 SSE 契约](docs/api.md) — 完整 `/api/v1` 接口（含 `/api/v1/modules/insights/*`）、错误码边界与 SSE 事件流定义。
 - [现网协议 Spike 核验报告（v0.1）](docs/protocol-spike.md) — 115 OpenAPI 与独立端 Cookie 协议细节与选型结论。
 - [目录树快照协议 Spike 核验报告（v0.2）](docs/protocol-spike-v0.2.md) — `ListDir` 单页上限（`<= 1150`）、原生 `export_dir` 限制与双策略回退决策。
-- [变更日志](CHANGELOG.md) — `v0.3.0` 及历次版本的发布说明。
-- [第三方开源许可清单](THIRD_PARTY_NOTICES.md) — 基于 `go.mod` 与 `web/package-lock.json` 的全量依赖 SPDX 清单（v0.3 零新增依赖）。
+- [变更日志](CHANGELOG.md) — 未发布变更与历次版本说明。
+- [第三方开源许可清单](THIRD_PARTY_NOTICES.md) — 基于 `go.mod` 与 `web/package-lock.json` 的全量依赖 SPDX 清单（v0.4 零新增依赖）。
 - [Agent 与贡献者维护约定](AGENTS.md) — 仓库索引、安全红线与 Frontend Standard 约束。
 
 ---

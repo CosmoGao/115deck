@@ -11,7 +11,7 @@
 ## Core Safety Guarantees
 
 1. **Strictly Read-Only Source Mounts (`:ro`) & Zero Source Writes**: All local source directories (used by one-way sync, offline tree diff, and local naming audits) are designed to be mounted read-only (`:ro`). 115Deck never creates, modifies, renames, or deletes files in your source directories. Mount status is detected solely by reading `/proc/self/mountinfo` (zero probe writes), and the WebUI displays a prominent warning if a source path is mounted writable (`rw`). Naming remediation scripts are generated strictly for `local` audits, never executed by the container, do not hardcode host paths, and default to `--dry-run` (`DRY_RUN=1`) for manual host review.
-2. **Cloud Append-Only & Strictly Read-Only Audit**: The sync engine enforces `conflict_policy = skip_and_record` at both the API and SQLite `CHECK` constraint levels, and the `Insights` governance module operates strictly as a read-only auditor over `remote_tree_cache`. 115Deck never exposes any backend endpoint, protocol method, or UI button to delete, move, overwrite, or silently rename existing files on 115 Cloud Drive. Same-name files with differing SHA-1 hashes are recorded non-destructively for human review.
+2. **Append-only sync and read-only audits**. Sync enforces `conflict_policy = skip_and_record` in the API and SQLite. Same-name files with different SHA-1 values enter the conflict queue. Insights audits the metadata cache. Only the separate, opt-in [file management module](#cloud-file-management-v04-unreleased) can change selected cloud files after confirmation.
 3. **Zero Hardcoded Third-Party Public `AppID`**: 115Deck never embeds any third-party public `AppID`. OpenAPI authentication requires your own self-registered 115 Open Platform `AppID`, configured at runtime via the WebUI.
 4. **Single-Instance `flock` & 4-Layer Rolling `refresh_token` Protection**: 115 OpenAPI `refresh_token` values are single-use rolling tokens. 115Deck protects them via process-level exclusive `flock` (`/data/115deck.lock`, rejecting concurrent instances sharing `/data`), per-account mutexes, monotonic `token_version` double-checks, and atomic SQLite `BEGIN IMMEDIATE` transactions paired with encrypted dual-write backups (`/data/auth_state.<account_id>.enc`).
 5. **Encrypted Credential Vault & Permissive License Baseline**: All 115 tokens, cookies, and notification secrets are encrypted with **AES-256-GCM** using a 32-byte master key (`DECK_MASTER_KEY` or auto-generated `/data/.master.key` with `0600` permissions). All Go and frontend runtime dependencies are audited against a permissive license whitelist with zero `GPL`/`AGPL`/`LGPL`/`SSPL` code (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
@@ -49,7 +49,7 @@
   - Preview and download a deterministic, deepest-first POSIX `/bin/sh` rename script (`local` audits only — `remote_snapshot` strictly rejected with `400 fix_script_local_only`), featuring POSIX single-quote escaping, no hardcoded host paths (`--root` required), default `DRY_RUN=1` simulation, and per-item no-overwrite conflict guards (`mv -n --`).
 - **Offline Cloud SHA-1 Deduplication & Storage Insights (Read-Only)**:
   - Zero-network analytics directly over `remote_tree_cache`: SHA-1 duplicate grouping with reclaimable redundant byte totals, recursive Top-N directory capacity rollups with `parent_cid` drill-down, 7 file categories + Top-N extension breakdown, and 6-tier hot/warm/cool/cold/archive/unknown age distribution.
-  - **Cloud Read-Only Audit Guarantee**: zero delete, move, overwrite, or rename endpoints or UI buttons.
+  - **Read-only audits**. Selecting comparison rows passes only their IDs to a separate preview. Audits never modify cloud files.
 - **Scheduled Library Patrols & Redacted `insights_patrol` Alerts**:
   - Cron patrol schedules (`robfig/cron/v3`) orchestrating snapshot refresh, optional offline compare, naming audit, and storage insights with restart recovery and hot reload.
   - Extends Feishu and Webhook notification channels with `insights_patrol` subscriptions delivering strictly redacted aggregate counts (zero filenames, relative paths, host `local_root` paths, or credentials).
@@ -126,6 +126,7 @@ docker compose ps
 | --- | --- | --- | --- |
 | `DECK_DATA_DIR` | `/data` | No | Persistent read-write directory for `115deck.db` (WAL), `115deck.lock`, `.master.key`, and `auth_state.*.enc`. Must never be shared by two running instances. |
 | `DECK_DOWNLOAD_DIR` | *(empty)* | No | Set to the separate writable mount `/downloads` to enable verified downloads. |
+| `DECK_ENABLE_CLOUD_FILEOPS` | `false` | No | Enable the file management workflow. Account policy and plan confirmation still apply. |
 | `DECK_LISTEN_ADDR` | `:8115` | No | HTTP listen address inside the container (also used by `115deck healthcheck`). |
 | `DECK_MASTER_KEY` | *(auto-generated)* | No | Optional 32-byte AES-256-GCM master key (64 hex chars or Base64). When unset, 115Deck atomically generates `/data/.master.key` with `0600` permissions on first start. |
 | `DECK_ALLOW_INSECURE_HTTP` | `false` | No | When `false`, admin session cookies enforce `Secure=true` (requires HTTPS reverse proxy). Set to `true` **only** when accessing directly over plain HTTP on a trusted LAN. |
@@ -198,6 +199,8 @@ After logging in to the WebUI, open **Connections (连接与凭证)** and click 
    - `openapi_only`: Strictly use OpenAPI.
    - `cookie_only`: Strictly use the independent Cookie channel.
 
+File management plans always use the channel selected at preview, even when fallback is enabled.
+
 ---
 
 ## Getting started with downloads and offline jobs
@@ -251,13 +254,62 @@ For Streamable HTTP, use the URL and headers below in your client. Use HTTPS acr
 }
 ```
 
-Both transports enforce the same policy. After `initialize`, check `tools/list`. A `read` key exposes 11 query tools including `deck_get_status`. A direct write call returns `-32003 insufficient_scope`. An `operate` key adds six triggers including `deck_submit_offline_task`. Neither tier can change passwords or manage credentials, notification settings or keys. No tool deletes or modifies existing cloud files. Revocation takes effect on the next request (HTTP 401).
+Both transports enforce the same policy. After `initialize`, check `tools/list`. In v0.4 a `read` key exposes 13 query tools including `deck_get_status`. A direct write call returns `-32003 insufficient_scope`. An `operate` key adds six triggers including `deck_submit_offline_task`. Neither tier can change passwords or manage credentials, notification settings or keys. Neither can modify existing cloud files. Revocation takes effect on the next request (HTTP 401).
 
 ---
 
-## v0.1 / v0.2 → v0.3.0 offline backup, upgrade and rollback
+## Cloud file management (v0.4, unreleased)
 
-At startup, missing migrations run in sequence from `001_init.sql` through `002_insights.sql` and `003_v03_tasks.sql` to schema 3. Admins, accounts, encrypted credentials, sync jobs, local indexes, remote cache, notifications and settings are retained, along with v0.2 snapshots, comparisons, naming audits and patrol history. Migrations are forward-only.
+This feature requires a newer build than the v0.3 image in Quick Start. Use a build containing the [file management module](docs/design-v0.4.md) and [back up your data](#upgrade) first. The integration tests use simulated upstreams. Live account behavior remains unverified.
+
+### Enable only the access you need
+
+1. **Deployment**. Leave `DECK_ENABLE_CLOUD_FILEOPS` unset or `false` for read-only inspection and plan history. To opt in, set it to `"true"` in the Compose environment and recreate the service with `docker compose up -d 115deck`. Check `fileops_enabled` in authenticated `GET /api/v1/capabilities`. Setting it back to `"false"` and recreating disables writes.
+2. **Account policy**. In an admin session open `/settings?tab=fileops`. Enable one account, restrict root folder IDs (CIDs), select allowed actions and cap the batch size. CID `0` covers the entire drive and requires extra confirmation. Leave recycling off unless needed.
+3. **Caller**. For automation, issue a new key at `/settings?tab=api-keys`. Bind it to one account and the smallest set of folders. Both policy and key must cover the source and destination. Grant `cloud_organize` for folder creation, rename and move, or `cloud_recycle` for recycling and restoration. Each implies only `read`. Existing `read` and `operate` keys cannot write through this module (REST `403`, MCP `-32003 insufficient_scope`).
+4. **Plan confirmation**. Select specific comparison rows or open `/tasks?tab=fileops`. Preview saves a local plan with zero cloud writes. Review the source, target, conflicts, `planned_mkdirs`, `preserved_siblings` and `channel_planned`. Only the original caller may confirm the exact `plan_digest` before expiry (default 30 minutes). Reuse the same idempotency key when resending a confirmation.
+
+### Preview one file with the CLI or MCP
+
+Inject the scoped key as `DECK_API_KEY` as described above. For this fictional example, put the following array in `items.json`. Only file `1001` (`ep01_cutA.mkv`) moves. The second cut, subtitles, poster and metadata stay in the original folder. Allow `mkdir` if the destination folder is missing.
+
+```json
+[
+  {"action":"move_and_rename","file_id":"1001","target_root_cid":"10","target_rel_path":"Season 01/Demo Show - S01E01.mkv"}
+]
+```
+
+```bash
+115deck fileops inspect --account-id demo --file-id 1001 --json
+115deck fileops preview --account-id demo --items-file items.json --json
+```
+
+**The next command writes to the cloud.** After reviewing the preview, set `PLAN_ID` and `PLAN_DIGEST` to its returned values. The CLI derives a repeatable execution key from the digest.
+
+```bash
+115deck fileops execute --plan-id "$PLAN_ID" --digest "$PLAN_DIGEST" --confirm --json
+115deck fileops status --plan-id "$PLAN_ID" --items --json
+```
+
+For the same preview over Streamable HTTP or `115deck mcp` stdio, send this request after initialization.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"deck_preview_cloud_fileops","arguments":{"account_id":"demo","items":[{"action":"move_and_rename","file_id":"1001","target_root_cid":"10","target_rel_path":"Season 01/Demo Show - S01E01.mkv"}]}}}
+```
+
+Read every page with `deck_get_fileops_plan` until `has_more=false`. After approval call `deck_execute_cloud_fileops` with `plan_id`, `plan_digest` and `idempotency_key`. For REST use `POST /api/v1/modules/fileops/plans` then `POST /api/v1/modules/fileops/plans/{id}/execute` with the digest and key. See the [API reference](docs/api.md) for paging, cancellation and item results.
+
+### Checks, recovery and retries
+
+- OpenAPI uses the Open Platform file and recycle-bin endpoints. Cookie checks the directory endpoint on a file lookup miss and sends one file per batch-style operation. Both [channels](docs/protocol-spike-v0.4.md) stay pinned to the preview. Missing capabilities block the operation. Rate limits pause the plan (`paused_risk`) without switching channels.
+- Before writing, 115Deck rechecks ancestry, file ID, parent CID, name, size and SHA-1 when available. If `checksum_available=false`, the four other file fields must match. Changed sources and occupied targets are skipped. Review each item and use `115deck fileops retry-failed --plan-id "$PLAN_ID" --confirm` only for failed or interrupted steps. A completed move is preserved if the subsequent rename fails.
+- Recycling also requires `confirm_recycle=true` and `expected_recycle_count` matching the preview (CLI `--confirm-recycle --recycle-count N`). An unreadable or locked bin (`rb_pass=1`) blocks recycling. Check `recycle_item_id` and `recovery_hint` promptly. To restore one verified item, use its **local** `item_id` with `115deck fileops revert --plan-id "$PLAN_ID" --item-id "$ITEM_ID" --confirm`. The original folder must still be authorized and the name free. Permanent deletion and emptying the bin are unavailable.
+
+---
+
+## v0.3 → v0.4 cold backup, upgrade and rollback
+
+A build containing `004_v04_fileops.sql` migrates schema 3 to 4 on startup, even with file management disabled. It retains accounts, encrypted credentials, jobs, comparisons, downloads, offline history and API keys. Older databases apply missing migrations in order. Migrations are forward-only.
 
 ### Critical Files Inside `/data`
 - `115deck.db`, `115deck.db-wal`, `115deck.db-shm` — SQLite database and active WAL/SHM files.
@@ -278,7 +330,7 @@ tar -cpzf "$backup" -C ./data .
 tar -tzf "$backup" >/dev/null
 ```
 
-Pin the tested new image in Compose. For registry images run `docker compose pull 115deck` first. Check for `db.schema_version=3`, `journal_mode=wal` and `lock.held=true`, then sign in and check accounts, jobs, snapshots and patrols before resuming schedules.
+Pin the tested new image in Compose. For registry images run `docker compose pull 115deck` first. Check for `db.schema_version=4`, `journal_mode=wal` and `lock.held=true`, then sign in and check accounts, sync, comparisons, downloads, offline history, key scopes and the default `fileops_enabled=false` before resuming schedules.
 
 ```bash
 docker compose config -q
@@ -289,7 +341,7 @@ curl -fsS http://127.0.0.1:8115/api/v1/health
 
 ### Deterministic rollback
 
-Restoring the snapshot discards subsequent database changes. Stop first, preserve the upgraded directory and restore the original Compose configuration, previous image digest and matching master key. Set `backup` to the archive above. Never run the old binary against schema 3 or extract over the upgraded directory.
+Restoring the snapshot discards subsequent database changes. Stop first, preserve the upgraded directory and restore the original Compose configuration, previous image digest and matching master key. Set `backup` to the archive above. Never run the old binary against schema 4 or extract over the upgraded directory.
 
 ```bash
 set -e
@@ -304,7 +356,7 @@ docker compose up -d --wait 115deck
 docker compose exec -T 115deck /usr/local/bin/115deck healthcheck
 ```
 
-Verify ownership, the generated `.master.key` mode (`0600`), original schema and job history. Keep `/downloads` separate. Rolling back cannot undo remote submissions. If tokens rotated after the backup, reauthorize affected accounts.
+Verify ownership, the generated `.master.key` mode (`0600`), original schema and job history. Keep `/downloads` separate. Rolling back cannot undo remote submissions or cloud file changes. If tokens rotated after the backup, reauthorize affected accounts.
 
 ---
 
@@ -335,6 +387,7 @@ bash scripts/check-licenses.sh
 
 # 5. Go static analysis, race-detector unit/E2E tests & static binary build
 go vet ./...
+go vet scripts/seed_v03_fixture.go
 go test -race -count=1 ./...
 CGO_ENABLED=0 go build -trimpath -o ./115deck ./cmd/115deck
 
@@ -344,11 +397,11 @@ docker compose -f deploy/qnap-portainer-compose.yaml config -q
 docker buildx build --platform linux/amd64,linux/arm64 .
 ```
 
-On Linux, test cold starts, isolated storage, CLI, MCP, upgrades and restarts with disposable containers. This requires Python 3, GNU tar and OpenSSL. The tests use synthetic upstream responses and private test volumes. Keep them away from live instances.
+On Linux, test cold starts, isolated storage, CLI, MCP, upgrades and restarts with disposable containers. This requires Python 3, GNU tar and OpenSSL. The tests use synthetic upstream responses and private test volumes. Keep them away from live instances. The `upgrade-v03` and `fileops` modes require direct host access to a Docker internal bridge on Linux.
 
 ```bash
 docker build --build-arg VERSION=dev -t 115deck:smoke .
-for mode in full downloads upgrade-v01 upgrade-v02; do
+for mode in full downloads upgrade-v01 upgrade-v02 upgrade-v03 fileops; do
   bash scripts/smoke-e2e.sh --image 115deck:smoke --mode "$mode" || exit 1
 done
 ```
@@ -360,11 +413,12 @@ done
 - [Architecture Design (ZH)](docs/design.md) — Confirmed D1–D5 architecture baseline, six-layer design, and SQLite schema.
 - [v0.2 Library Governance Architecture (ZH)](docs/design-v0.2.md) — `002_insights.sql` schema, dual-strategy snapshots, 5-way offline diff, naming audit & POSIX fix scripts, storage analytics, and scheduled patrols.
 - [v0.3 architecture](docs/design-v0.3.md) · [Download and offline protocols](docs/protocol-spike-v0.3.md) · [OpenAPI 3.1](docs/openapi.yaml)
+- [v0.4 file management](docs/design-v0.4.md) · [OpenAPI and Cookie protocols](docs/protocol-spike-v0.4.md)
 - [REST API, MCP & SSE Contract (ZH)](docs/api.md) — Complete `/api/v1` endpoints (including `/api/v1/modules/insights/*`), error semantics, and SSE event schemas.
 - [Protocol Spike Report — v0.1 (ZH)](docs/protocol-spike.md) — 115 OpenAPI vs. independent Cookie protocol verification and dependency rationale.
 - [Protocol Spike Report — v0.2 Tree Snapshot (ZH)](docs/protocol-spike-v0.2.md) — `ListDir` pagination limits (`<= 1150`), native `export_dir` constraints, and dual-strategy fallback design.
-- [Changelog](CHANGELOG.md) — Release notes for `v0.3.0` and earlier versions.
-- [Third-Party Notices](THIRD_PARTY_NOTICES.md) — Full direct and transitive dependency license inventory (zero added dependencies in v0.3).
+- [Changelog](CHANGELOG.md) — Unreleased changes and release notes.
+- [Third-Party Notices](THIRD_PARTY_NOTICES.md) — Full direct and transitive dependency license inventory (zero added dependencies in v0.4).
 - [Agent & Contributor Guidelines (ZH)](AGENTS.md) — Repository index, engineering guardrails, and Frontend Standard rules.
 
 ---

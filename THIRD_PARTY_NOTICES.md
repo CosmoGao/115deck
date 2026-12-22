@@ -2,9 +2,9 @@
 
 115Deck is licensed under the **Apache License 2.0** (`LICENSE`).
 
-This document lists all direct and transitive third-party dependencies resolved from `go.mod` (full `go list -m all` module graph) and `web/package-lock.json` for **115Deck v0.3.0**, together with their verified SPDX license identifiers.
+This document lists all direct and transitive third-party dependencies resolved from `go.mod` (full `go list -m all` module graph) and `web/package-lock.json` for **115Deck**, together with their verified SPDX license identifiers.
 
-The v0.3.0 audit found no changes to `go.mod`, `go.sum`, `web/package.json` or `web/package-lock.json` since v0.2.0. The MCP server, CLI and test fixtures use existing modules and standard libraries. The temporary HTTPS test service and its generated certificate are excluded from the runtime image.
+The unreleased file management changes add no dependencies. The files `go.mod`, `go.sum`, `web/package.json` and `web/package-lock.json` are unchanged from v0.3.0. The new upgrade fixture and simulated OpenAPI and Cookie services use existing modules and standard libraries. Test binaries, temporary certificates and private keys are excluded from the runtime image.
 
 ## License Compliance Summary (D1 Permissive Policy)
 

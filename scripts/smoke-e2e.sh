@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # 在仓库根目录执行。--image 自动创建临时单容器，包含停机、重启与库表对账。
-#   bash scripts/smoke-e2e.sh --image 115deck:ci --mode full|downloads|upgrade-v01|upgrade-v02
+#   bash scripts/smoke-e2e.sh --image 115deck:ci --mode full|downloads|upgrade-v01|upgrade-v02|upgrade-v03|fileops
 # 也可对已启动的测试实例执行 HTTP 检查（跳过需容器的 CLI、stdio 与模拟上游）。
 # Usage:
 #   bash scripts/smoke-e2e.sh \
@@ -72,13 +72,15 @@ done
 # CLI / stdio 通过 docker exec 调用正在接受验收的同一二进制。
 if [[ -n "$IMAGE" ]]; then
   case "$MODE" in
-    full|downloads|upgrade-v01|upgrade-v02) ;;
+    full|downloads|upgrade-v01|upgrade-v02|upgrade-v03|fileops) ;;
     *) echo "Unsupported container mode: $MODE" >&2; exit 2 ;;
   esac
   work="$(mktemp -d)"
   cid=""
+  network=""
   cleanup() {
     if [[ -n "$cid" ]]; then docker rm -fv "$cid" >/dev/null; fi
+    if [[ -n "$network" ]]; then docker network rm "$network" >/dev/null; fi
     rm -rf -- "$work"
   }
   trap cleanup EXIT
@@ -92,8 +94,17 @@ if [[ -n "$IMAGE" ]]; then
     tar -cf - -C "$src" . | sha256sum
   }
   original="$(source_digest)"
-  args=(--user 10001:10001 --dns 127.0.0.1 --sysctl net.ipv4.ip_unprivileged_port_start=0 -p 127.0.0.1::8115 -e DECK_ALLOW_INSECURE_HTTP=true
+  args=(--user 10001:10001 --dns 127.0.0.1 --sysctl net.ipv4.ip_unprivileged_port_start=0 -e DECK_ALLOW_INSECURE_HTTP=true
         -v "$src:/sources/sample:ro" --add-host proapi.115.com:127.0.0.1)
+  if [[ "$MODE" == upgrade-v03 || "$MODE" == fileops ]]; then
+    # Linux 主机直连内部网桥，不发布端口，容器无外网路由。禁止继承代理。
+    network="$(docker network create --internal "115deck-smoke-${work##*/}")"
+    args+=(--network "$network" --add-host webapi.115.com:127.0.0.1
+           -e HTTPS_PROXY= -e https_proxy= -e HTTP_PROXY= -e http_proxy= -e NO_PROXY='*')
+    export NO_PROXY='*' no_proxy='*' SMOKE_LEGACY_KEYS="$work/seed.keys"
+  else
+    args+=(-p 127.0.0.1::8115)
+  fi
   export SMOKE_DOWNLOADS=0
   volume_args=()
   if [[ "$MODE" == downloads || "$MODE" == upgrade-v02 ]]; then
@@ -104,25 +115,30 @@ if [[ -n "$IMAGE" ]]; then
     volume_args=(-v "$work/downloads:$dl_dir" -e "DECK_DOWNLOAD_DIR=$dl_dir")
     export SMOKE_DOWNLOADS=1
   fi
-  if [[ "$MODE" == upgrade-* ]]; then
-    go run "scripts/seed_${MODE#upgrade-}_fixture.go" --data-dir "$work/seed" --host-source-dir "$src"
+  seed="${MODE#upgrade-}"
+  if [[ "$MODE" == fileops ]]; then
+    seed=v03
+    args+=(-e DECK_ENABLE_CLOUD_FILEOPS=true)
+  fi
+  if [[ "$MODE" == upgrade-* || "$MODE" == fileops ]]; then
+    go run "scripts/seed_${seed}_fixture.go" --data-dir "$work/seed" --host-source-dir "$src"
     test "$(stat -c %a "$work/seed/.master.key")" = 600
   fi
-  if [[ "$MODE" == upgrade-v02 ]]; then
+  if [[ "$MODE" == upgrade-v02 || "$MODE" == fileops ]]; then
     # 仅此容器信任临时证书。模拟服务仅在容器回环监听，不发布上游端口。
     mkdir "$work/fixture"
-    CGO_ENABLED=0 go build -o "$work/fixture/upstream" scripts/seed_v02_fixture.go
+    CGO_ENABLED=0 go build -o "$work/fixture/upstream" "scripts/seed_${seed}_fixture.go"
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
-      -subj '/CN=proapi.115.com' -addext 'subjectAltName=DNS:proapi.115.com' \
+      -subj '/CN=proapi.115.com' -addext 'subjectAltName=DNS:proapi.115.com,DNS:webapi.115.com' \
       -keyout "$work/fixture/key.pem" -out "$work/fixture/cert.pem"
     args+=(-e SSL_CERT_FILE=/fixture/cert.pem)
   fi
   cid="$(docker create "${args[@]}" "${volume_args[@]}" "$IMAGE")"
-  if [[ "$MODE" == upgrade-* ]]; then
+  if [[ "$MODE" == upgrade-* || "$MODE" == fileops ]]; then
     # 只在复制入容器时指定 UID/GID，保留原始数据库作逐列比对基准。
     tar --owner=10001 --group=10001 -C "$work/seed" -cf - . | docker cp -a - "$cid:/data"
   fi
-  if [[ "$MODE" == upgrade-v02 ]]; then
+  if [[ -d "$work/fixture" ]]; then
     tar --owner=10001 --group=10001 -C "$work" -cf - fixture | docker cp -a - "$cid:/"
   fi
   export SMOKE_CONTAINER="$cid" SMOKE_STATE="$work/restart.json"
@@ -136,7 +152,11 @@ if [[ -n "$IMAGE" ]]; then
     test "$ready" = 1
     test "$(docker exec "$cid" id -u):$(docker exec "$cid" id -g)" = 10001:10001
     test "$(docker exec "$cid" stat -c %a /data/.master.key)" = 600
-    BASE_URL="http://$(docker port "$cid" 8115/tcp)"
+    if [[ -n "$network" ]]; then
+      BASE_URL="http://$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$cid"):8115"
+    else
+      BASE_URL="http://$(docker port "$cid" 8115/tcp)"
+    fi
   }
   stop_service() {
     docker stop --signal SIGTERM -t 20 "$cid" >/dev/null
@@ -166,6 +186,13 @@ for (table,) in db.execute("SELECT name FROM old.sqlite_master WHERE type='table
         assert not db.execute("SELECT 1 FROM old.accounts o JOIN main.accounts n USING(id) "
                               "WHERE julianday(n.updated_at) IS NULL OR julianday(n.updated_at) < julianday(o.updated_at)").fetchone()
         names.remove("updated_at")
+    if table == "api_keys" and old_version == "3":
+        # 第一次停机前不使用旧密钥，逐列比对。第二次已验证过两把密钥，只有最近使用时间应改变。
+        if db.execute("SELECT count(*) FROM api_keys WHERE last_used_at IS NOT NULL").fetchone()[0]:
+            assert db.execute("SELECT count(*) FROM api_keys WHERE julianday(last_used_at)>=julianday(created_at)").fetchone() == (2,)
+            names.remove("last_used_at")
+        assert not db.execute("SELECT 1 FROM api_key_fileops_grants").fetchone()
+        assert not db.execute("SELECT 1 FROM cloud_fileops_policies").fetchone()
     columns = ",".join(f'"{name}"' for name in names)
     missing = db.execute(f'SELECT {columns} FROM old."{table}" EXCEPT SELECT {columns} FROM main."{table}"').fetchone()
     assert missing is None, f"changed/missing legacy row in {table}"
@@ -193,8 +220,8 @@ CHECKDB
   fi
   grep -qi "already locked" <<<"$second"
   echo "[container:$MODE] non-root, healthcheck, master key and flock OK"
+  if [[ -d "$work/fixture" ]]; then start_fixture; fi
   if [[ "$MODE" == upgrade-v02 ]]; then
-    start_fixture
     docker exec "$cid" sh -ec '
       printf "hello " > /downloads/sample.txt.115deck.part
       printf "wrong " > /downloads/corrupt.txt.115deck.part
@@ -219,8 +246,20 @@ CHECKDB
     printf 'wrong ' | cmp - "$work/downloads/missing.txt.115deck.part"
   fi
   stop_service
+  if [[ "$MODE" == upgrade-v03 ]]; then
+    # 用已迁移的同一份停机数据开启开关，不重新生成或签发密钥。
+    docker cp -a "$cid:/data/." - > "$work/recovery.tar"
+    docker rm -fv "$cid" >/dev/null
+    cid="$(docker create "${args[@]}" -e DECK_ENABLE_CLOUD_FILEOPS=true "$IMAGE")"
+    docker cp -a - "$cid:/data" < "$work/recovery.tar"
+    export SMOKE_CONTAINER="$cid"
+  fi
   start_service
-  if [[ "$MODE" == upgrade-* ]]; then run_checks "$MODE-post-restart"; else run_checks post-restart; fi
+  if [[ "$MODE" == upgrade-* || "$MODE" == fileops ]]; then
+    run_checks "$MODE-post-restart"
+  else
+    run_checks post-restart
+  fi
   stop_service
   if [[ "$MODE" == upgrade-v02 ]]; then
     # 使用同一停机快照中的可恢复任务，检查不可用的挂载及同步源重复绑定。
@@ -266,8 +305,13 @@ CHECKDB
   exit 0
 fi
 
+# 双通道写测试及升级授权检查只在上面的隔离容器中运行。
+if [[ "$MODE" == fileops* || "$MODE" == upgrade-v03* ]]; then
+  test -n "${SMOKE_CONTAINER:-}" && test -f "${SMOKE_LEGACY_KEYS:-}" || exit 2
+fi
+
 if [[ -z "$ADMIN_USER" ]]; then
-  if [[ "$MODE" == upgrade-v0* ]]; then
+  if [[ "$MODE" == upgrade-v0* || "$MODE" == fileops* ]]; then
     ADMIN_USER="v01admin"
   else
     ADMIN_USER="smokeadmin"
@@ -275,7 +319,7 @@ if [[ -z "$ADMIN_USER" ]]; then
 fi
 
 if [[ -z "$ADMIN_PASS" ]]; then
-  if [[ "$MODE" == upgrade-v0* ]]; then
+  if [[ "$MODE" == upgrade-v0* || "$MODE" == fileops* ]]; then
     ADMIN_PASS="UpgradePass123!"
   else
     ADMIN_PASS="SmokePass123!"
@@ -697,8 +741,319 @@ def verify_v02_fixture():
     print(f"[smoke:{mode}] original v0.2 snapshot, comparison, naming issues and patrol history OK")
 
 
+ACCOUNT = "acc-v01"
+POLICY = "/modules/fileops/policies/" + ACCOUNT
+PLANS = "/modules/fileops/plans"
+ORGANIZE_TOOLS = {"deck_preview_cloud_fileops", "deck_execute_cloud_fileops",
+                  "deck_retry_cloud_fileops_failed", "deck_cancel_cloud_fileops"}
+REVERT_TOOL = "deck_revert_cloud_recycle_item"
+CLOUD_TOOLS = ORGANIZE_TOOLS | {REVERT_TOOL}
+
+
+def rpc(key, method, params=None, stdio=False):
+    frame = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}
+    if stdio:
+        response = json.loads(cli(key, "mcp", stdin=json.dumps(frame) + "\n"))
+    else:
+        response = api("/mcp", "POST", frame, key)
+    assert response["id"] == 1 and response["jsonrpc"] == "2.0"
+    return response
+
+
+def verify_cloud_tools(key, expected, denial="insufficient_scope"):
+    tools = rpc(key, "tools/list")["result"]["tools"]
+    assert {t["name"] for t in tools} == expected
+    for name in sorted(CLOUD_TOOLS - expected):
+        error = rpc(key, "tools/call", {"name": name, "arguments": {}})["error"]
+        assert error["code"] == -32003 and error["data"]["code"] == denial, name
+
+
+def verify_upgrade_v03():
+    enabled = mode.endswith("-post-restart")
+    assert verify_capabilities()["fileops_enabled"] is enabled
+    assert api(POLICY)["enabled"] is False and api(PLANS)["total"] == 0
+    assert api("/modules/sync/jobs")["items"][0]["id"] == "job-v01"
+    verify_v02_fixture()
+    assert api("/modules/download/tasks/dl-v03")["task"]["status"] == "completed"
+    item = api("/modules/download/tasks/dl-v03/items")["items"][0]
+    assert item["verified_sha1"].lower() == hashlib.sha1(b"hello 115deck\n").hexdigest()
+    assert api("/modules/offline/tasks/offline-v03")["task"]["status"] == "completed"
+    keys = api("/api-keys")["items"]
+    assert len(keys) == 2 and all(k["active"] and not k.get("fileops_grant") for k in keys)
+    paths = [PLANS] + [PLANS + "/demo/" + op for op in ("execute", "cancel", "retry-failed", "items/item/revert")]
+    if not enabled:
+        assert all(not k.get("last_used_at") for k in keys)
+        api(POLICY, "PUT", {}, expected=409, code="fileops_disabled")
+        for path in paths:
+            api(path, "POST", {}, expected=409, code="fileops_disabled")
+        verify_cloud_tools(None, READ_TOOLS | WRITE_TOOLS, "fileops_disabled")
+        print("[upgrade-v03] opt-in unset, all admin writes blocked and cloud tools hidden")
+        return
+
+    with open(os.environ["SMOKE_LEGACY_KEYS"]) as f:
+        legacy = json.load(f)
+    for scope, scopes in (("read", ["read"]), ("operate", ["read", "operate"])):
+        key = legacy[scope]
+        assert api("/capabilities", key=key)["auth"]["scopes"] == scopes
+        for path in paths:
+            api(path, "POST", {}, key, 403, "insufficient_scope")
+        api(POLICY, "PUT", {}, key, 403, "admin_session_required")
+        verify_cloud_tools(key, READ_TOOLS if scope == "read" else READ_TOOLS | WRITE_TOOLS)
+        verify_mcp(key, scopes)
+    assert all(k.get("last_used_at") for k in api("/api-keys")["items"])
+    print("[upgrade-v03] opt-in enabled, both legacy keys usable, REST 403 / MCP -32003, no cloud grants")
+
+
+def fixture(action=None):
+    cmd = ["docker", "exec", container, "wget", "-qO-"]
+    if action:
+        cmd.append("--post-data=action=" + action)
+    data = json.loads(subprocess.check_output(cmd + ["https://proapi.115.com/fixture"], timeout=10))
+    if action:
+        assert data is True
+    else:
+        assert data["unexpected"] == 0, "unexpected upstream request or channel"
+    return data
+
+
+def call_tool(key, name, stdio=False, **arguments):
+    result = rpc(key, "tools/call", {"name": name, "arguments": arguments}, stdio)["result"]
+    data = json.loads(result["content"][0]["text"])
+    assert not result.get("isError"), (name, data.get("error", {}).get("code"))
+    return data
+
+
+def file_cli(key, *args, stdin=""):
+    return json.loads(cli(key, "fileops", *args, "--json", stdin=stdin))
+
+
+def confirmation(plan):
+    body = {"plan_digest": plan["plan_digest"], "idempotency_key": "confirm-" + plan["plan_id"]}
+    if plan["has_recycle"]:
+        body.update(confirm_recycle=True, expected_recycle_count=plan["recycle_count"])
+    return body
+
+
+def finished_plan(key, plan, expected="completed"):
+    path = PLANS + "/" + plan["plan_id"]
+
+    def poll():
+        current = api(path, key=key)
+        return current["status"] != "running", current
+
+    final = wait_until("fileops " + expected, poll, timeout_sec=45)
+    assert final["status"] == expected, (final["status"], [(i["status"], i["reason_code"]) for i in final["items"]])
+    assert final["channel_used"] == plan["channel_planned"] and final["plan_digest"] == plan["plan_digest"]
+    return final
+
+
+def cloud_key(scope):
+    binding = {"account_id": ACCOUNT, "allowed_root_cids": ["10"]}
+    issued = api("/api-keys", "POST", {"name": scope, "scopes": [scope], "fileops_grant": binding}, expected=201)
+    assert issued["api_key"]["scopes"] == ["read", scope]
+    return issued["secret_key"]
+
+
+def rename(fid, name):
+    return {"action": "rename", "file_id": fid, "target_name": name}
+
+
+def preview(key, *items, expected=201, code=None):
+    return api(PLANS, "POST", {"account_id": ACCOUNT, "items": items}, key, expected, code)
+
+
+def verify_boundaries(organize, recycle):
+    api(POLICY, "PUT", {}, organize, 403, "admin_session_required")
+    preview(organize, {"action": "recycle", "file_id": "2006"}, expected=403, code="insufficient_scope")
+    for item in ({"action": "mkdir", "target_parent_cid": "10", "target_name": "new"},
+                 rename("1001", "new.mkv"), {"action": "move", "file_id": "1001", "target_parent_cid": "12"},
+                 {"action": "move_and_rename", "file_id": "1001", "target_parent_cid": "12", "target_name": "new.mkv"}):
+        preview(recycle, item, expected=403, code="insufficient_scope")
+    # 策略允许 90，但密钥只授权 10。分别测试来源越界与目标越界。
+    for item in (rename("9001", "new.mkv"), {"action": "move", "file_id": "1001", "target_parent_cid": "90"}):
+        preview(organize, item, expected=403, code="out_of_authorized_scope")
+    # 取消未确认的预览后，即使有摘要也不得执行。
+    plan = preview(organize, rename("1001", "cancelled.mkv"))
+    pid = plan["plan_id"]
+    assert file_cli(organize, "cancel", "--plan-id", pid)["status"] == "cancelled"
+    cancelled = file_cli(organize, "list", "--account-id", ACCOUNT, "--status", "cancelled")
+    assert pid in {p["plan_id"] for p in cancelled["items"]}
+    api(f"{PLANS}/{pid}/execute", "POST", confirmation(plan), organize, 409, "invalid_plan_state")
+    assert fixture()["writes"] == []
+
+
+def verify_selection(key, channel):
+    before = fixture()["files"]
+    info = file_cli(key, "inspect", "--account-id", ACCOUNT, "--file-id", "1001")
+    assert info["name"] == "ep01_cutA.mkv" and info["channel_used"] == channel
+    name = "Demo Show - S01E01.mkv"
+    item = {"action": "move_and_rename", "file_id": "1001", "target_root_cid": "10",
+            "target_rel_path": "Season 01/" + name}
+    request = {"account_id": ACCOUNT, "items": [item], "preview_idempotency_key": "preview-" + channel}
+    plan = call_tool(key, "deck_preview_cloud_fileops", **request)
+    assert api(PLANS, "POST", request, key, 201)["plan_id"] == plan["plan_id"]
+    assert plan["channel_planned"] == channel and plan["status"] == "previewed"
+    assert re.fullmatch("[0-9a-f]{64}", plan["plan_digest"])
+    assert [d["rel_dir"] for d in plan["planned_mkdirs"]] == ["Season 01"]
+    siblings = sorted(["ep01_cutB.mkv", "ep01_cutA.srt", "poster.jpg", "tvshow.nfo"])
+    assert plan["preserved_siblings"] == [{"parent_cid": "11", "count": 4, "names": siblings}]
+    assert [i["file_id"] for i in plan["items"]] == ["1001"]
+    pid = plan["plan_id"]
+    path = f"{PLANS}/{pid}/execute"
+    body = confirmation(plan)
+    api(path, "POST", dict(body, plan_digest="0"*64), key, 409, "plan_digest_mismatch")
+    assert fixture()["writes"] == []
+    # 使用 stdio 确认 HTTP MCP 返回的原始摘要，REST 重放同一次确认。
+    result = call_tool(key, "deck_execute_cloud_fileops", stdio=True, plan_id=pid, **body)
+    assert result["plan_id"] == pid
+    assert api(path, "POST", body, key, 202)["plan_id"] == pid
+    final = finished_plan(key, plan)
+    assert final["succeeded_count"] == 1 and final["planned_mkdirs"][0]["created_cid"] == "13"
+    assert api(path, "POST", body, key, 202)["status"] == "completed"
+    status = file_cli(key, "status", "--plan-id", pid, "--items")
+    assert status["items"] == final["items"] and status["plan"]["plan_digest"] == plan["plan_digest"]
+    detail = call_tool(key, "deck_get_fileops_plan", stdio=True, plan_id=pid)
+    assert detail["items"] == status["items"] and not detail["has_more"]
+    after = fixture()
+    assert after["writes"] == ["mkdir:13", "move:1001", "rename:1001"]
+    files = after["files"]
+    assert files["13"]["Dir"] and files["13"]["Name"] == "Season 01" and files["13"]["Parent"] == "10"
+    assert files["1001"] == dict(before["1001"], Parent="13", Name=name)
+    assert {k: v for k, v in files.items() if k not in ("13", "1001")} == {k: v for k, v in before.items() if k != "1001"}
+    print(f"[fileops:{channel}] scoped writes, HTTP preview, stdio confirmation, REST replay and sibling isolation OK")
+
+
+def verify_retry(key, channel):
+    items = [rename("2001", "changed.mkv"), rename("2002", "resized.mkv"), rename("2003", "verified.mkv"),
+             rename("2004", "occupied.mkv"),
+             {"action": "move_and_rename", "file_id": "2005", "target_parent_cid": "13", "target_name": "final.mkv"}]
+    before = fixture()["writes"]
+    plan = file_cli(key, "preview", "--account-id", ACCOUNT, "--items-file", "/dev/stdin", stdin=json.dumps(items))
+    assert plan["channel_planned"] == channel and all(i["status"] == "planned" for i in plan["items"])
+    assert [i["checksum_available"] for i in plan["items"][:3]] == [True, False, False]
+    assert fixture()["writes"] == before
+    fixture("drift")
+    pid = plan["plan_id"]
+    file_cli(key, "execute", "--plan-id", pid, "--digest", plan["plan_digest"], "--confirm")
+    partial = finished_plan(key, plan, "completed_with_issues")
+    rows = partial["items"]
+    assert [(i["status"], i["reason_code"]) for i in rows[:4]] == [
+        ("skipped", "source_changed"), ("skipped", "source_changed"), ("succeeded", ""), ("skipped", "target_name_exists")]
+    failed = rows[4]
+    assert failed["status"] == "failed" and failed["step_state"] == "moved_pending_rename"
+    assert failed["actual_parent_cid"] == "13" and failed["actual_name"] == "two-step.mkv"
+    attempted = before + ["rename:2003", "move:2005", "rename:2005"]
+    assert fixture()["writes"] == attempted
+    file_cli(key, "retry-failed", "--plan-id", pid, "--confirm", "--idempotency-key", "retry-" + pid)
+    final = finished_plan(key, plan, "completed_with_issues")
+    assert final["items"][:4] == rows[:4]
+    assert final["items"][4]["attempts"] == 2 and final["items"][4]["status"] == "succeeded"
+    assert (final["succeeded_count"], final["skipped_count"], final["failed_count"]) == (2, 3, 0)
+    after = fixture()
+    assert after["writes"] == attempted + ["rename:2005"]
+    assert after["files"]["2003"]["Name"] == "verified.mkv" and after["files"]["2005"]["Name"] == "final.mkv"
+    assert after["files"]["3001"]["Name"] == "occupied.mkv" and after["files"]["3001"]["Size"] == 42
+    print(f"[fileops:{channel}] SHA-1/size drift, four-field match, collision, 503 and step-only retry OK")
+
+
+def verify_recovery(key, organize, channel):
+    before = fixture()
+    item = {"action": "recycle", "file_id": "2006"}
+    locked = preview(key, item)
+    fixture("lock")
+    preview(key, item, expected=409, code="recycle_bin_password_locked")
+    api(f'{PLANS}/{locked["plan_id"]}/execute', "POST", confirmation(locked), key, 202)
+    failed = finished_plan(key, locked, "failed")
+    assert failed["items"][0]["reason_code"] == "recycle_bin_password_locked"
+    assert fixture()["writes"] == before["writes"]
+
+    fixture("unlock")
+    plan = preview(key, item)
+    assert plan["recycle_count"] == 1 and plan["channel_planned"] == channel
+    pid = plan["plan_id"]
+    path = f"{PLANS}/{pid}/execute"
+    body = confirmation(plan)
+    api(path, "POST", dict(body, expected_recycle_count=2), key, 409, "recycle_confirmation_required")
+    assert fixture()["writes"] == before["writes"]
+    api(path, "POST", body, key, 202)
+    final = finished_plan(key, plan)
+    row = final["items"][0]
+    assert row["recycle_item_id"] == "8001" and row["recovery_hint"]["instructions"]
+    assert row["recovery_hint"]["parent_cid"] == "12" and "2006" not in fixture()["files"]
+    revert = f'{PLANS}/{pid}/items/{row["item_id"]}/revert'
+    assert row["recovery_hint"]["revert_endpoint"] == "/api/v1" + revert
+    api(revert, "POST", key=organize, expected=403, code="insufficient_scope")
+    restored = file_cli(key, "revert", "--plan-id", pid, "--item-id", row["item_id"], "--confirm")
+    assert restored["status"] == "reverted" and restored["actual_parent_cid"] == "12"
+    after = fixture()
+    assert after["writes"] == before["writes"] + ["recycle:2006", "revert:8001"]
+    assert after["files"] == before["files"]
+    print(f"[fileops:{channel}] locked bin rejected at preview and execution, confirmed recycle and single revert OK")
+
+
+def verify_fileops():
+    assert verify_capabilities()["fileops_enabled"] is True
+    if mode.endswith("-post-restart"):
+        with open(state_file) as f:
+            pid = json.load(f)["paused"]
+        assert api(PLANS + "/" + pid)["status"] == "paused_risk"
+        assert api(POLICY)["enabled"] and api("/diagnostics/export")["fileops"]["summary"]["reverted_count"] == 2
+        print("[fileops] policy, recovery and paused plan persisted")
+        return
+
+    # 仅为内部网桥中的回环模拟调整节流时间，仍通过真实的账号级风控守卫。
+    api("/settings", "PATCH", {"risk_requests_per_second": 20, "risk_burst": 20,
+                                "default_file_interval_ms": 1, "default_jitter_ms": 0})
+    organize, recycle = cloud_key("cloud_organize"), cloud_key("cloud_recycle")
+    verify_cloud_tools(organize, READ_TOOLS | ORGANIZE_TOOLS)
+    verify_cloud_tools(recycle, READ_TOOLS | CLOUD_TOOLS)
+    preview(organize, rename("1001", "new.mkv"), expected=403, code="policy_disabled")
+    api(POLICY, "PUT", {"enabled": True, "allowed_root_cids": ["10", "90"], "allow_recycle": True,
+                        "allowed_actions": ["mkdir", "move", "rename", "move_and_rename"]})
+    for channel, routing in (("cookie", "cookie_only"), ("openapi", "openapi_preferred")):
+        api("/accounts/" + ACCOUNT + "/routing", "PUT", {"routing_mode": routing, "allow_cookie_fallback": True})
+        fixture(channel)
+        verify_boundaries(organize, recycle)
+        verify_selection(organize, channel)
+        verify_retry(organize, channel)
+        verify_recovery(recycle, organize, channel)
+
+    # 保持两个通道都已配置，OpenAPI 限流后禁止切换 Cookie 或继续处理下一项。
+    plan = preview(organize, rename("2007", "limited.mkv"), rename("2006", "later.mkv"))
+    before = fixture()
+    pid = plan["plan_id"]
+    api(f"{PLANS}/{pid}/execute", "POST", confirmation(plan), organize, 202)
+    paused = finished_plan(organize, plan, "paused_risk")
+    assert paused["items"][0]["reason_code"] == "risk_circuit_open" and paused["items"][1]["attempts"] == 0
+    after = fixture()
+    assert after["writes"] == before["writes"] + ["rename:2007"] and after["files"] == before["files"]
+    preview(organize, rename("2006", "again.mkv"), expected=429, code="risk_circuit_open")
+    assert fixture()["requests"] == after["requests"]
+
+    diag = api("/diagnostics/export")
+    assert diag["sanitized"] and diag["accounts"][0]["risk_paused"]
+    assert set(diag["fileops"]) == {"enabled", "summary", "total_plans", "running_plans", "interrupted_plans"}
+    assert diag["fileops"]["summary"]["reverted_count"] == 2
+    check_redaction(diag, [organize, recycle, admin_pass, "at-v01-fixture", "rt-v01-fixture", "cid_v01_fixture",
+                           "seid_v01_fixture", "10086_A1_1", source_dir, host_source_dir, plan["plan_digest"],
+                           confirmation(plan)["idempotency_key"], "ep01_cutA", "Season 01", "recover.mkv", "two-step.mkv",
+                           "recycle_item_id", "recovery_hint", "allowed_root_cids"])
+    with open(state_file, "x") as f:
+        json.dump({"paused": pid}, f)
+    print("[fileops] 429 opened account circuit without fallback, redacted diagnostics OK")
+
+
 before_tree = snapshot_host_tree(host_source_dir)
 verify_health_and_webui()
+
+if mode in ("upgrade-v03", "upgrade-v03-post-restart", "fileops", "fileops-post-restart"):
+    api("/auth/login", "POST", {"username": admin_user, "password": admin_pass})
+    if mode.startswith("upgrade-"):
+        verify_upgrade_v03()
+    else:
+        verify_fileops()
+    assert snapshot_host_tree(host_source_dir) == before_tree
+    sys.exit(0)
 
 if mode in ("upgrade-v02-unmounted", "upgrade-v02-system", "upgrade-v02-readonly", "upgrade-v02-denied", "upgrade-v02-alias"):
     api("/auth/login", "POST", {"username": admin_user, "password": admin_pass})
@@ -776,7 +1131,7 @@ if mode == "post-restart":
     sys.exit(0)
 
 # ==============================================================================
-# MODE: upgrade-v01 / upgrade-v02 -> v0.3
+# MODE: upgrade-v01 / upgrade-v02 -> v0.4
 # ==============================================================================
 if mode in ("upgrade-v01", "upgrade-v02"):
     st, _, body = req_raw("GET", "/api/v1/auth/status", use_cookies=False)
@@ -917,7 +1272,7 @@ if mode in ("upgrade-v01", "upgrade-v02"):
         after_tree = snapshot_host_tree(host_source_dir)
         assert before_tree == after_tree, "source directory mutated during upgrade smoke test"
 
-    print(f"[smoke:{mode}] v0.3 UPGRADE SMOKE ASSERTIONS PASSED.")
+    print(f"[smoke:{mode}] v0.4 UPGRADE SMOKE ASSERTIONS PASSED.")
     sys.exit(0)
 
 # ==============================================================================
@@ -944,11 +1299,11 @@ if mode in ("upgrade-v01-post-restart", "upgrade-v02-post-restart"):
         after_tree = snapshot_host_tree(host_source_dir)
         assert before_tree == after_tree, "source directory mutated during upgrade-post-restart"
 
-    print(f"[smoke:{mode}] v0.3 upgraded restart recovery OK.")
+    print(f"[smoke:{mode}] v0.4 upgraded restart recovery OK.")
     sys.exit(0)
 
 # ==============================================================================
-# MODE: full / downloads (fresh v0.3 cold-start end-to-end smoke)
+# MODE: full / downloads (fresh v0.4 cold-start end-to-end smoke)
 # ==============================================================================
 assert mode in ("full", "downloads"), f"unsupported mode: {mode}"
 
