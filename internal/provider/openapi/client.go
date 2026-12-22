@@ -730,7 +730,11 @@ func (c *Client) execHTTP(ctx context.Context, op, method, endpoint string, quer
 		req.Header.Set("Authorization", "Bearer "+bearerToken)
 	}
 
-	resp, err := fileopshttp.Client(ctx, c.httpClient).Do(req)
+	client, err := fileopshttp.ClientForSend(ctx, c.httpClient)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		// 仅当调用方自身 ctx 取消/到期时原样返回；http.Client.Timeout 超时（ctx.Err() == nil）应映射为 ErrOpenAPIUnavailable。
 		if ctx.Err() != nil {

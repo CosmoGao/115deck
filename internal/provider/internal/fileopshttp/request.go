@@ -7,36 +7,48 @@ import (
 	"net/http"
 )
 
-type quotaKey struct{}
-type waitFunc func(context.Context) error
-
-// WithQuota 将本次操作绑定到路由器的账号配额，首个请求已经由路由器限流。
-func WithQuota(ctx context.Context, wait waitFunc) context.Context {
-	return context.WithValue(ctx, quotaKey{}, wait)
+type guardKey struct{}
+type requestGuard struct {
+	waitExtra  func(context.Context) error
+	beforeSend func() error
 }
 
-// ForRequest 直接使用适配器时也禁止重定向，不覆盖由路由器传入的配额回调。
+// WithGuard 首次配额已由路由器申请。凭据就绪后的检查不再扣减配额。
+func WithGuard(ctx context.Context, waitExtra func(context.Context) error, beforeSend func() error) context.Context {
+	return context.WithValue(ctx, guardKey{}, requestGuard{waitExtra, beforeSend})
+}
+
+// ForRequest 直接使用适配器时也禁止重定向，不覆盖路由器传入的检查。
 func ForRequest(ctx context.Context) context.Context {
-	if _, ok := ctx.Value(quotaKey{}).(waitFunc); ok {
+	if _, ok := ctx.Value(guardKey{}).(requestGuard); ok {
 		return ctx
 	}
-	return WithQuota(ctx, nil)
+	return WithGuard(ctx, nil, nil)
 }
 
 // WaitExtra 目录补查或刷新后重试前重新检查熔断并申请配额。
 func WaitExtra(ctx context.Context) error {
-	if wait, ok := ctx.Value(quotaKey{}).(waitFunc); ok && wait != nil {
-		return wait(ctx)
+	if guard, ok := ctx.Value(guardKey{}).(requestGuard); ok && guard.waitExtra != nil {
+		return guard.waitExtra(ctx)
 	}
 	return ctx.Err()
 }
 
-// Client 防止重定向重放写请求或跳转到计划外的端点。其他操作沿用原客户端。
-func Client(ctx context.Context, base *http.Client) *http.Client {
-	if _, ok := ctx.Value(quotaKey{}).(waitFunc); !ok {
-		return base
+// ClientForSend 在每次 HTTP 发送前复查凭据等待期间的熔断和策略变化，并禁止重定向重放。
+func ClientForSend(ctx context.Context, base *http.Client) (*http.Client, error) {
+	guard, ok := ctx.Value(guardKey{}).(requestGuard)
+	if !ok {
+		return base, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if guard.beforeSend != nil {
+		if err := guard.beforeSend(); err != nil {
+			return nil, err
+		}
 	}
 	c := *base
 	c.CheckRedirect = func(*http.Request, []*http.Request) error { return errors.New("file operation redirect refused") }
-	return &c
+	return &c, nil
 }

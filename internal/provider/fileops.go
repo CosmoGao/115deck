@@ -29,7 +29,7 @@ func (r *Router) GetFileInfo(ctx context.Context, id string) (*FileInfo, error) 
 		return channelCapabilities(p).FileInfo
 	}, func(p CloudProvider) error {
 		var err error
-		info, err = p.(FileInfoProvider).GetFileInfo(fileopshttp.WithQuota(ctx, r.waitRiskQuota), id)
+		info, err = p.(FileInfoProvider).GetFileInfo(fileopshttp.WithGuard(ctx, r.waitRiskQuota, r.checkFileOpsCircuit), id)
 		return err
 	})
 	if err != nil {
@@ -90,14 +90,15 @@ func (p *PinnedChannel) Capabilities() Capabilities {
 	return Capabilities{}
 }
 
-// 每次取得配额后复查原通道和能力，等待或刷新令牌期间策略都可能变化。
-func (p *PinnedChannel) prepare(ctx context.Context, op string, supported func(Capabilities) bool) (CloudProvider, error) {
-	if err := p.router.waitRiskQuota(ctx); err != nil {
-		return nil, err
+func (r *Router) checkFileOpsCircuit() error {
+	if r.riskGuard != nil {
+		return r.riskGuard.CheckCircuit(r.accountID)
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+	return nil
+}
+
+// 每次取得配额和凭据后均复查原通道和能力。
+func (p *PinnedChannel) checkedClient(op string, supported func(Capabilities) bool) (CloudProvider, error) {
 	client := p.client()
 	if client == nil {
 		return nil, ErrChannelNotConfigured
@@ -111,13 +112,21 @@ func (p *PinnedChannel) prepare(ctx context.Context, op string, supported func(C
 // 绕开常规降级与恢复探测，内部补查和重试仍绑定原通道。
 func pinnedCall[T any](ctx context.Context, p *PinnedChannel, op string, supported func(Capabilities) bool, call func(context.Context, CloudProvider) (*T, error)) (*T, error) {
 	r := p.router
-	client, err := p.prepare(ctx, op, supported)
+	if err := r.waitRiskQuota(ctx); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	client, err := p.checkedClient(op, supported)
 	if err != nil {
 		return nil, err
 	}
-	ctx = fileopshttp.WithQuota(ctx, func(ctx context.Context) error {
-		_, err := p.prepare(ctx, op, supported)
-		return err
+	ctx = fileopshttp.WithGuard(ctx, r.waitRiskQuota, func() error {
+		if _, err := p.checkedClient(op, supported); err != nil {
+			return err
+		}
+		return r.checkFileOpsCircuit()
 	})
 	result, err := call(ctx, client)
 	if err != nil {

@@ -946,7 +946,11 @@ func (c *Client) execHTTPBytes(ctx context.Context, op, method, endpoint string,
 		req.Header.Set("Cookie", cookieHeader)
 	}
 
-	resp, err := fileopshttp.Client(ctx, c.httpClient).Do(req)
+	client, err := fileopshttp.ClientForSend(ctx, c.httpClient)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, 0, 0, ctx.Err()

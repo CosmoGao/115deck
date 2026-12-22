@@ -23,7 +23,7 @@ func (c *Client) fileRequest(ctx context.Context, op, method, path string, query
 	if err != nil {
 		return nil, provider.SafeFileOpError(err, provider.ChannelOpenAPI, op)
 	}
-	return raw, raw.CheckStatus(provider.ChannelOpenAPI, op, mapBusinessError)
+	return raw, nil
 }
 
 func (c *Client) GetFileInfo(ctx context.Context, fileID string) (*provider.FileInfo, error) {
@@ -34,7 +34,7 @@ func (c *Client) GetFileInfo(ctx context.Context, fileID string) (*provider.File
 	if err != nil {
 		return nil, err
 	}
-	return raw.FileInfo(provider.ChannelOpenAPI, fileID, false)
+	return raw.FileInfo(provider.ChannelOpenAPI, fileID, false, mapBusinessError)
 }
 
 func (c *Client) ListRecycleBin(ctx context.Context, offset, limit int64) (*provider.RecycleBinListing, error) {

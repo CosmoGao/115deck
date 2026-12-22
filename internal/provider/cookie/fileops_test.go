@@ -185,3 +185,34 @@ func TestFileOpsDirectoryProbeRechecksCircuit(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestFileOpsNestedRiskStopsDetailLookup(t *testing.T) {
+	for _, directory := range []bool{false, true} {
+		t.Run(fmt.Sprintf("directory=%t", directory), func(t *testing.T) {
+			guard := risk.NewGuard(risk.Config{RequestsPerSecond: 1000, Burst: 10})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/files/get_info":
+					if directory {
+						fmt.Fprint(w, `{"state":true,"data":[]}`)
+						return
+					}
+					fmt.Fprint(w, `{"state":true,"data":[{"state":true,"errno":0,"code":"911","file_id":"1","cid":12,"file_name":"demo","file_size":24}]}`)
+				case "/category/get":
+					if !directory {
+						t.Error("unexpected directory lookup")
+					}
+					fmt.Fprint(w, `{"state":true,"data":{"state":false,"errcode":911,"cid":1,"pid":12,"file_name":"demo"}}`)
+				default:
+					t.Error("unexpected path", r.URL.Path)
+				}
+			}))
+			defer srv.Close()
+			router := provider.NewRouter(provider.RouterConfig{Cookie: fileOpsClient(srv.URL), AccountID: "demo", RiskGuard: guard, RoutingMode: provider.RoutingCookieOnly})
+			info, err := router.GetFileInfo(t.Context(), "1")
+			if info != nil || !provider.IsCaptchaRequired(err) || !guard.State("demo").Paused {
+				t.Fatalf("info=%+v err=%v paused=%t", info, err, guard.State("demo").Paused)
+			}
+		})
+	}
+}

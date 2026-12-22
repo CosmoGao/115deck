@@ -38,7 +38,7 @@ func (c *Client) GetFileInfo(ctx context.Context, fileID string) (*provider.File
 	raw, err := c.fileRequest(ctx, "getFileInfo", http.MethodGet, "/files/get_info", url.Values{"file_id": {fileID}}, nil)
 	if err == nil {
 		var info *provider.FileInfo
-		info, err = raw.FileInfo(provider.ChannelCookie, fileID, false)
+		info, err = raw.FileInfo(provider.ChannelCookie, fileID, false, mapCookieBusinessError)
 		if err == nil {
 			return info, nil
 		}
@@ -54,7 +54,7 @@ func (c *Client) GetFileInfo(ctx context.Context, fileID string) (*provider.File
 	if err != nil {
 		return nil, err
 	}
-	return raw.FileInfo(provider.ChannelCookie, fileID, true)
+	return raw.FileInfo(provider.ChannelCookie, fileID, true, mapCookieBusinessError)
 }
 
 func (c *Client) ListRecycleBin(ctx context.Context, offset, limit int64) (*provider.RecycleBinListing, error) {

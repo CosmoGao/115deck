@@ -98,9 +98,19 @@ func (o Object) single() (Object, error) {
 	return data, nil
 }
 
-func (o Object) FileInfo(ch provider.ChannelType, id string, category bool) (*provider.FileInfo, error) {
+func (o Object) FileInfo(ch provider.ChannelType, id string, category bool, mapError errorMapper) (*provider.FileInfo, error) {
+	op := "getFileInfo"
+	if category {
+		op = "getCategory"
+	}
+	if err := o.CheckStatus(ch, op, mapError); err != nil {
+		return nil, err
+	}
 	item, err := o.single()
 	if err != nil {
+		return nil, err
+	}
+	if err := item.CheckStatus(ch, op, mapError); err != nil {
 		return nil, err
 	}
 	fileID := item.text("file_id", "fid")
@@ -212,6 +222,19 @@ func (o Object) CheckStatus(ch provider.ChannelType, op string, mapError errorMa
 	return nil
 }
 
+// 各警告字段独立生效，只有明确的零值才能排除警告。
+func (o Object) hasRecycleWarning() bool {
+	for _, key := range []string{"warn", "warning", "warn_code"} {
+		if _, ok := o[key]; !ok {
+			continue
+		}
+		if warn := o.text(key); warn != "0" && warn != "false" {
+			return true
+		}
+	}
+	return false
+}
+
 // WriteResult 逐项核对内层状态，特别是还原时按回收项 ID 返回的独立结果。
 func (o Object) WriteResult(id string, ch provider.ChannelType, op string, mapError errorMapper) (string, error) {
 	if err := o.CheckStatus(ch, op, mapError); err != nil {
@@ -240,6 +263,7 @@ func (o Object) WriteResult(id string, ch provider.ChannelType, op string, mapEr
 			}
 		}
 	}
+	item := data
 	if keyed {
 		var inner Object
 		if json.Unmarshal(raw, &inner) != nil || inner == nil {
@@ -251,16 +275,12 @@ func (o Object) WriteResult(id string, ch provider.ChannelType, op string, mapEr
 		if op == "revertRecycle" && inner["state"] == nil {
 			return "", provider.ErrInvalidFileResponse
 		}
-		data = inner
+		item = inner
 	}
-	if op == "recycle" {
-		for _, obj := range []Object{o, data} {
-			if warn := obj.text("warn", "warning", "warn_code"); warn != "" && warn != "0" && warn != "false" {
-				return "", provider.ErrRecycleWarning
-			}
-		}
+	if op == "recycle" && (o.hasRecycleWarning() || data.hasRecycleWarning() || item.hasRecycleWarning()) {
+		return "", provider.ErrRecycleWarning
 	}
-	rid := data.text("recycle_item_id", "rid", "tid", "id")
+	rid := item.text("recycle_item_id", "rid", "tid", "id")
 	if rid == "" {
 		rid = o.text("recycle_item_id", "rid", "tid", "id")
 	}
@@ -303,16 +323,27 @@ func (o Object) RecycleBin(ch provider.ChannelType, page url.Values, mapError er
 	if o.text("state") != "true" && o.text("state") != "1" && !(ch == provider.ChannelCookie && o.text("errno") == "0" && o.text("state") == "") {
 		return nil, provider.ErrInvalidFileResponse
 	}
-	locked := read("rb_pass")
-	if top := o.text("rb_pass"); top == "1" || top == "true" {
-		locked = top
+	// 各层都必须可判定。任一层锁定即锁定，不能用另一层的零值覆盖异常或锁定。
+	var known, locked bool
+	for _, obj := range []Object{o, meta} {
+		if _, ok := obj["rb_pass"]; !ok {
+			continue
+		}
+		known = true
+		switch obj.text("rb_pass") {
+		case "1", "true":
+			locked = true
+		case "0", "false":
+		default:
+			return nil, provider.ErrInvalidFileResponse
+		}
 	}
-	if locked != "0" && locked != "1" && locked != "false" && locked != "true" {
+	if !known {
 		return nil, provider.ErrInvalidFileResponse
 	}
 	offset, _ := strconv.ParseInt(page.Get("offset"), 10, 64)
 	limit, _ := strconv.ParseInt(page.Get("limit"), 10, 64)
-	result := &provider.RecycleBinListing{ChannelUsed: ch, PasswordLocked: locked == "1" || locked == "true", Offset: offset, Limit: limit, Entries: []provider.RecycleBinEntry{}}
+	result := &provider.RecycleBinListing{ChannelUsed: ch, PasswordLocked: locked, Offset: offset, Limit: limit, Entries: []provider.RecycleBinEntry{}}
 	if count := read("count"); count != "" {
 		n, err := strconv.ParseInt(count, 10, 64)
 		if err != nil || n < 0 {
@@ -348,6 +379,9 @@ func (o Object) RecycleBin(ch provider.ChannelType, page url.Values, mapError er
 		}
 	}
 	for _, item := range entries {
+		if err := item.CheckStatus(ch, "listRecycleBin", mapError); err != nil {
+			return nil, err
+		}
 		id := item.text("id", "rid", "tid")
 		size, err := strconv.ParseInt(item.text("file_size", "size", "s"), 10, 64)
 		if !ValidID(id, false) || err != nil || size < 0 {
