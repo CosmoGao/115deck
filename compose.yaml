@@ -19,6 +19,8 @@ services:
       DECK_DATA_DIR: "/data"
       # 仅校验补全下载需要同时取消此行和下方 /downloads 卷的注释。默认关闭落盘。
       # DECK_DOWNLOAD_DIR: "/downloads"
+      # 云端整理与回收默认关闭。启用时改为 "true" 并重建容器，再由管理员限定账号、目录和动作。
+      # DECK_ENABLE_CLOUD_FILEOPS: "false"
       DECK_LISTEN_ADDR: ":8115"
       # 默认 false：管理员会话 Cookie 强制 Secure=true（需通过 HTTPS 反向代理访问）。
       # 若仅在受信任局域网通过明文 HTTP 访问，请显式改为 "true"。

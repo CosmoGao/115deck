@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- Added opt-in cloud file management in the WebUI, REST API, CLI and both MCP transports. Inspect files, preview selected comparison rows or explicit actions, review planned folders and preserved siblings, then confirm one plan to create folders, rename or move files.
+- Added separate `cloud_organize` and `cloud_recycle` grants bound to an account and folders. Recycling requires a readable, unlocked bin and explicit count confirmation. A verified receipt supports single-item restoration. Permanent deletion and emptying the bin are unavailable.
+- Added live pre-write checks, channel locking, idempotent confirmation, per-step retries, progress events, redacted notifications and aggregate diagnostics.
+- Added non-root container tests for upgrades from schema 3 and simulated OpenAPI and Cookie operations, including partial failures and rate limits. Live cloud accounts remain untested.
+
+### Upgrade
+
+- Stop the service and back up all of `/data`, the matching master key, image digest and Compose configuration before startup. Forward migration `004_v04_fileops.sql` adds the schema 4 tables. Roll back with the matching backup and old image together. Restoring the database cannot undo cloud operations.
+- `DECK_ENABLE_CLOUD_FILEOPS` defaults to `false`. Existing `read` and `operate` keys gain no cloud write access. Sync remains append-only and Insights stays read-only. No Go or npm dependencies were added.
+
 ## [0.3.0] - 2026-12-18
 
 **115Deck v0.3.0** adds resumable downloads with SHA-1 verification, cloud offline jobs and automation through the CLI and MCP.
