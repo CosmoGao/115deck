@@ -1632,6 +1632,11 @@ body {
   scroll-margin-block-start: var(--space-5);
 }
 
+/* 键盘移到末尾字段时，在滚动区与操作底栏之间留出焦点环空间。 */
+.deck-overlay-body:has(> #fileops-preview, > #policy-edit, > #deck-apikey-create-form) {
+  scroll-padding-block: var(--space-2);
+}
+
 .deck-fileops .deck-badge,
 #settings-panel-api-keys .deck-badge,
 #settings-panel-fileops .deck-badge,

@@ -582,6 +582,7 @@ export function ApiKeysTab({
               variant="primary"
               loading={creating}
               loadingText="签发中…"
+              reserveLoadingWidth
             >
               确认签发 API Key
             </Button>
@@ -691,7 +692,7 @@ export function ApiKeysTab({
       {draft.confirmation}
       <ConfirmDialog open={confirmRoot} title="确认密钥绑定整个网盘？"
         description="CID 0 涵盖账号下所有现有及新增目录，写权限仍受账号策略限制。"
-        confirmLabel="确认整盘绑定并签发" loading={creating} onCancel={() => setConfirmRoot(false)}
+        confirmLabel="确认整盘绑定并签发" loading={creating} reserveLoadingWidth onCancel={() => setConfirmRoot(false)}
         onConfirm={() => void handleCreate()}>
         <p className="wrap-anywhere">即将为「{formName}」绑定账号 {grant.account_id} 整盘范围，授予 {scopes.join("、")}。若无必要，请取消并选择子目录。</p>
       </ConfirmDialog>
