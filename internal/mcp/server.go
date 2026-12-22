@@ -326,7 +326,7 @@ func (s *Server) handleToolsCall(ctx context.Context, principal authweb.Principa
 		rawArgs = json.RawMessage("{}")
 	}
 
-	literals := sync.OnceValue(func() []string { return s.collectSensitiveLiterals(ctx) })
+	literals := sync.OnceValue(func() sensitiveLiterals { return s.collectSensitiveLiterals(ctx) })
 	ctx = context.WithValue(ctx, scrubLiteralsKey{}, literals)
 	payload, err := tool.handler(ctx, principal, rawArgs)
 	if err != nil {
@@ -350,8 +350,14 @@ func (s *Server) handleToolsCall(ctx context.Context, principal authweb.Principa
 		})
 	}
 
-	dataJSON := s.scrubPayload(ctx, payload)
-	return newResultResponse(req.ID, ToolCallResult{
+	if view, ok := payload.(planResponse); ok {
+		return s.renderPlan(ctx, req.ID, view)
+	}
+	return textResponse(req.ID, s.scrubPayload(ctx, payload))
+}
+
+func textResponse(id json.RawMessage, dataJSON []byte) *Response {
+	return newResultResponse(id, ToolCallResult{
 		Content: []ContentBlock{{Type: "text", Text: string(dataJSON)}},
 	})
 }

@@ -4309,24 +4309,25 @@ components:
       unevaluatedProperties: false
 
     FileOpsTarget:
-      oneOf:
+      anyOf:
         - required: [target_root_cid]
-          not: {required: [target_parent_cid]}
         - required: [target_parent_cid]
-          not: {required: [target_rel_path]}
 
     FileOpsTargetName:
       anyOf:
         - required: [target_name]
-        - required: [target_root_cid, target_rel_path]
+        - required: [target_rel_path]
 
     FileOpsItemInput:
       type: object
       additionalProperties: false
       required: [action]
+      dependentRequired:
+        target_rel_path: [target_root_cid]
+      not: {required: [target_root_cid, target_parent_cid]}
       properties:
         action: {$ref: '#/components/schemas/FileOpsAction'}
-        file_id: {type: string, pattern: '^[1-9][0-9]*$'}
+        file_id: {type: string, pattern: '^[1-9][0-9]*$', maxLength: 20}
         target_root_cid: {$ref: '#/components/schemas/CloudCID'}
         target_rel_path: {type: string, minLength: 1, description: 相对目标根的路径，含最终名称}
         target_parent_cid: {$ref: '#/components/schemas/CloudCID'}
@@ -4338,9 +4339,6 @@ components:
             - $ref: '#/components/schemas/FileOpsTargetName'
         - properties: {action: {const: rename}}
           required: [file_id]
-          not:
-            required: [target_parent_cid]
-            anyOf: [{required: [target_root_cid]}, {required: [target_rel_path]}]
           allOf:
             - $ref: '#/components/schemas/FileOpsTargetName'
         - properties: {action: {const: move}}

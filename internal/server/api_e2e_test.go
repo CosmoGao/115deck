@@ -2637,6 +2637,13 @@ func TestFileOpsREST(t *testing.T) {
 			call(org, "POST", plans, fileops.CreatePlanRequest{AccountID: "other", Items: organize.Items}, 403, "out_of_authorized_scope", nil)
 			call(narrow, "POST", plans, fileops.CreatePlanRequest{AccountID: "demo", Items: organize.Items[2:]}, 403, "out_of_authorized_scope", nil)
 			call(combined.Key, "POST", plans, fileops.CreatePlanRequest{AccountID: "demo", Items: []fileops.ItemInput{{Action: "move", FileID: "23", TargetParentCID: "12"}}}, 403, "out_of_authorized_scope", nil)
+			for _, invalid := range []fileops.ItemInput{
+				{Action: "move", FileID: "21", TargetRootCID: "10", TargetParentCID: "12"},
+				{Action: "rename", FileID: "21", TargetRelPath: "episode.mkv", TargetName: "episode.mkv"},
+				{Action: "rename", FileID: "0", TargetName: "episode.mkv"},
+			} {
+				call(org, "POST", plans, fileops.CreatePlanRequest{AccountID: "demo", Items: []fileops.ItemInput{invalid}}, 400, "invalid_input", nil)
+			}
 
 			var plan fileops.Plan
 			call(org, "POST", plans, organize, 201, "", &plan)

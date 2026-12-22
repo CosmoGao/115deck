@@ -46,9 +46,9 @@ func New(t *testing.T, enabled bool) *Env {
 	_, err = d.ExecContext(ctx, `INSERT INTO accounts(id,name,created_at,updated_at) VALUES ('demo','demo','',''),('other','other','','');
  INSERT INTO auth_credentials(id,account_id,auth_type,encrypted_payload,created_at,updated_at)
  SELECT id,id,'openapi','','','' FROM accounts;
- INSERT INTO compare_runs(id,account_id,local_root,status,started_at,updated_at) VALUES('batch','demo','demo','completed','','');
+ INSERT INTO compare_runs(id,account_id,local_root,status,started_at,updated_at) VALUES('batch','demo',?,'completed','','');
  INSERT INTO compare_items(id,run_id,category,rel_path,remote_file_id)
- VALUES(7,'batch','moved_or_renamed','preview.mkv','21'),(8,'batch','remote_only','demo.srt','22')`)
+ VALUES(7,'batch','moved_or_renamed','preview.mkv','21'),(8,'batch','remote_only','demo.srt','22')`, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +80,7 @@ func New(t *testing.T, enabled bool) *Env {
 		t.Fatal(err)
 	}
 	auth := authweb.NewService(d, true)
-	srv := server.New(server.Options{DB: d, Config: config.Config{EnableCloudFileOps: enabled}, Registry: reg, Accounts: mgr, Auth: auth, RiskGuard: guard})
+	srv := server.New(server.Options{DB: d, Config: config.Config{DataDir: config.DefaultDataDir, EnableCloudFileOps: enabled}, Registry: reg, Accounts: mgr, Auth: auth, RiskGuard: guard})
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 	return &Env{ts, auth, svc, mgr, c}

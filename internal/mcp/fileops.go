@@ -22,6 +22,10 @@ func (s *Server) registerFileOpsTools() {
 			Annotations: &ToolAnnotations{ReadOnlyHint: readonly, IdempotentHint: readonly, DestructiveHint: destructive, OpenWorldHint: true},
 		}, func(ctx context.Context, p authweb.Principal, raw json.RawMessage) (any, error) {
 			result, err := call(ctx, p, raw)
+			// 预览、执行、重试和取消都返回计划。仅裁剪传输副本，不改变引擎保存和复核的内容。
+			if plan, ok := result.(*fileops.Plan); ok && err == nil {
+				return planResponse{plan: plan}, nil
+			}
 			var params *paramError
 			if err == nil || errors.As(err, &params) {
 				return result, err
@@ -46,8 +50,8 @@ func (s *Server) registerFileOpsTools() {
 		map[string]any{"required": []string{"plan_id"}, "properties": map[string]any{"account_id": excluded(), "limit": excluded()}},
 		map[string]any{"properties": map[string]any{"plan_id": excluded()}, "not": map[string]any{"required": []string{"limit", "page_size"}}},
 	}
-	register(read, "deck_get_fileops_plan", "传 plan_id 查询计划摘要和分页条目，省略时列出近期计划。", query, false, s.queryPlans)
-	register(write, "deck_preview_cloud_fileops", "仅保存预览，不写云端。显式提供 items 或选择比对条目。核对动作、保留项和计划摘要后再确认。", previewSchema(), false, s.previewPlan)
+	register(read, "deck_get_fileops_plan", "省略 plan_id 时列出近期计划。传 plan_id 时按同一页码读取 items、plan.planned_mkdirs 和 plan.preserved_siblings，按返回的 page_size 逐页读取至 has_more=false。status 仅筛选条目。", query, false, s.queryPlans)
+	register(write, "deck_preview_cloud_fileops", "仅保存预览，不写云端。显式提供 items 或选择比对条目。若 has_more=true，使用 deck_get_fileops_plan 读完后续页，核对动作、拟建目录、保留项和摘要后再确认。", previewSchema(), false, s.previewPlan)
 
 	execute := objectSchema(map[string]any{
 		"plan_id": plan, "plan_digest": nonemptyString("本次预览返回的完整摘要"), "idempotency_key": key,
@@ -73,6 +77,7 @@ func nonemptyString(desc string) map[string]any {
 func cidSchema(desc string) map[string]any {
 	p := propString(desc)
 	p["pattern"] = "^(0|[1-9][0-9]*)$"
+	p["maxLength"] = 20
 	return p
 }
 
@@ -81,20 +86,17 @@ func excluded() map[string]any { return map[string]any{"not": map[string]any{}} 
 func previewSchema() map[string]any {
 	item := objectSchema(map[string]any{
 		"action":            propEnum("单项动作", []string{"mkdir", "rename", "move", "move_and_rename", "recycle"}),
-		"file_id":           cidSchema("源文件 ID，建目录时不传"),
+		"file_id":           map[string]any{"type": "string", "pattern": "^[1-9][0-9]*$", "maxLength": 20, "description": "非零源文件 ID，建目录时不传"},
 		"target_root_cid":   cidSchema("目标根目录"),
 		"target_rel_path":   nonemptyString("相对目标根目录的路径，含最终名称"),
 		"target_parent_cid": cidSchema("已存在的目标父目录"),
 		"target_name":       nonemptyString("目标名称，单纯移动时保留原名"),
 	}, []string{"action"})
-	target := map[string]any{"oneOf": []any{
-		map[string]any{"required": []string{"target_root_cid"}, "properties": map[string]any{"target_parent_cid": excluded()}},
-		map[string]any{"required": []string{"target_parent_cid"}, "properties": map[string]any{"target_rel_path": excluded()}},
-	}}
-	name := map[string]any{"anyOf": []any{
-		map[string]any{"required": []string{"target_name"}},
-		map[string]any{"required": []string{"target_root_cid", "target_rel_path"}},
-	}}
+	// 原地改名可以省略目录，但只要传相对路径就需要根目录。两种目录定位方式始终互斥。
+	item["dependentRequired"] = map[string]any{"target_rel_path": []string{"target_root_cid"}}
+	item["not"] = map[string]any{"required": []string{"target_root_cid", "target_parent_cid"}}
+	target := map[string]any{"anyOf": anyRequired("target_root_cid", "target_parent_cid")}
+	name := map[string]any{"anyOf": anyRequired("target_name", "target_rel_path")}
 	branch := func(action string, conditions ...any) map[string]any {
 		props := map[string]any{"action": map[string]any{"const": action}}
 		b := map[string]any{"properties": props}
@@ -114,7 +116,7 @@ func previewSchema() map[string]any {
 		return b
 	}
 	item["oneOf"] = []any{
-		branch("mkdir", target, name), branch("rename", name, map[string]any{"not": map[string]any{"required": []string{"target_parent_cid"}, "anyOf": anyRequired("target_root_cid", "target_rel_path")}}),
+		branch("mkdir", target, name), branch("rename", name),
 		branch("move", target), branch("move_and_rename", target, name), branch("recycle"),
 	}
 	schema := objectSchema(map[string]any{
@@ -189,18 +191,90 @@ func (s *Server) queryPlans(ctx context.Context, _ authweb.Principal, raw json.R
 		return nil, fileops.ErrorCode("service_unavailable")
 	}
 	if in.ID == nil {
-		return s.deps.FileOps.ListPlans(ctx, f)
+		page, err := s.deps.FileOps.ListPlans(ctx, f)
+		for i := range page.Items {
+			// 列表只展示摘要，避免把每份计划的所有保留文件名带回。
+			page.Items[i].PreservedSiblings = nil
+		}
+		return page, err
 	}
 	plan, err := s.deps.FileOps.GetPlan(ctx, *in.ID)
 	if err != nil {
 		return nil, err
 	}
-	plan.Items = nil
-	page, err := s.deps.FileOps.ListItems(ctx, *in.ID, f)
-	if err != nil {
-		return nil, err
+	// 同一快照内筛选，避免运行中计划的摘要和条目来自不同时刻。
+	return planResponse{plan: plan, filter: f, detail: true}, nil
+}
+
+type planResponse struct {
+	plan   *fileops.Plan
+	filter fileops.ListFilter
+	detail bool
+}
+
+// 长路径在 JSON 文本块中会再次转义。按实际响应帧校验，首页可缩小，后续页不能静默改变偏移。
+func (s *Server) renderPlan(ctx context.Context, id json.RawMessage, view planResponse) *Response {
+	for {
+		page := planPage(*view.plan, view.filter)
+		var payload any = page
+		if view.detail {
+			items := page.Items
+			page.Items = nil
+			payload = map[string]any{"plan": page.Plan, "items": items, "total": page.Total, "page": page.Page, "page_size": page.PageSize, "has_more": page.HasMore}
+		}
+		resp := textResponse(id, s.scrubPayload(ctx, payload))
+		if len(mustMarshalJSON(resp)) < maxStdioFrameBytes {
+			return resp
+		}
+		if page.Page != 1 || page.PageSize == 1 {
+			return newErrorResponse(id, ErrCodeInvalidParams, "plan page too large: restart at page 1 with a smaller page_size", nil)
+		}
+		view.filter.PageSize = page.PageSize / 2
 	}
-	return map[string]any{"plan": plan, "items": page.Items, "total": page.Total, "page": page.Page, "page_size": page.PageSize}, nil
+}
+
+type planResult struct {
+	fileops.Plan
+	Total    int  `json:"total"`
+	Page     int  `json:"page"`
+	PageSize int  `json:"page_size"`
+	HasMore  bool `json:"has_more"`
+}
+
+// 三组明细独立按相同页码切片。一项可能展开许多层目录，一个父目录也可能保留大量文件。
+func planPage(plan fileops.Plan, f fileops.ListFilter) planResult {
+	size := min(f.PageSize, 200)
+	if size == 0 {
+		size = 50
+	}
+	page := max(1, f.Page)
+	start := (page - 1) * size
+	end := start + size
+	items := plan.Items
+	if f.Status != "" {
+		items = []fileops.Item{}
+		for _, item := range plan.Items {
+			if item.Status == f.Status {
+				items = append(items, item)
+			}
+		}
+	}
+	dirs := plan.PlannedMkdirs
+	plan.Items = items[min(start, len(items)):min(end, len(items))]
+	plan.PlannedMkdirs = dirs[min(start, len(dirs)):min(end, len(dirs))]
+	// 按名称分页，跨页时保留父目录完整计数。没有保留项的父目录也展示一次。
+	groups := plan.PreservedSiblings
+	plan.PreservedSiblings = []fileops.PreservedSiblings{}
+	offset := 0
+	for _, group := range groups {
+		next := offset + max(1, len(group.Names))
+		if next > start && offset < end {
+			group.Names = group.Names[max(0, start-offset):min(end-offset, len(group.Names))]
+			plan.PreservedSiblings = append(plan.PreservedSiblings, group)
+		}
+		offset = next
+	}
+	return planResult{Plan: plan, Total: len(items), Page: page, PageSize: size, HasMore: end < max(len(items), len(dirs), offset)}
 }
 
 func (s *Server) previewPlan(ctx context.Context, p authweb.Principal, raw json.RawMessage) (any, error) {

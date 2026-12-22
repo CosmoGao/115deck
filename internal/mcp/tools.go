@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/CosmoGao/115deck/internal/accounts"
 	"github.com/CosmoGao/115deck/internal/authweb"
@@ -1362,9 +1366,14 @@ func (s *Server) sanitizeNamingRun(ctx context.Context, r naming.AuditRun) map[s
 	}
 }
 
-func (s *Server) collectSensitiveLiterals(ctx context.Context) []string {
+type sensitiveLiterals struct {
+	all    []string
+	appIDs []string
+}
+
+func (s *Server) collectSensitiveLiterals(ctx context.Context) sensitiveLiterals {
 	seen := make(map[string]struct{})
-	var out []string
+	var out sensitiveLiterals
 	add := func(raw string, isPath bool) {
 		trimmed := strings.TrimSpace(raw)
 		if len(trimmed) < 2 {
@@ -1378,11 +1387,13 @@ func (s *Server) collectSensitiveLiterals(ctx context.Context) []string {
 			if slash := filepath.ToSlash(trimmed); slash != "" && slash != "." && slash != "/" {
 				candidates = append(candidates, slash)
 			}
+		} else {
+			out.appIDs = append(out.appIDs, trimmed)
 		}
 		for _, c := range candidates {
 			if _, ok := seen[c]; !ok {
 				seen[c] = struct{}{}
-				out = append(out, c)
+				out.all = append(out.all, c)
 			}
 		}
 	}
@@ -1429,33 +1440,55 @@ func (s *Server) scrubPayload(ctx context.Context, payload any) []byte {
 	if err := dec.Decode(&data); err != nil {
 		return mustMarshalJSON(nil)
 	}
-	var scrub func(any) any
-	scrub = func(v any) any {
+	var scrub func(string, any) any
+	scrub = func(field string, v any) any {
 		switch x := v.(type) {
 		case string:
+			// 云端相对路径中可能恰好含有本机目录字面量。仍需隐藏凭据、AppID 和异常绝对路径。
+			switch field {
+			case "plan_id", "item_id":
+				// 本地标识和摘要中偶然出现的数字串不能替换，否则计划无法查询或确认。
+				if len(x) == 36 && uuid.Validate(x) == nil {
+					return redact.Text(x)
+				}
+			case "plan_digest":
+				if len(x) == 64 {
+					if _, err := hex.DecodeString(x); err == nil {
+						return redact.Text(x)
+					}
+				}
+			case "target_rel_path", "rel_dir", "before_path_display":
+				if fs.ValidPath(x) && !strings.Contains(x, "\\") && strings.TrimSpace(x) == x {
+					return redact.SanitizeHostPaths(x, s.literals(ctx).appIDs...)
+				}
+			}
 			return s.scrubText(ctx, x)
 		case []any:
 			for j, value := range x {
-				x[j] = scrub(value)
+				x[j] = scrub(field, value)
 			}
 		case map[string]any:
 			for k, value := range x {
-				x[k] = scrub(value)
+				x[k] = scrub(k, value)
 			}
 		}
 		return v
 	}
-	return mustMarshalJSON(scrub(data))
+	return mustMarshalJSON(scrub("", data))
+}
+
+func (s *Server) literals(ctx context.Context) sensitiveLiterals {
+	if cached, ok := ctx.Value(scrubLiteralsKey{}).(func() sensitiveLiterals); ok {
+		return cached()
+	}
+	return s.collectSensitiveLiterals(ctx)
 }
 
 func (s *Server) scrubText(ctx context.Context, raw string) string {
 	if strings.TrimSpace(raw) == "" {
 		return ""
 	}
-	if literals, ok := ctx.Value(scrubLiteralsKey{}).(func() []string); ok {
-		return redact.SanitizeHostPaths(raw, literals()...)
-	}
-	return redact.SanitizeHostPaths(raw, s.collectSensitiveLiterals(ctx)...)
+	return redact.SanitizeHostPaths(raw, s.literals(ctx).all...)
 }
 
 func (s *Server) classifyToolError(ctx context.Context, err error) (string, string) {

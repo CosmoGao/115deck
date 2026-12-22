@@ -385,7 +385,9 @@
 
 ### 预览与复核
 
-显式模式只处理 `items` 中选中的文件。`mkdir` 不传 `file_id`，`rename` 指定新名称，`move` 保持原名，`move_and_rename` 同时指定目标和新名称，`recycle` 只接受源文件 ID。目标可用 `target_parent_cid` 和名称表示，也可使用 `target_root_cid` 与包含最终名称的 `target_rel_path`。
+显式模式只处理 `items` 中选中的文件。`mkdir` 不传 `file_id`，其余动作需要非零、无前导零的十进制源文件 ID。`rename` 可在原目录只传新名称，`move` 保持原名，`move_and_rename` 同时指定目标和新名称，`recycle` 只接受源文件 ID。
+
+目标父目录 `target_parent_cid` 与根目录 `target_root_cid` 互斥。只要指定 `target_rel_path`，就必须传 `target_root_cid`，即使同时提供了 `target_name`。相对路径包含最终名称，若另传名称则必须与末段一致。
 
 ```json
 {
@@ -469,7 +471,7 @@ OpenAPI 使用开放平台的详情、单文件更新、移动和回收站接口
 | `deck_create_download_task` | `operate` | 创建补全下载任务（`file` / `dir` / `compare_remote_only`，严格受 `/downloads` `PathGuard` 约束） |
 | `deck_submit_offline_task` | `operate` | 批量提交离线下载链接（仅新增，严禁云端删改） |
 | `deck_inspect_remote_file` | `read` | 必传 `account_id`、`file_id`，返回实时核对详情 |
-| `deck_get_fileops_plan` | `read` | 省略 `plan_id` 时列出近期计划，支持 `account_id`、`limit`。传入时返回 `{plan,items,total,page,page_size}`，`plan` 不重复包含条目。两种模式均可按 `status`、`page`、`page_size` 筛选分页 |
+| `deck_get_fileops_plan` | `read` | 省略 `plan_id` 时列出近期计划摘要，支持 `account_id`、`limit`。传入时返回 `{plan,items,total,page,page_size,has_more}`，`plan` 不重复包含条目。两种模式均可按 `status`、`page`、`page_size` 筛选分页 |
 | `deck_preview_cloud_fileops` | 按动作 | 参数与 `POST /plans` 一致，预览不写云端 |
 | `deck_execute_cloud_fileops` | 按动作 | 必传 `plan_id`、`plan_digest`、`idempotency_key`。涉及回收时还须传 `confirm_recycle=true` 和 `expected_recycle_count` |
 | `deck_retry_cloud_fileops_failed` | 按动作 | 必传 `plan_id`，可传 `idempotency_key` |
@@ -479,6 +481,14 @@ OpenAPI 使用开放平台的详情、单文件更新、移动和回收站接口
 `tools/list` 对 `read` 仅显示 13 个工具，`operate` 增加 6 个。开启部署开关后，任一云端权限增加预览、执行、重试和取消，`cloud_recycle` 另增加还原。管理员会话在开启时可见全部 24 个工具。没有修改授权策略、管理密钥和凭据、永久删除或清空回收站的工具。
 
 `tools/call` 每次重新检查权限及开关。权限不足返回 `-32003 insufficient_scope`，具备权限但部署未启用返回 `-32003 fileops_disabled`。业务失败返回 `result.isError=true`，`content[0].text` 为含 `error.code` 的 JSON。所有工具结果都经过脱敏。
+
+### MCP 计划分页核对
+
+HTTP 和 stdio 使用相同分页规则。预览、执行、重试和取消都在顶层返回 `plan_id`、`plan_digest`、整份计划的计数和明细首页。预览后按以下步骤核对。
+
+1. 检查 `items`、`planned_mkdirs` 和 `preserved_siblings`。三组明细分别按同一页码和每页条数切片。保留项按名称分页，跨页的同一父目录保留原始 `count`，空组占一条。
+2. 如果 `has_more=true`，向 `deck_get_fileops_plan` 传入 `plan_id`、下一页 `page` 和首页返回的 `page_size`。核对 `plan.plan_digest`，读取顶层 `items` 和 `plan` 内的目录、保留项。即使条目已经读完，仍要继续到 `has_more=false`。详情的 `status` 和 `total` 仅针对条目，确认前应无筛选地核对全部明细。
+3. 每页默认 50 条，最多 200 条。为适配 4 MiB 帧上限，转义后过大的首页会自动缩小。若后续页超限，服务返回 `-32602`，请减小 `page_size` 并从第 1 页重新查询同一计划。
 
 ### CLI 与 stdio
 
