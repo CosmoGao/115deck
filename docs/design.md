@@ -1,10 +1,12 @@
 # 115Deck 技术架构设计方案
 
-> **115Deck v0.3.0 架构基线**（`Apache-2.0`）涵盖 `v0.1` MVP、`v0.2` 盘库治理与 `v0.3` 双向与开放。历次变更见[发布说明](../CHANGELOG.md)。
+> **115Deck v0.4.0 架构基线**（`Apache-2.0`）在 `v0.1` MVP、`v0.2` 盘库治理与 `v0.3` 双向与开放的基础上增加受控云端整理。历次变更见[发布说明](../CHANGELOG.md)。
 
 v0.2 索引包括[盘库治理架构](design-v0.2.md)和[目录树快照协议核验](protocol-spike-v0.2.md)。
 
-v0.3 索引包括[架构与数据模型](design-v0.3.md)、[双模协议与 MCP 核验](protocol-spike-v0.3.md)、[REST / SSE / MCP 契约](api.md)和 [OpenAPI 3.1](openapi.yaml)。
+v0.3 索引包括[架构与数据模型](design-v0.3.md)和[双模协议与 MCP 核验](protocol-spike-v0.3.md)。
+
+v0.4 索引包括[云端文件管理架构](design-v0.4.md)、[双通道模拟核验](protocol-spike-v0.4.md)、[REST / SSE / MCP 契约](api.md)和 [OpenAPI 3.1](openapi.yaml)。
 
 ## 摘要与已确认架构决策（D1–D5）
 
@@ -56,7 +58,7 @@ v0.3 索引包括[架构与数据模型](design-v0.3.md)、[双模协议与 MCP 
 
 ## 三、系统总体分层架构与扩展点设计
 
-系统采用 **六层清晰解耦 + 编译期强类型模块化扩展（`DeckModule`）** 架构，保证单容器轻量交付的同时平滑承接 `v0.2` / `v0.3` 全部增值能力。
+系统分为六层，通过编译期强类型接口 `DeckModule` 扩展功能，所有模块随同一个容器交付。
 
 ```mermaid
 flowchart TB
@@ -74,6 +76,7 @@ flowchart TB
         M3["M3 云端 SHA-1 查重与空间巡检 (v0.2)"]
         M4["M4 校验补全下载 (v0.3)"]
         M5["M5 离线下载与转存编排 (v0.3)"]
+        FileOps["受控云端整理 (v0.4 默认关闭)"]
     end
 
     subgraph L3["3. 核心编排与风控引擎 (Core Engine)"]
@@ -126,8 +129,8 @@ flowchart TB
 ### 增值模块扩展点（`DeckModule` 契约）
 
 系统不引入高运维复杂度的动态 `.so` 或外部进程插件，而是在 Go 内部采用 **强类型模块注册契约**（`internal/module`）：
-- 每个功能域独立成包（已落地 `internal/modules/sync`、`notify`、`insights`、`download`、`offline`），实现统一接口：
-  - `Meta() ModuleMeta`：声明模块 ID、名称、版本、启用状态，以及所需/提供的能力集（如 `upload`、`notify`、`insights`、`export_dir`，以及 `v0.3` 提供的 `download_url`、`offline_task`）。
+- `internal/modules/` 下的 `sync`、`notify`、`insights`、`download`、`offline` 和 `fileops` 实现统一接口。
+  - `Meta() ModuleMeta` 声明模块 ID、名称、版本、启用状态，以及所需和提供的能力集。云端整理的 `cloud_fileops` 能力与部署开关 `fileops_enabled` 分开返回。
   - `RegisterRoutes(r chi.Router)`：挂载独立命名空间 `/api/v1/modules/<id>/*`。
 - 前端按后端 `GET /api/v1/capabilities` 返回的已启用模块与能力清单动态渲染导航与功能入口，不出现空壳或死菜单。
 
@@ -381,6 +384,10 @@ erDiagram
 
 `003_v03_tasks.sql` 在 `api_keys` 上增补索引，新建 `download_tasks`、`download_items`、`offline_tasks`。从 schema 1 或 2 启动时依次运行缺失迁移。回退时恢复原镜像、原主密钥与停服冷备份，详见[升级与回退指南](../README.zh-CN.md)。
 
+### v0.4 数据库扩展
+
+`004_v04_fileops.sql` 新增账号策略、密钥授权、计划、拟建目录和计划明细五张表及对应索引。即使云端整理关闭，首次升级也会迁移至 schema 4。既有密钥不获得新增权限。升级前须[停服冷备整个数据卷](../README.zh-CN.md#升级)。
+
 ### 4.5 WebUI 信息架构与 Frontend Standard 对齐
 
 严格遵循仓内固定副本 `docs/frontend-standard/`（`Frontend Standard v1.0.0`）：
@@ -412,13 +419,14 @@ erDiagram
 
 ## 五、版本路线图与实施规划
 
-### 5.1 三期版本切分
+### 5.1 各版本交付范围
 
 | 版本 | 核心主题 | 交付范围 | 明确边界 |
 | --- | --- | --- | --- |
 | **v0.1（MVP）** | 稳固底座 + 低风控同步闭环 | Go+SQLite+React 单容器底座；双模认证守护；原生 SHA-1 秒传 + OSS v2 分片续传；单向只读同步、冲突记录与命名预检；飞书/Webhook 告警；合规 WebUI（**已落地发布 `v0.1.0`**） | 不做离线全量比对与查重；不做下载与离线任务；不做云端删改覆盖；不做 CLI/MCP；不做 WebDAV/FUSE |
 | **v0.2（盘库治理）** | 零流量元数据审计与空间洞察 | `002_insights.sql` 无损前向迁移、`remote_tree_cache` 断点续扫快照、本地 vs 云端五分类离线比对与脱敏 JSON/CSV 导出、5 大类命名深度体检与默认 `--dry-run` POSIX 修复脚本、云端 SHA-1 查重与目录/类别/冷热洞察、Cron 定时巡检与脱敏通知、`Insights` WebUI 全功能页面（**已发布 `v0.2.0`，详见 [`docs/design-v0.2.md`](design-v0.2.md) 与 [`docs/protocol-spike-v0.2.md`](protocol-spike-v0.2.md)**） | 坚持云端只读审计与源盘 `:ro` 零写入，绝不删除/移动/覆盖云端文件；不进入 v0.3 范围 |
 | **v0.3（双向与开放）** | 校验补全下载、离线编排与自动化 | `v0.3.0` 提供 SHA-1 校验断点下载（独立 `/downloads` 卷）、离线下载编排、同二进制 CLI / 分级 API Key / MCP Server、Tasks 及设置页面 | 不做公网 SaaS 多租户运营 |
+| **v0.4（云端整理）** | 按计划管理选定文件 | 在 `/settings?tab=fileops` 配置账号策略，在 `/tasks?tab=fileops` 预览、确认和查看结果。REST、CLI 和 MCP 共用相同授权规则 | 默认关闭，回收单独授权并确认数量，还原仅限可核验的单项，禁止永久删除与清空回收站 |
 
 ### 5.2 MVP（v0.1）分阶段实施路径
 

@@ -4,7 +4,7 @@
 
 This document lists all direct and transitive third-party dependencies resolved from `go.mod` (full `go list -m all` module graph) and `web/package-lock.json` for **115Deck**, together with their verified SPDX license identifiers.
 
-The unreleased file management changes add no dependencies. The files `go.mod`, `go.sum`, `web/package.json` and `web/package-lock.json` are unchanged from v0.3.0. The new upgrade fixture and simulated OpenAPI and Cookie services use existing modules and standard libraries. Test binaries, temporary certificates and private keys are excluded from the runtime image.
+115Deck v0.4.0 adds no dependencies. The files `go.mod`, `go.sum`, `web/package.json` and `web/package-lock.json` are unchanged from v0.3.0. The upgrade fixture and simulated OpenAPI and Cookie services use existing modules and standard libraries. Test binaries, temporary certificates and private keys are excluded from the runtime image.
 
 ## License Compliance Summary (D1 Permissive Policy)
 

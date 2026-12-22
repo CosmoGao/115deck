@@ -6,17 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-22
+
+**115Deck v0.4.0** adds opt-in cloud file management. Sync remains append-only and Insights stays read-only.
+
+### Upgrading from v0.3
+
+- **Stop 115Deck and make a cold backup of the entire `/data` volume** before starting v0.4.0. Include hidden files and any SQLite WAL/SHM files. Verify the backup and securely save the original Compose configuration, image digest and any external `DECK_MASTER_KEY`. Startup runs `004_v04_fileops.sql` to migrate schema 3 to 4 even when file management is off.
+- To roll back, stop 115Deck and restore the previous image, configuration, matching master key and complete cold backup together. Never open schema 4 with the old binary. Restoring local data cannot undo cloud operations.
+- `DECK_ENABLE_CLOUD_FILEOPS` defaults to `false`. An administrator must also enable each account, restrict root folder IDs (CIDs), actions and batch size, and opt in to recycling separately. Existing `read` and `operate` keys gain no cloud write access.
+
 ### Added
 
-- Added opt-in cloud file management in the WebUI, REST API, CLI and both MCP transports. Inspect files, preview selected comparison rows or explicit actions, review planned folders and preserved siblings, then confirm one plan to create folders, rename or move files.
-- Added separate `cloud_organize` and `cloud_recycle` grants bound to an account and folders. Recycling requires a readable, unlocked bin and explicit count confirmation. A verified receipt supports single-item restoration. Permanent deletion and emptying the bin are unavailable.
-- Added live pre-write checks, channel locking, idempotent confirmation, per-step retries, progress events, redacted notifications and aggregate diagnostics.
-- Added non-root container tests for upgrades from schema 3 and simulated OpenAPI and Cookie operations, including partial failures and rate limits. Live cloud accounts remain untested.
-
-### Upgrade
-
-- Stop the service and back up all of `/data`, the matching master key, image digest and Compose configuration before startup. Forward migration `004_v04_fileops.sql` adds the schema 4 tables. Roll back with the matching backup and old image together. Restoring the database cannot undo cloud operations.
-- `DECK_ENABLE_CLOUD_FILEOPS` defaults to `false`. Existing `read` and `operate` keys gain no cloud write access. Sync remains append-only and Insights stays read-only. No Go or npm dependencies were added.
+- Inspect files and preview selected comparison rows or explicit actions in the WebUI, REST API, CLI and both MCP transports. Preview makes no cloud changes. Review planned folders, conflicts and preserved siblings, then confirm the plan to create folders, rename or move files.
+- Separate `cloud_organize` and `cloud_recycle` grants bind each cloud key to one account and authorized folders. Both the account policy and the key must cover the source and destination.
+- Recycling requires a readable, unlocked bin and separate confirmation of the exact item count. Restore one item at a time from its local plan record after verifying the receipt, original folder access and absence of name conflicts. Permanent deletion and emptying the bin are unavailable.
+- Each plan keeps its preview channel and supports idempotent confirmation, live pre-write checks, per-step retries, progress events, redacted notifications and aggregate diagnostics.
+- Non-root container tests cover schema 3 upgrades and simulated OpenAPI and Cookie operations, including partial failures and rate limits. **Live 115 accounts remain untested.** No Go or npm dependencies were added.
 
 ## [0.3.0] - 2026-12-18
 
@@ -130,7 +136,8 @@ Initial **v0.1 MVP** release of **115Deck**, a self-hosted, single-container (`A
 - Bilingual documentation (`README.md` and `README.zh-CN.md`), architecture design (`docs/design.md`), API contract (`docs/api.md`), protocol spike report (`docs/protocol-spike.md`), and complete third-party dependency license inventory (`THIRD_PARTY_NOTICES.md`).
 - Hardened CI & local verification scripts: `scripts/check-licenses.sh` (D1 permissive license whitelist + `node_modules` `LICENSE` text inspection + `THIRD_PARTY_NOTICES.md` sync check), `scripts/check-hygiene.sh` (public repository hygiene & secret scan), and `scripts/smoke-e2e.sh` (end-to-end cold-start smoke test used in GitHub Actions multi-arch Docker CI).
 
-[Unreleased]: https://github.com/CosmoGao/115deck/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/CosmoGao/115deck/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/CosmoGao/115deck/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/CosmoGao/115deck/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/CosmoGao/115deck/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/CosmoGao/115deck/releases/tag/v0.1.0
