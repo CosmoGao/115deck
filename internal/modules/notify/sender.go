@@ -38,6 +38,10 @@ func GenerateWebhookSign(secret string, timestamp int64, body []byte) string {
 
 // SanitizeAlert 对告警标题、正文与明细字段执行严格脱敏，确保绝不泄露凭据、AppID 或宿主机路径。
 func SanitizeAlert(in Alert) Alert {
+	// 即使直接调用发送器，也只允许固定标题和计数字段。
+	if strings.TrimSpace(in.EventType) == EventFileOps {
+		return fileOpsSummary(in.fileOpsEvent, in.Details, in.OccurredAt.UTC())
+	}
 	out := Alert{
 		EventType:  strings.TrimSpace(in.EventType),
 		Severity:   strings.TrimSpace(in.Severity),
@@ -82,7 +86,10 @@ func isSensitiveDetailKey(lk string) bool {
 		"local_root", "source_path", "host_path", "download_dir", "dest_subdir",
 		"webhook_url", "download_url", "source_url", "authorization",
 		"file_name", "filename", "rel_path", "file_path", "remote_path", "local_path",
-		"part_rel_path", "final_rel_path", "remote_name":
+		"part_rel_path", "final_rel_path", "remote_name",
+		"plan_digest", "idempotency_key", "execute_idempotency_key", "preview_idempotency_key",
+		"pick_code", "recycle_item_id", "before_name", "target_name", "actual_name", "dir_name",
+		"before_path_display", "target_rel_path", "preserved_siblings", "recovery_hint":
 		return true
 	default:
 		return strings.Contains(lk, "secret") || strings.Contains(lk, "token") || strings.Contains(lk, "cookie") || strings.Contains(lk, "password") || strings.Contains(lk, "api_key")

@@ -425,6 +425,11 @@ func (s *Service) eventToAlert(ev events.Event) (Alert, bool) {
 	case BusEventDownloadTaskCompleted, BusEventDownloadTaskFailed:
 		return buildDownloadTaskAlert(ev.Type, ev.Payload, ts), true
 
+	case BusEventFileOpsPlanCompleted, BusEventFileOpsPlanFailed, BusEventFileOpsItemReverted:
+		var payload map[string]any
+		_ = remarshal(ev.Payload, &payload)
+		return fileOpsSummary(ev.Type, payload, ts), true
+
 	case BusEventOfflineTaskCompleted, BusEventOfflineTaskFailed:
 		return buildOfflineTaskAlert(ev.Type, ev.Payload, ts), true
 
@@ -979,4 +984,23 @@ func parseTS(raw string) time.Time {
 		return t.UTC()
 	}
 	return time.Time{}
+}
+
+// fileOpsSummary 仅拷贝计数，不转发事件中的标识、自由文本、嵌套对象或路径。
+func fileOpsSummary(event string, m map[string]any, ts time.Time) Alert {
+	title, severity := "云端文件管理摘要", "info"
+	switch event {
+	case BusEventFileOpsPlanCompleted:
+		title = "云端文件管理计划已完成"
+	case BusEventFileOpsPlanFailed:
+		title, severity = "云端文件管理计划失败", "error"
+	case BusEventFileOpsItemReverted:
+		title = "云端回收项已还原"
+	}
+	counts := map[string]any{}
+	for _, key := range []string{"total_items", "planned_mkdir_count", "succeeded_count", "skipped_count", "failed_count", "needs_manual_count", "reverted_count"} {
+		counts[key] = max(int64FromMap(m, key), 0)
+	}
+	msg := fmt.Sprintf("共 %d 项，成功 %d，跳过 %d，失败 %d，需人工处理 %d，已还原 %d。", counts["total_items"], counts["succeeded_count"], counts["skipped_count"], counts["failed_count"], counts["needs_manual_count"], counts["reverted_count"])
+	return Alert{EventType: EventFileOps, fileOpsEvent: event, Title: title, Severity: severity, Message: msg, Details: counts, OccurredAt: ts}
 }

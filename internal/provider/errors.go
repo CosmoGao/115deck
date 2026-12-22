@@ -3,10 +3,15 @@ package provider
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
 var (
+	// ErrRecycleWarning 表示上游警告或拒绝回收，不允许绕过警告重试。
+	ErrRecycleWarning      = errors.New("115 recycle request rejected or requires confirmation")
+	ErrInvalidFileID       = errors.New("115 invalid file or directory ID")
+	ErrInvalidFileResponse = errors.New("115 incomplete or inconsistent file operation response")
 	// ErrAuthExpired 表示访问令牌或 Cookie 凭据已失效，需要重新授权。
 	ErrAuthExpired = errors.New("115 authentication expired")
 	// ErrRateLimited 表示触发 HTTP 405/429 或业务频率限制。
@@ -108,4 +113,37 @@ func IsRiskTrigger(err error) bool {
 // IsUnsupportedCapability 判断错误是否属于通道或路由策略不支持的能力。
 func IsUnsupportedCapability(err error) bool {
 	return errors.Is(err, ErrUnsupportedCapability)
+}
+
+// SafeFileOpError 保留分类、状态码和退避时间，避免透传上游回显的文件名、请求地址或认证信息。
+func SafeFileOpError(err error, ch ChannelType, op string) error {
+	if err == nil {
+		return nil
+	}
+	var api *APIError
+	if errors.As(err, &api) {
+		sentinel := api.Sentinel
+		switch {
+		case api.HTTPStatus == 405 || api.HTTPStatus == 429:
+			sentinel = ErrRateLimited
+		case api.HTTPStatus == 911 || api.Code == 911:
+			sentinel = ErrCaptchaRequired
+		case api.Code == 405 || api.Code == 429 || api.Code == 700001:
+			sentinel = ErrRateLimited
+		case IsRiskTrigger(err), IsAuthExpired(err):
+			// 风控和认证分类优先于文本匹配。
+		case api.HTTPStatus == 404 || api.Code == 430004 || api.Code == 20018 || strings.Contains(api.Message, "不存在") || strings.Contains(strings.ToLower(api.Message), "not found"):
+			sentinel = ErrNotFound
+		case op == "recycle" && ch == ChannelCookie && sentinel == nil && api.HTTPStatus == 200:
+			sentinel = ErrRecycleWarning
+		}
+		safe := &APIError{Channel: ch, Operation: op, HTTPStatus: api.HTTPStatus, Code: api.Code, Sentinel: sentinel, RetryAfter: api.RetryAfter}
+		// 非业务错误保留取消、熔断等错误链，错误摘要始终使用固定文案。
+		if sentinel == nil && api.Cause != nil {
+			safe.Message = "file operation request failed"
+			safe.Cause = api.Cause
+		}
+		return safe
+	}
+	return &APIError{Channel: ch, Operation: op, Message: "file operation request failed", Cause: err}
 }

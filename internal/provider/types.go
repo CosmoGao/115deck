@@ -63,6 +63,12 @@ type Capabilities struct {
 	ExportDir       bool        `json:"export_dir"`
 	DownloadURL     bool        `json:"download_url"`
 	OfflineTask     bool        `json:"offline_task"`
+	FileInfo        bool        `json:"file_info"`
+	Rename          bool        `json:"rename"`
+	Move            bool        `json:"move"`
+	Recycle         bool        `json:"recycle"`
+	RecycleList     bool        `json:"recycle_list"`
+	RecycleRevert   bool        `json:"recycle_revert"`
 }
 
 // UserInfo 表示 115 账号基础信息与空间配额。
@@ -360,4 +366,71 @@ type OfflineQuotaInfo struct {
 	Used        int         `json:"used"`
 	Remain      int         `json:"remain"`
 	ChannelUsed ChannelType `json:"channel_used,omitempty"`
+}
+
+// PathAncestor 表示从云端根目录到直接父目录的一层，不含当前对象。
+type PathAncestor struct {
+	CID  string `json:"cid"`
+	Name string `json:"name"`
+}
+
+// FileInfo 是实时详情。祖先链缺失时仅供展示，禁止据此授权写入。
+type FileInfo struct {
+	FileID            string         `json:"file_id"`
+	ParentCID         string         `json:"parent_cid"`
+	Ancestors         []PathAncestor `json:"ancestors"`
+	Name              string         `json:"name"`
+	IsDir             bool           `json:"is_dir"`
+	Size              int64          `json:"size"`
+	SHA1              string         `json:"sha1"`
+	ChecksumAvailable bool           `json:"checksum_available"`
+	PickCode          string         `json:"pick_code"`
+	UpdatedAt         time.Time      `json:"updated_at"`
+	ChannelUsed       ChannelType    `json:"channel_used"`
+}
+
+type RenameResult struct {
+	FileID      string      `json:"file_id"`
+	Name        string      `json:"name"`
+	ChannelUsed ChannelType `json:"channel_used"`
+}
+
+type MoveResult struct {
+	FileID      string      `json:"file_id"`
+	ParentCID   string      `json:"parent_cid"`
+	ChannelUsed ChannelType `json:"channel_used"`
+}
+
+// RecycleResult 中的回收项 ID 可为空，须通过回收站列表核对，不可用源文件 ID 代替。
+type RecycleResult struct {
+	FileID        string      `json:"file_id"`
+	ParentCID     string      `json:"parent_cid"`
+	RecycleItemID string      `json:"recycle_item_id"`
+	ChannelUsed   ChannelType `json:"channel_used"`
+}
+
+type RecycleBinEntry struct {
+	ID         string    `json:"id"`
+	CID        string    `json:"cid"`
+	ParentName string    `json:"parent_name"`
+	Name       string    `json:"file_name"`
+	Size       int64     `json:"file_size"`
+	SHA1       string    `json:"sha1"`
+	PickCode   string    `json:"pick_code"`
+	DeletedAt  time.Time `json:"deleted_at"`
+}
+
+type RecycleBinListing struct {
+	PasswordLocked bool              `json:"password_locked"`
+	Entries        []RecycleBinEntry `json:"entries"`
+	Total          int64             `json:"total"`
+	Offset         int64             `json:"offset"`
+	Limit          int64             `json:"limit"`
+	HasMore        bool              `json:"has_more"`
+	ChannelUsed    ChannelType       `json:"channel_used"`
+}
+
+type RevertRecycleResult struct {
+	RecycleItemID string      `json:"recycle_item_id"`
+	ChannelUsed   ChannelType `json:"channel_used"`
 }

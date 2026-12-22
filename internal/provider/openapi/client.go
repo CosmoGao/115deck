@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/CosmoGao/115deck/internal/provider"
+	"github.com/CosmoGao/115deck/internal/provider/internal/fileopshttp"
 )
 
 const (
@@ -118,6 +119,12 @@ func (c *Client) Capabilities() provider.Capabilities {
 		ExportDir:       false,
 		DownloadURL:     true,
 		OfflineTask:     true,
+		FileInfo:        true,
+		Rename:          true,
+		Move:            true,
+		Recycle:         true,
+		RecycleList:     true,
+		RecycleRevert:   true,
 	}
 }
 
@@ -607,6 +614,11 @@ func (c *Client) doAuthenticated(ctx context.Context, op, method, endpoint strin
 	}
 
 	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			if err := fileopshttp.WaitExtra(ctx); err != nil {
+				return err
+			}
+		}
 		bodyBytes, httpStatus, retryAfter, reqErr := c.execHTTP(ctx, op, method, endpoint, query, form, token)
 		if reqErr != nil {
 			return reqErr
@@ -636,7 +648,7 @@ func (c *Client) doAuthenticated(ctx context.Context, op, method, endpoint strin
 
 		var env struct {
 			State   flexBool        `json:"state"`
-			Code    int64           `json:"code"`
+			Code    flexInt64       `json:"code"`
 			Message string          `json:"message"`
 			Data    json.RawMessage `json:"data"`
 		}
@@ -651,8 +663,15 @@ func (c *Client) doAuthenticated(ctx context.Context, op, method, endpoint strin
 			}
 		}
 
+		// 文件管理复用的建目录、列目录也必须在解码成功载荷前拒绝风控码。
+		if env.Code == 405 || env.Code == 429 || env.Code == 911 || env.Code == 700001 {
+			return mapBusinessError(op, httpStatus, int64(env.Code), "")
+		}
+		if env.State.val && env.Code != 0 && (op == "mkdir" || op == "listDir") {
+			return mapBusinessError(op, httpStatus, int64(env.Code), env.Message)
+		}
 		if !env.State.val {
-			if isTokenExpiredCode(env.Code) && attempt == 0 {
+			if isTokenExpiredCode(int64(env.Code)) && attempt == 0 {
 				nextToken, nextVer, refErr := c.tokenSource.RefreshAccessToken(ctx, version)
 				if refErr != nil {
 					return refErr
@@ -660,7 +679,7 @@ func (c *Client) doAuthenticated(ctx context.Context, op, method, endpoint strin
 				token, version = nextToken, nextVer
 				continue
 			}
-			return mapBusinessError(op, httpStatus, env.Code, env.Message)
+			return mapBusinessError(op, httpStatus, int64(env.Code), env.Message)
 		}
 
 		if dst != nil {
@@ -711,7 +730,11 @@ func (c *Client) execHTTP(ctx context.Context, op, method, endpoint string, quer
 		req.Header.Set("Authorization", "Bearer "+bearerToken)
 	}
 
-	resp, err := c.httpClient.Do(req)
+	client, err := fileopshttp.ClientForSend(ctx, c.httpClient)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		// 仅当调用方自身 ctx 取消/到期时原样返回；http.Client.Timeout 超时（ctx.Err() == nil）应映射为 ErrOpenAPIUnavailable。
 		if ctx.Err() != nil {
@@ -727,6 +750,11 @@ func (c *Client) execHTTP(ctx context.Context, op, method, endpoint string, quer
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	// 先处理响应头中的限流信号，避免截断或阻塞的响应体掩盖账号风控。
+	if resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusTooManyRequests {
+		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+		return nil, resp.StatusCode, retryAfter, mapHTTPStatusError(op, resp.StatusCode, retryAfter)
+	}
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
 	if readErr != nil {
 		if ctx.Err() != nil {

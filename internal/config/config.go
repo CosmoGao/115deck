@@ -20,15 +20,16 @@ const (
 
 // Config 保存 115Deck 服务端运行时配置。
 type Config struct {
-	DataDir           string
-	DownloadDir       string
-	ListenAddr        string
-	MasterKey         string
-	AllowInsecureHTTP bool
-	AdminUser         string
-	AdminPassword     string
-	ShutdownTimeout   time.Duration
-	LogLevel          string
+	DataDir            string
+	DownloadDir        string
+	ListenAddr         string
+	MasterKey          string
+	AllowInsecureHTTP  bool
+	EnableCloudFileOps bool
+	AdminUser          string
+	AdminPassword      string
+	ShutdownTimeout    time.Duration
+	LogLevel           string
 }
 
 // LoadFromEnv 从环境变量加载并校验配置。
@@ -64,6 +65,13 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 			return Config{}, fmt.Errorf("invalid DECK_ALLOW_INSECURE_HTTP %q: %w", v, err)
 		}
 		cfg.AllowInsecureHTTP = parsed
+	}
+	if v, ok := lookup("DECK_ENABLE_CLOUD_FILEOPS"); ok && strings.TrimSpace(v) != "" {
+		parsed, err := parseBool(strings.TrimSpace(v))
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid DECK_ENABLE_CLOUD_FILEOPS: %w", err)
+		}
+		cfg.EnableCloudFileOps = parsed
 	}
 	if v, ok := lookup("DECK_ADMIN_USER"); ok {
 		cfg.AdminUser = strings.TrimSpace(v)

@@ -70,6 +70,7 @@ type Router struct {
 	onStatusChange   func(tr StatusTransition)
 
 	mu                sync.Mutex
+	pinsInvalidated   bool
 	mode              RoutingMode
 	allowFallback     bool
 	status            AccountStatus
@@ -215,7 +216,7 @@ func (r *Router) AccountStatus() AccountStatus {
 //   - openapi_only：仅返回 OpenAPI 能力（ExportDir=false，DownloadURL/OfflineTask 取决于 OpenAPI 通道）；
 //   - cookie_only：仅返回 Cookie 能力；
 //   - openapi_preferred：当前走 OpenAPI 且 allow_cookie_fallback=true 且 Cookie 具备某项扩展能力时，
-//     精准合入 ExportDir / DownloadURL / OfflineTask，反映可选扩展能力可按策略路由至 Cookie 通道。
+//     汇总可用能力。文件管理计划必须单独校验 PinnedChannel 的实际能力。
 func (r *Router) Capabilities() Capabilities {
 	r.mu.Lock()
 	mode := r.mode
@@ -228,22 +229,28 @@ func (r *Router) Capabilities() Capabilities {
 	switch mode {
 	case RoutingOpenAPIOnly:
 		if openAPI != nil {
-			return openAPI.Capabilities()
+			return channelCapabilities(openAPI)
 		}
 		return Capabilities{}
 	case RoutingCookieOnly:
 		if ck != nil {
-			return ck.Capabilities()
+			return channelCapabilities(ck)
 		}
 		return Capabilities{}
 	case RoutingOpenAPIPreferred:
 		if degraded && allowFallback && ck != nil {
-			return ck.Capabilities()
+			return channelCapabilities(ck)
 		}
 		if openAPI != nil {
-			caps := openAPI.Capabilities()
+			caps := channelCapabilities(openAPI)
 			if allowFallback && ck != nil {
-				ckCaps := ck.Capabilities()
+				ckCaps := channelCapabilities(ck)
+				caps.FileInfo = caps.FileInfo || ckCaps.FileInfo
+				caps.Rename = caps.Rename || ckCaps.Rename
+				caps.Move = caps.Move || ckCaps.Move
+				caps.Recycle = caps.Recycle || ckCaps.Recycle
+				caps.RecycleList = caps.RecycleList || ckCaps.RecycleList
+				caps.RecycleRevert = caps.RecycleRevert || ckCaps.RecycleRevert
 				if ckCaps.ExportDir {
 					caps.ExportDir = true
 				}
@@ -257,7 +264,7 @@ func (r *Router) Capabilities() Capabilities {
 			return caps
 		}
 		if allowFallback && ck != nil {
-			return ck.Capabilities()
+			return channelCapabilities(ck)
 		}
 		return Capabilities{}
 	default:
@@ -746,7 +753,7 @@ func (r *Router) executeCapability(
 		}
 		err := fn(r.cookie)
 		if err == nil {
-			r.recordTargetedCookieSuccess()
+			r.recordTargetedSuccess(ChannelCookie)
 			return ChannelCookie, nil
 		}
 		r.handleRiskIfNeeded(err)
@@ -909,7 +916,7 @@ func (r *Router) execDirExportOnChannel(
 	err := fn(exp)
 	if err == nil {
 		if preserveOpenAPIRoute {
-			r.recordTargetedCookieSuccess()
+			r.recordTargetedSuccess(ChannelCookie)
 		} else {
 			r.recordSuccess(ch, nextStatus)
 		}
@@ -928,17 +935,17 @@ func (r *Router) execDirExportOnChannel(
 	return ch, err
 }
 
-func (r *Router) recordTargetedCookieSuccess() {
+func (r *Router) recordTargetedSuccess(ch ChannelType) {
 	if r.riskGuard != nil {
 		r.riskGuard.RecordSuccess(r.accountID)
 		if r.riskGuard.State(r.accountID).Paused {
-			r.transitionTo(StatusRiskPaused, ChannelCookie, "preserving risk_paused during active circuit window")
+			r.transitionTo(StatusRiskPaused, ch, "preserving risk_paused during active circuit window")
 			return
 		}
 	}
 	r.mu.Lock()
 	// 仅更新 lastChannel，不改变 activeChannel / degraded / active_openapi 常规路由状态。
-	r.lastChannel = ChannelCookie
+	r.lastChannel = ch
 	r.mu.Unlock()
 }
 

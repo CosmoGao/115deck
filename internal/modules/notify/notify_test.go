@@ -630,3 +630,41 @@ func TestDownloadAndOfflineTaskEventsRedactedForFeishuAndWebhook(t *testing.T) {
 		t.Fatalf("unexpected clean typed download alert: ok=%v alert=%+v", ok, cleanAlert)
 	}
 }
+
+func TestFileOpsAggregateOnly(t *testing.T) {
+	norm, err := NormalizeEvents([]string{" fileops ", EventFileOps})
+	if err != nil || len(norm) != 1 || norm[0] != "fileops" {
+		t.Fatal(norm, err)
+	}
+	svc := NewService(ServiceConfig{})
+	for _, event := range []string{"fileops.plan_completed", "fileops.plan_failed", "fileops.item_reverted"} {
+		alert, ok := svc.eventToAlert(events.Event{Type: event, Payload: map[string]any{
+			"total_items": 9, "succeeded_count": 5, "skipped_count": 2, "failed_count": 1, "needs_manual_count": 1, "reverted_count": 1,
+			"planned_mkdir_count": "hidden", "plan_digest": "hidden", "error_message": "hidden", "account_id": "hidden",
+			"file_name": "hidden.mkv", "host_path": "hidden/demo", "items": []string{"hidden"},
+		}})
+		if !ok || alert.EventType != EventFileOps || (alert.Severity == "error") != (event == BusEventFileOpsPlanFailed) || len(alert.Details) != 7 || alert.Details["succeeded_count"] != int64(5) {
+			t.Fatalf("%s: %+v", event, alert)
+		}
+		// 验证绕过总线直接追加的内容也不会进入任一渠道。
+		alert.Details["extra"] = "hidden"
+		alert.Details["planned_mkdir_count"] = map[string]any{"hidden": 1}
+		alert.AccountID, alert.Message = "hidden", "hidden"
+		webhook, err := BuildWebhookPayload(alert, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		feishu, err := BuildFeishuPayload(alert, "", time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, body := range []string{string(webhook), string(feishu)} {
+			if strings.Contains(body, "hidden") || !strings.Contains(body, "成功 5") || !strings.Contains(body, alert.Title) {
+				t.Errorf("%s: %s", event, body)
+			}
+		}
+	}
+	if _, ok := svc.eventToAlert(events.Event{Type: "fileops.plan_updated"}); ok {
+		t.Error("progress must not trigger notifications")
+	}
+}

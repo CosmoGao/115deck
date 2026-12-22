@@ -14,12 +14,13 @@ import (
 type Capability string
 
 const (
-	CapUpload      Capability = "upload"
-	CapExportDir   Capability = "export_dir"
-	CapInsights    Capability = "insights"
-	CapDownloadURL Capability = "download_url"
-	CapOfflineTask Capability = "offline_task"
-	CapNotify      Capability = "notify"
+	CapUpload       Capability = "upload"
+	CapExportDir    Capability = "export_dir"
+	CapInsights     Capability = "insights"
+	CapDownloadURL  Capability = "download_url"
+	CapOfflineTask  Capability = "offline_task"
+	CapCloudFileOps Capability = "cloud_fileops"
+	CapNotify       Capability = "notify"
 )
 
 // ModuleMeta 描述单个 DeckModule 的元数据与能力声明。
