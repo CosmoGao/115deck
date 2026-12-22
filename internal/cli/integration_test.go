@@ -28,6 +28,7 @@ import (
 	"github.com/CosmoGao/115deck/internal/db"
 	"github.com/CosmoGao/115deck/internal/download"
 	"github.com/CosmoGao/115deck/internal/events"
+	"github.com/CosmoGao/115deck/internal/fileops"
 	"github.com/CosmoGao/115deck/internal/insights/compare"
 	"github.com/CosmoGao/115deck/internal/insights/naming"
 	"github.com/CosmoGao/115deck/internal/insights/snapshot"
@@ -46,6 +47,7 @@ import (
 	"github.com/CosmoGao/115deck/internal/provider/openapi"
 	"github.com/CosmoGao/115deck/internal/risk"
 	"github.com/CosmoGao/115deck/internal/server"
+	"github.com/CosmoGao/115deck/internal/server/fileopstest"
 	"github.com/CosmoGao/115deck/internal/transfer"
 )
 
@@ -1256,4 +1258,163 @@ func waitUntil(t *testing.T, timeout time.Duration, cond func() bool) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatalf("condition not met within %v", timeout)
+}
+
+// 使用与 REST、MCP 相同的真实路由和模拟网盘。测试准备完成后只通过 CLI 访问服务。
+func fileOpsEnv(t *testing.T, enabled bool) (*fileopstest.Env, string) {
+	t.Helper()
+	env := fileopstest.New(t, enabled)
+	if _, err := env.Auth.SetupAdmin(t.Context(), "admin", "ExampleOnly-Setup!"); err != nil {
+		t.Fatal(err)
+	}
+	if enabled {
+		_, err := env.Ops.UpdatePolicy(t.Context(), fileops.ActorAuth{IsAdmin: true}, "demo", fileops.UpdatePolicyRequest{
+			Policy: fileops.Policy{Enabled: true, AllowedRootCIDs: []string{"10"},
+				AllowedActions: []string{"mkdir", "move", "rename", "move_and_rename"}, AllowRecycle: true},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, key, err := env.Auth.CreateAPIKey(t.Context(), authweb.CreateAPIKeyInput{
+		Name: "demo", Scopes: []authweb.Scope{authweb.ScopeCloudOrganize, authweb.ScopeCloudRecycle},
+		FileOpsGrant: &authweb.FileOpsGrant{AccountID: "demo", AllowedRootCIDs: []string{"10"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return env, key
+}
+
+func TestFileOpsIntegration(t *testing.T) {
+	for _, mode := range []string{"table", "json"} {
+		t.Run(mode, func(t *testing.T) {
+			env, key := fileOpsEnv(t, true)
+			run := func(jsonMode bool, args ...string) string {
+				t.Helper()
+				if jsonMode {
+					args = append(args, "--json")
+				}
+				code, out, diag := runCLI(t, env.URL, key, append([]string{"fileops"}, args...)...)
+				if code != cli.ExitOK || diag != "" || out == "" || strings.Contains(out, "sample-hidden") {
+					t.Fatalf("%s 退出码 %d，错误 %q，输出 %q", args[0], code, diag, out)
+				}
+				if jsonMode {
+					assertJSONValid(t, args[0], out)
+				}
+				return out
+			}
+			check := func(args []string, fields ...string) {
+				t.Helper()
+				out := run(mode == "json", args...)
+				for _, field := range fields {
+					if !strings.Contains(strings.ToLower(out), strings.ToLower(field)) {
+						t.Fatalf("%s 缺少 %q，输出 %q", args[0], field, out)
+					}
+				}
+			}
+			preview := func(args []string) fileops.Plan {
+				t.Helper()
+				var p fileops.Plan
+				if err := json.Unmarshal([]byte(run(true, args...)), &p); err != nil || p.Status != "previewed" || p.ID == "" {
+					t.Fatalf("预览不完整 %+v，错误 %v", p, err)
+				}
+				return p
+			}
+			check([]string{"inspect", "--account-id", "demo", "--file-id", "21"},
+				"demo-cut.mkv", "parent_cid", "ancestors", "raw", "42", "checksum_available", "false", "openapi", "allowed_operations", "move", "unavailable_reasons")
+			compare := []string{"preview", "--account-id", "demo", "--compare-run", "batch", "--item-ids", "7", "--target-root-cid", "12"}
+			cancelled := preview(compare)
+			if len(cancelled.Items) != 1 || cancelled.Items[0].TargetName != "preview.mkv" || cancelled.Items[0].FileID != "21" {
+				t.Fatal("比对预览没有正确绑定显式选择")
+			}
+			check([]string{"cancel", "--plan-id", cancelled.ID}, cancelled.ID, "cancelled")
+			file := fileOpsItemsFile(t, `[
+				{"action":"move_and_rename","file_id":"21","target_root_cid":"12","target_rel_path":"Season 01/episode.mkv"},
+				{"action":"recycle","file_id":"22"}
+			]`)
+			args := []string{"preview", "--account-id", "demo", "--items-file", file, "--idempotency-key", "example-plan"}
+			p := preview(args)
+			if p.RecycleCount != 1 || len(p.Items) != 2 || len(p.PlannedMkdirs) != 1 || len(p.PreservedSiblings) != 1 {
+				t.Fatalf("预览错误 %+v", p)
+			}
+			check(args, p.ID, p.PlanDigest, p.ExpiresAt, "openapi", "planned_mkdirs", "Season 01", "demo-cut.mkv", "episode.mkv", "preserved_siblings")
+			if mode == "table" {
+				check(args, "115deck fileops execute --plan-id "+p.ID+" --digest "+p.PlanDigest+" --confirm --confirm-recycle --recycle-count 1")
+			}
+			check([]string{"list", "--account-id", "demo", "--status", "previewed", "--limit", "1"},
+				p.ID, "previewed", "openapi", "succeeded", "skipped", "failed", "needs_manual", "reverted")
+			execute := []string{"execute", "--plan-id", p.ID, "--digest", p.PlanDigest, "--confirm"}
+			code, out, diag := runCLI(t, env.URL, key, append([]string{"fileops"}, execute...)...)
+			if code != cli.ExitError || out != "" || !strings.Contains(diag, "recycle_confirmation_required") || env.Writes() != 0 {
+				t.Fatalf("预览、取消和未确认回收均不得写入云端，退出码 %d，错误 %q", code, diag)
+			}
+
+			status := []string{"status", "--plan-id", p.ID}
+			waitPlan := func(want string, successes, failures, writes int) {
+				t.Helper()
+				var got fileops.Plan
+				waitUntil(t, 5*time.Second, func() bool {
+					if err := json.Unmarshal([]byte(run(true, status...)), &got); err != nil {
+						t.Fatal(err)
+					}
+					return got.Status != "running"
+				})
+				if got.Status != want || got.SucceededCount != successes || got.FailedCount != failures || env.Writes() != writes {
+					t.Fatalf("计划结果 %+v，写入次数 %d", got, env.Writes())
+				}
+			}
+			env.FailNextRename()
+			execute = append(execute, "--confirm-recycle", "--recycle-count", "1")
+			check(execute, p.ID, "running", "succeeded", "failed")
+			// 建目录、移动、第一次改名失败、回收。重复执行不会多写一次。
+			waitPlan("completed_with_issues", 1, 1, 4)
+			check(execute, "completed_with_issues")
+			filter := append(status, "--items", "--status", "failed", "--page", "1", "--page-size", "1")
+			check(filter, "failed", p.Items[0].ID, "demo-cut.mkv", "episode.mkv", "reason_code")
+			if strings.Contains(run(mode == "json", filter...), p.Items[1].ID) {
+				t.Fatal("失败筛选混入已回收条目")
+			}
+			check([]string{"retry-failed", "--plan-id", p.ID, "--confirm", "--idempotency-key", "example-retry"}, p.ID, "running")
+			waitPlan("completed", 2, 0, 5)
+			check(append(status, "--items"), p.Items[1].ID, "recycle_item_id", "71", "官方客户端")
+			check([]string{"revert", "--plan-id", p.ID, "--item-id", p.Items[1].ID, "--confirm"}, p.Items[1].ID, "reverted")
+			waitPlan("completed", 1, 0, 6)
+			check(status, p.ID, "reverted")
+		})
+	}
+}
+
+func TestFileOpsIntegrationPermissions(t *testing.T) {
+	env, key := fileOpsEnv(t, false)
+	args := []string{"fileops", "preview", "--account-id", "demo", "--compare-run", "batch", "--item-ids", "8", "--target-root-cid", "10", "--action", "recycle"}
+	code, out, diag := runCLI(t, env.URL, key, args...)
+	if code != cli.ExitError || out != "" || !strings.Contains(diag, "fileops_disabled") || !strings.Contains(diag, "DECK_ENABLE_CLOUD_FILEOPS=false") {
+		t.Fatalf("关闭时退出码 %d，错误 %q", code, diag)
+	}
+	for _, method := range [][]string{{"inspect", "--account-id", "demo", "--file-id", "21"}, {"list"}} {
+		if code, _, diag := runCLI(t, env.URL, key, append([]string{"fileops"}, method...)...); code != cli.ExitOK {
+			t.Fatalf("关闭时仍应允许查询，错误 %q", diag)
+		}
+	}
+	env, _ = fileOpsEnv(t, true)
+	for _, scope := range []authweb.Scope{authweb.ScopeRead, authweb.ScopeOperate} {
+		_, legacy, err := env.Auth.CreateAPIKey(t.Context(), authweb.CreateAPIKeyInput{Name: string(scope), Scopes: []authweb.Scope{scope}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, cmd := range [][]string{
+			args,
+			{"fileops", "execute", "--plan-id", "demo", "--confirm", "--digest", strings.Repeat("a", 64)},
+			{"fileops", "retry-failed", "--plan-id", "demo", "--confirm"},
+			{"fileops", "cancel", "--plan-id", "demo"},
+			{"fileops", "revert", "--plan-id", "demo", "--item-id", "item", "--confirm"},
+		} {
+			code, out, diag := runCLI(t, env.URL, legacy, cmd...)
+			if code != cli.ExitAuth || out != "" || !strings.Contains(diag, "403 insufficient_scope") ||
+				!strings.Contains(diag, "cloud_recycle") || !strings.Contains(diag, "cloud_organize") || env.Writes() != 0 {
+				t.Fatalf("%s 调用 %s 退出码 %d，错误 %q", scope, cmd[1], code, diag)
+			}
+		}
+	}
 }

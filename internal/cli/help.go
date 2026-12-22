@@ -25,6 +25,7 @@ func rootHelpText() string {
   insights              盘库治理：快照、离线比对、命名体检、查重空间与巡检
   download              校验补全下载：卷隔离态、任务队列与创建/暂停/恢复/取消
   offline               离线下载编排：汇总、配额、本地历史、远端只读列表、提交与同步（云端零删改）
+  fileops               核对云端文件、预览整理与回收计划、确认执行、查询进度、重试、取消和还原
   mcp                   启动 stdio MCP 桥接（转发 stdin/stdout JSON-RPC 2.0 至 POST /api/v1/mcp）
   version               查看构建版本信息
   help [命令]           查看指定命令分组的详细帮助
@@ -37,7 +38,7 @@ func rootHelpText() string {
 
 安全说明:
   CLI 与 115deck mcp 严格经 HTTP + Bearer API Key 与运行中服务端通信，不直连 SQLite 数据库；
-  严禁提供云端删改文件、删除云端离线任务或修改管理员密码/凭据/API Key 的子命令。
+  云端文件管理默认关闭，仅 fileops 支持单独授权后的整理、回收与还原。read 和 operate 不含这些写权限。
 `
 }
 
@@ -162,6 +163,38 @@ func offlineHelpText() string {
 `
 }
 
+func fileOpsHelpText() string {
+	return `用法: 115deck fileops <子命令> [参数] [--json] [--server <url>] [--api-key <key>] [--timeout <duration>]
+
+只读查询 (read)
+  inspect --account-id <id> --file-id <fid>                实时核对详情、祖先目录、通道与可用操作
+  list [--account-id <id>] [--status <状态>] [--limit <n>]  列出计划摘要
+  status --plan-id <id> [--items [--status <状态>] [--page <n>] [--page-size <n>]]
+    --items 同时查询明细和恢复指引，筛选只影响明细。页码从 1 开始，limit 和 page-size 默认 50，范围 1 至 200。
+    status --json 返回计划摘要，加 --items 时返回 {plan, items, total, page, page_size}。
+
+预览 (不写入云端，以下两种输入任选其一)
+  preview --account-id <id> --items-file <path> [--idempotency-key <key>]
+  preview --account-id <id> --compare-run <run_id> --item-ids <id1,id2,...> --target-root-cid <cid> [--action organize|recycle] [--idempotency-key <key>]
+    比对只使用选中的正整数明细 ID，默认 organize。recycle 仅适用于 remote_only 条目。
+    清单为 UTF-8 JSON 数组，最大 2 MiB，每批最多 2000 项，实际受账号上限约束。支持 mkdir、rename、move、move_and_rename、recycle。例如
+    [{"action":"move_and_rename","file_id":"21","target_root_cid":"10","target_rel_path":"Season 01/demo.mkv"},
+     {"action":"recycle","file_id":"22"}]
+    也可用 target_parent_cid 和 target_name 指定目标。就地改名仅需 file_id 和 target_name。
+
+确认和后续操作
+  execute --plan-id <id> --digest <sha256> --confirm [--confirm-recycle --recycle-count <n>] [--idempotency-key <key>]
+    先核对整份预览，使用原密钥和 64 位小写十六进制 plan_digest。涉及回收时须另行确认并填入预览的回收数。
+    省略执行幂等键时按计划摘要生成。自定义幂等键为 1 至 256 字节，不含控制字符或首尾空白。
+  retry-failed --plan-id <id> --confirm [--idempotency-key <key>]    仅重试失败或中断的步骤
+  cancel --plan-id <id>                                             停止后续步骤，保留已完成的操作
+  revert --plan-id <id> --item-id <item_id> --confirm                按计划明细 ID 将单项还原到原目录
+
+通过 DECK_API_KEY 提供密钥。服务端默认 DECK_ENABLE_CLOUD_FILEOPS=false，关闭时仍可执行只读查询。
+整理需要 cloud_organize，回收与还原需要 cloud_recycle，均受账号和目录授权限制。
+`
+}
+
 func mcpHelpText() string {
 	return `用法: 115deck mcp [--transport stdio] [--server <url>] [--api-key <key>] [--timeout <duration>]
 
@@ -201,6 +234,8 @@ func helpTextForTopic(topic string) (string, bool) {
 		return downloadHelpText(), true
 	case "offline":
 		return offlineHelpText(), true
+	case "fileops":
+		return fileOpsHelpText(), true
 	case "mcp":
 		return mcpHelpText(), true
 	default:

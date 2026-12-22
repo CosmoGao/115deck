@@ -38,7 +38,8 @@ var (
 	cliAPIKeyPattern  = regexp.MustCompile(`dk_live_[A-Za-z0-9_-]+`)
 	cliBearerPattern  = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+`)
 	cliCookiePattern  = regexp.MustCompile(`(?i)\b(UID|CID|SEID|KID)\s*=\s*[^;\s,'"]+`)
-	cliKVTokenPattern = regexp.MustCompile(`(?i)\b(access_token|refresh_token|api_key|api-key|secret_key|password|token)\s*[:=]\s*[^\s;,&"']+`)
+	cliCookieHeader   = regexp.MustCompile(`(?i)\bcookie\s*[:=][^\r\n]*`)
+	cliKVTokenPattern = regexp.MustCompile(`(?i)\b(access_token|refresh_token|api_key|api-key|secret_key|password|token|idempotency_key|preview_idempotency_key)["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s;,&"']+)`)
 )
 
 // GlobalOptions 保存所有业务子命令与 mcp 入口共享的全局参数。
@@ -165,6 +166,8 @@ func Run(ctx context.Context, args []string, ioCfg IO) int {
 		return r.finish(r.runDownload(ctx, cmdArgs))
 	case "offline":
 		return r.finish(r.runOffline(ctx, cmdArgs))
+	case "fileops":
+		return r.finish(r.runFileOps(ctx, cmdArgs))
 	case "mcp":
 		return r.finish(r.runMCP(ctx, cmdArgs))
 	default:
@@ -299,6 +302,7 @@ func (r *runner) sanitize(msg string) string {
 	}
 	out = cliAPIKeyPattern.ReplaceAllString(out, "dk_live_[REDACTED]")
 	out = cliBearerPattern.ReplaceAllString(out, "Bearer [REDACTED]")
+	out = cliCookieHeader.ReplaceAllString(out, "Cookie: [REDACTED]")
 	out = cliCookiePattern.ReplaceAllString(out, "$1=[REDACTED]")
 	out = cliKVTokenPattern.ReplaceAllString(out, "$1=[REDACTED]")
 	return out
@@ -522,6 +526,12 @@ func formatAPIError(apiErr *APIError, sanitize func(string) string) (int, string
 	case http.StatusForbidden:
 		switch apiErr.Code {
 		case "insufficient_scope":
+			if apiErr.fileOps {
+				return ExitAuth, fmt.Sprintf(
+					"权限不足 (HTTP 403 insufficient_scope): %s。请检查密钥的账号和目录绑定，整理需要 cloud_organize，回收及还原需要 cloud_recycle。执行计划时须使用预览时的密钥。",
+					fallbackDash(detail),
+				)
+			}
 			return ExitAuth, fmt.Sprintf(
 				"权限不足 (HTTP 403 insufficient_scope): %s。当前 API Key 仅具备只读权限，执行该操作需要 `operate` 权限（请在 WebUI「设置 → API Key 与 CLI / MCP」签发含 `operate` 权限的密钥）。",
 				fallbackDash(detail),
@@ -538,6 +548,12 @@ func formatAPIError(apiErr *APIError, sanitize func(string) string) (int, string
 			)
 		}
 	case http.StatusConflict:
+		if apiErr.Code == "fileops_disabled" {
+			return ExitError, "云端文件管理已关闭 (HTTP 409 fileops_disabled)。服务端默认 DECK_ENABLE_CLOUD_FILEOPS=false，仍可核对文件和查询历史计划。"
+		}
+		if apiErr.Code == "recycle_confirmation_required" {
+			return ExitError, "回收确认不匹配 (HTTP 409 recycle_confirmation_required)。请核对预览中的回收项，传入 --confirm-recycle 和对应的 --recycle-count。"
+		}
 		if apiErr.Code == "upstream_auth_expired" {
 			return ExitError, fmt.Sprintf(
 				"115 上游凭据已失效 (HTTP 409 upstream_auth_expired): %s。请前往 WebUI「连接与凭证」重新扫码授权。",
