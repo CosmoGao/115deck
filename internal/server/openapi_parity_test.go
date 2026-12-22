@@ -21,6 +21,7 @@ import (
 	"github.com/CosmoGao/115deck/internal/db"
 	"github.com/CosmoGao/115deck/internal/download"
 	"github.com/CosmoGao/115deck/internal/events"
+	"github.com/CosmoGao/115deck/internal/fileops"
 	"github.com/CosmoGao/115deck/internal/insights/compare"
 	"github.com/CosmoGao/115deck/internal/insights/naming"
 	"github.com/CosmoGao/115deck/internal/insights/snapshot"
@@ -29,6 +30,7 @@ import (
 	"github.com/CosmoGao/115deck/internal/mcp"
 	"github.com/CosmoGao/115deck/internal/module"
 	downloadmod "github.com/CosmoGao/115deck/internal/modules/download"
+	fileopsmod "github.com/CosmoGao/115deck/internal/modules/fileops"
 	insightsmod "github.com/CosmoGao/115deck/internal/modules/insights"
 	"github.com/CosmoGao/115deck/internal/modules/notify"
 	offlinemod "github.com/CosmoGao/115deck/internal/modules/offline"
@@ -36,6 +38,7 @@ import (
 	"github.com/CosmoGao/115deck/internal/offline"
 	"github.com/CosmoGao/115deck/internal/risk"
 	"github.com/CosmoGao/115deck/internal/server"
+	"github.com/CosmoGao/115deck/internal/server/fileopsapi"
 	"github.com/CosmoGao/115deck/internal/transfer"
 )
 
@@ -226,6 +229,11 @@ func TestOpenAPISpecMatchesChiRoutesBidirectionally(t *testing.T) {
 	offSvc := offline.NewService(offline.ServiceConfig{DB: database, Accounts: accMgr, EventBus: bus, PollInterval: -1})
 	_ = reg.Register(offlinemod.NewModule(offSvc))
 
+	fileOpsSvc := fileops.NewService(fileops.ServiceConfig{DB: database, Accounts: accMgr, EventBus: bus})
+	if err := reg.Register(fileopsmod.NewModule(fileOpsSvc, fileopsapi.ActorFromContext)); err != nil {
+		t.Fatal(err)
+	}
+
 	mcpSrv := mcp.NewServer(mcp.Dependencies{
 		DB:        database,
 		Lock:      fl,
@@ -239,6 +247,7 @@ func TestOpenAPISpecMatchesChiRoutesBidirectionally(t *testing.T) {
 		Storage:   storageSvc,
 		Download:  dlSvc,
 		Offline:   offSvc,
+		FileOps:   fileOpsSvc,
 	})
 
 	srv := server.New(server.Options{
@@ -287,10 +296,29 @@ func TestOpenAPISpecMatchesChiRoutesBidirectionally(t *testing.T) {
 	}
 
 	allowedScopes := map[string]bool{
-		"public":        true,
-		"read":          true,
-		"operate":       true,
-		"admin_session": true,
+		"public":                       true,
+		"read":                         true,
+		"operate":                      true,
+		"admin_session":                true,
+		"cloud_organize|cloud_recycle": true, "cloud_recycle": true,
+	}
+	const prefix = "/api/v1/modules/fileops"
+	for route, want := range map[string]string{
+		"GET /api/v1/accounts/{id}/files/{file_id}":             "read",
+		"GET " + prefix + "/policies/{account_id}":              "read",
+		"PUT " + prefix + "/policies/{account_id}":              "admin_session",
+		"GET " + prefix + "/plans":                              "read",
+		"GET " + prefix + "/plans/{id}":                         "read",
+		"GET " + prefix + "/plans/{id}/items":                   "read",
+		"POST " + prefix + "/plans":                             "cloud_organize|cloud_recycle",
+		"POST " + prefix + "/plans/{id}/execute":                "cloud_organize|cloud_recycle",
+		"POST " + prefix + "/plans/{id}/cancel":                 "cloud_organize|cloud_recycle",
+		"POST " + prefix + "/plans/{id}/retry-failed":           "cloud_organize|cloud_recycle",
+		"POST " + prefix + "/plans/{id}/items/{item_id}/revert": "cloud_recycle",
+	} {
+		if got := spec.Routes[route]; got != want {
+			t.Errorf("%s scope = %q, want %q", route, got, want)
+		}
 	}
 	var missingScope []string
 	for route, scopeVal := range spec.Routes {
@@ -327,7 +355,7 @@ func TestOpenAPISpecMatchesChiRoutesBidirectionally(t *testing.T) {
 	}
 
 	if len(actualRoutes) < 100 {
-		t.Fatalf("unexpectedly low /api/v1/* route count (%d); expected >= 100 routes across all 5 modules", len(actualRoutes))
+		t.Fatalf("unexpectedly low /api/v1/* route count (%d); expected >= 100 routes across all 6 modules", len(actualRoutes))
 	}
 	t.Logf("OpenAPI 3.1.0 <-> chi route parity verified: %d /api/v1/* operations 100%% matched", len(actualRoutes))
 }

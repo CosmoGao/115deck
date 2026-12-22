@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/CosmoGao/115deck/internal/buildinfo"
+	"github.com/CosmoGao/115deck/internal/fileops"
 	syncmod "github.com/CosmoGao/115deck/internal/modules/sync"
 	"github.com/CosmoGao/115deck/internal/redact"
 )
@@ -363,10 +364,10 @@ func (s *Server) handleExportDiagnostics(w http.ResponseWriter, r *http.Request)
 			FROM patrol_runs ORDER BY started_at DESC LIMIT 20`); err == nil {
 			for rows.Next() {
 				var (
-					id, schedID, accID, trig, status, errMsg, startedAt       string
-					snapID, cmpID, namingID, finishedAt                       sql.NullString
-					totalFiles, totalBytes, reclaimable, dupGroups            int64
-					localOnly, conflictCnt, namingIssues                      int64
+					id, schedID, accID, trig, status, errMsg, startedAt string
+					snapID, cmpID, namingID, finishedAt                 sql.NullString
+					totalFiles, totalBytes, reclaimable, dupGroups      int64
+					localOnly, conflictCnt, namingIssues                int64
 				)
 				if err := rows.Scan(&id, &schedID, &accID, &trig, &status,
 					&snapID, &cmpID, &namingID,
@@ -724,7 +725,24 @@ func (s *Server) handleExportDiagnostics(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
+	// 文件管理仅导出计数，不读取条目、文件名、目录绑定、计划摘要或回收凭据。
+	fileOpsOut := map[string]any{"enabled": s.opts.FileOps != nil && s.opts.FileOps.Enabled()}
+	if s.opts.DB != nil {
+		var total, running, interrupted int
+		var counts fileops.Counts
+		if err := s.opts.DB.QueryRowContext(ctx, `SELECT COUNT(*),COUNT(*) FILTER(WHERE status='running'),
+    COUNT(*) FILTER(WHERE status='interrupted'),COALESCE(SUM(total_items),0),COALESCE(SUM(planned_mkdir_count),0),
+    COALESCE(SUM(succeeded_count),0),COALESCE(SUM(skipped_count),0),COALESCE(SUM(failed_count),0),COALESCE(SUM(needs_manual_count),0),COALESCE(SUM(reverted_count),0)
+    FROM fileops_plans`).Scan(&total, &running, &interrupted, &counts.TotalItems, &counts.PlannedMkdirCount,
+			&counts.SucceededCount, &counts.SkippedCount, &counts.FailedCount, &counts.NeedsManualCount, &counts.RevertedCount); err == nil {
+			fileOpsOut["total_plans"] = total
+			fileOpsOut["running_plans"] = running
+			fileOpsOut["interrupted_plans"] = interrupted
+			fileOpsOut["summary"] = counts
+		}
+	}
 	bundle := map[string]any{
+		"fileops":               fileOpsOut,
 		"exported_at":           now.Format(time.RFC3339),
 		"sanitized":             true,
 		"build_info":            info,

@@ -97,14 +97,14 @@ func TestStdioBridgeEndToEndWithHTTPServer(t *testing.T) {
 	var listRes mcp.ToolsListResult
 	rawList, _ := json.Marshal(respList.Result)
 	_ = json.Unmarshal(rawList, &listRes)
-	if len(listRes.Tools) != 11 {
-		t.Fatalf("expected 11 tools over StdioBridge with read key, got %d", len(listRes.Tools))
+	if len(listRes.Tools) != 13 {
+		t.Fatalf("expected 13 tools over StdioBridge with read key, got %d", len(listRes.Tools))
 	}
 	if respDenied.Error == nil || respDenied.Error.Code != mcp.ErrCodeForbidden || !strings.Contains(respDenied.Error.Message, "insufficient_scope") {
 		t.Fatalf("expected insufficient_scope error over StdioBridge for operate tool with read key, got %+v", respDenied)
 	}
 
-	// 2. 使用 operate Key 通过 StdioBridge 验证 tools/list 返回 17 个工具并可执行受控触发。
+	// 2. 使用 operate Key 通过 StdioBridge 验证 tools/list 返回 19 个工具并可执行受控触发。
 	opIn := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":10,"method":"tools/list"}`,
 		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"deck_submit_offline_task","arguments":{"account_id":"` + env.accountID + `","url":"https://files.example.com/demo.bin"}}}`,
@@ -135,8 +135,8 @@ func TestStdioBridgeEndToEndWithHTTPServer(t *testing.T) {
 	rawOpList, _ := json.Marshal(opListResp.Result)
 	var opListRes mcp.ToolsListResult
 	_ = json.Unmarshal(rawOpList, &opListRes)
-	if len(opListRes.Tools) != 17 {
-		t.Fatalf("expected 17 tools over StdioBridge with operate key, got %d", len(opListRes.Tools))
+	if len(opListRes.Tools) != 19 {
+		t.Fatalf("expected 19 tools over StdioBridge with operate key, got %d", len(opListRes.Tools))
 	}
 	if opCallResp.Error != nil {
 		t.Fatalf("operate bridge tool call failed: %+v", opCallResp.Error)

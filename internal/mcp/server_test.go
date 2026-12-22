@@ -22,6 +22,7 @@ import (
 	"github.com/CosmoGao/115deck/internal/db"
 	"github.com/CosmoGao/115deck/internal/download"
 	"github.com/CosmoGao/115deck/internal/events"
+	"github.com/CosmoGao/115deck/internal/fileops"
 	"github.com/CosmoGao/115deck/internal/insights/compare"
 	"github.com/CosmoGao/115deck/internal/insights/naming"
 	"github.com/CosmoGao/115deck/internal/insights/snapshot"
@@ -406,6 +407,7 @@ func newMCPTestEnv(t *testing.T) *mcpTestEnv {
 		Storage:   storageSvc,
 		Download:  dlSvc,
 		Offline:   offSvc,
+		FileOps:   fileops.NewService(fileops.ServiceConfig{DB: database, Accounts: accMgr, EventBus: bus}),
 	})
 
 	return &mcpTestEnv{
@@ -574,6 +576,8 @@ func TestMCPLeastPrivilegeEnforcementAndAll17Tools(t *testing.T) {
 		"deck_get_naming_audit",
 		"deck_list_download_tasks",
 		"deck_list_offline_tasks",
+		"deck_inspect_remote_file",
+		"deck_get_fileops_plan",
 	}
 	expectedOperateTools := []string{
 		"deck_trigger_sync",
@@ -584,7 +588,7 @@ func TestMCPLeastPrivilegeEnforcementAndAll17Tools(t *testing.T) {
 		"deck_submit_offline_task",
 	}
 
-	// 1. read Key tools/list 必须严格只返回 11 个只读工具。
+	// 1. read Key tools/list 必须严格只返回 13 个只读工具。
 	resp, _ := invokeMCP(t, env.srv, readPrincipal, map[string]any{"jsonrpc": "2.0", "id": 10, "method": "tools/list"})
 	if resp.Error != nil {
 		t.Fatalf("read tools/list failed: %+v", resp.Error)
@@ -592,8 +596,8 @@ func TestMCPLeastPrivilegeEnforcementAndAll17Tools(t *testing.T) {
 	var readList mcp.ToolsListResult
 	rawRes, _ := json.Marshal(resp.Result)
 	_ = json.Unmarshal(rawRes, &readList)
-	if len(readList.Tools) != 11 {
-		t.Fatalf("expected exactly 11 tools for read key, got %d", len(readList.Tools))
+	if len(readList.Tools) != 13 {
+		t.Fatalf("expected exactly 13 tools for read key, got %d", len(readList.Tools))
 	}
 	readToolSet := make(map[string]bool)
 	for _, td := range readList.Tools {
@@ -626,13 +630,13 @@ func TestMCPLeastPrivilegeEnforcementAndAll17Tools(t *testing.T) {
 		}
 	}
 
-	// 3. operate Key tools/list 返回全部 17 个工具，且无任何越权/云端删改工具。
+	// 3. operate Key tools/list 返回全部 19 个工具，且无任何越权/云端删改工具。
 	resp, _ = invokeMCP(t, env.srv, operatePrincipal, map[string]any{"jsonrpc": "2.0", "id": 11, "method": "tools/list"})
 	var opList mcp.ToolsListResult
 	rawRes, _ = json.Marshal(resp.Result)
 	_ = json.Unmarshal(rawRes, &opList)
-	if len(opList.Tools) != 17 {
-		t.Fatalf("expected exactly 17 tools for operate key, got %d", len(opList.Tools))
+	if len(opList.Tools) != 19 {
+		t.Fatalf("expected exactly 19 tools for operate key, got %d", len(opList.Tools))
 	}
 	opToolSet := make(map[string]bool)
 	for _, td := range opList.Tools {
@@ -650,7 +654,7 @@ func TestMCPLeastPrivilegeEnforcementAndAll17Tools(t *testing.T) {
 		}
 	}
 
-	// 4. 逐一验证 11 个只读工具正常执行且输出严格脱敏（绝不泄露 app_id / local_root / downloadDir / 明文凭据）。
+	// 4. 验证原有 11 个只读工具正常执行且输出严格脱敏（绝不泄露 app_id / local_root / downloadDir / 明文凭据）。
 	readCalls := []struct {
 		name string
 		args map[string]any

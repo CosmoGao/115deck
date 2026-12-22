@@ -13,9 +13,11 @@ import (
 	"github.com/CosmoGao/115deck/internal/accounts"
 	"github.com/CosmoGao/115deck/internal/auth"
 	"github.com/CosmoGao/115deck/internal/authweb"
+	"github.com/CosmoGao/115deck/internal/fileops"
 	"github.com/CosmoGao/115deck/internal/provider"
 	"github.com/CosmoGao/115deck/internal/redact"
 	"github.com/CosmoGao/115deck/internal/risk"
+	"github.com/CosmoGao/115deck/internal/server/fileopsapi"
 )
 
 func (s *Server) mountAccountRoutes(r chi.Router) {
@@ -31,6 +33,7 @@ func (s *Server) mountAccountRoutes(r chi.Router) {
 			rr.Get("/", s.handleListAccounts)
 			rr.Get("/{id}", s.handleGetAccount)
 			rr.Get("/{id}/dirs", s.handleListAccountDirs)
+			rr.Get("/{id}/files/{file_id}", s.handleInspectFile)
 		})
 
 		// 受控探活（ScopeOperate；非 Admin Session 返回中同样擦除 app_id）。
@@ -300,12 +303,35 @@ func (s *Server) handleListAccountDirs(w http.ResponseWriter, r *http.Request) {
 	}
 	onlyDirs := strings.EqualFold(q.Get("only_dirs"), "true") || q.Get("only_dirs") == "1"
 
-	listing, err := s.opts.Accounts.ListRemoteDirs(r.Context(), id, cid, offset, limit, onlyDirs)
+	listing, err := fileopsapi.ListDirs(r.Context(), s.opts.Accounts, id, cid, offset, limit, onlyDirs)
 	if err != nil {
 		writeAccountError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, listing)
+}
+
+func (s *Server) handleInspectFile(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	info, err := fileopsapi.Inspect(ctx, s.opts.FileOps, s.opts.Accounts, fileopsapi.ActorFromContext(ctx), chi.URLParam(r, "id"), chi.URLParam(r, "file_id"))
+	w.Header().Set("Cache-Control", "no-store")
+	if err == nil {
+		writeJSON(w, http.StatusOK, info)
+		return
+	}
+	code := fileopsapi.Code(err)
+	status := http.StatusConflict
+	switch code {
+	case fileops.ErrNotFound:
+		status = http.StatusNotFound
+	case fileops.ErrInvalid:
+		status = http.StatusBadRequest
+	case "risk_circuit_open":
+		status = http.StatusTooManyRequests
+	case "operation_failed":
+		status = http.StatusInternalServerError
+	}
+	writeAPIError(w, status, string(code), string(code))
 }
 
 func writeAccountError(w http.ResponseWriter, err error) {

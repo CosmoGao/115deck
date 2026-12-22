@@ -38,6 +38,7 @@ func (s *Server) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusServiceUnavailable, "auth_unavailable", "auth service is not configured")
 		return
 	}
+	// 授权范围和 fileops_grant 一并交给鉴权服务在签发事务内校验。
 	var in authweb.CreateAPIKeyInput
 	if err := decodeJSONBody(r, &in); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "bad_request", "invalid JSON request body")
@@ -48,6 +49,7 @@ func (s *Server) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 		writeAPIKeyError(w, err)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"api_key":    view,
 		"secret_key": secretKey,

@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/CosmoGao/115deck/internal/accounts"
 	"github.com/CosmoGao/115deck/internal/authweb"
@@ -16,6 +18,7 @@ import (
 	"github.com/CosmoGao/115deck/internal/config"
 	"github.com/CosmoGao/115deck/internal/db"
 	"github.com/CosmoGao/115deck/internal/download"
+	"github.com/CosmoGao/115deck/internal/fileops"
 	"github.com/CosmoGao/115deck/internal/insights/compare"
 	"github.com/CosmoGao/115deck/internal/insights/naming"
 	"github.com/CosmoGao/115deck/internal/insights/snapshot"
@@ -45,14 +48,15 @@ type Dependencies struct {
 	Storage   *storage.Service
 	Download  *download.Service
 	Offline   *offline.Service
+	FileOps   *fileops.Service
 }
 
 type toolHandlerFunc func(ctx context.Context, principal authweb.Principal, rawArgs json.RawMessage) (any, error)
 
 type registeredTool struct {
-	def           ToolDefinition
-	requiredScope authweb.Scope
-	handler       toolHandlerFunc
+	def      ToolDefinition
+	anyScope []authweb.Scope
+	handler  toolHandlerFunc
 }
 
 type paramError struct {
@@ -75,21 +79,29 @@ type Server struct {
 	toolByName map[string]registeredTool
 }
 
-// NewServer 创建并注册全部 17 个受控 MCP 工具（11 个只读工具 + 6 个受控触发工具）。
+// NewServer 注册工具，按请求主体与部署开关决定可见性。
 func NewServer(deps Dependencies) *Server {
 	s := &Server{
 		deps:       deps,
 		toolByName: make(map[string]registeredTool),
 	}
 	s.registerDefaultTools()
+	// 老版本嵌入端未装配模块时保留原工具目录。正式服务始终注入模块，关闭写入也保留查询。
+	if deps.FileOps != nil {
+		s.registerFileOpsTools()
+	}
 	return s
 }
 
 func (s *Server) registerTool(scope authweb.Scope, def ToolDefinition, handler toolHandlerFunc) {
+	s.registerScopedTool([]authweb.Scope{scope}, def, handler)
+}
+
+func (s *Server) registerScopedTool(scopes []authweb.Scope, def ToolDefinition, handler toolHandlerFunc) {
 	item := registeredTool{
-		def:           def,
-		requiredScope: scope,
-		handler:       handler,
+		def:      def,
+		anyScope: scopes,
+		handler:  handler,
 	}
 	s.tools = append(s.tools, item)
 	s.toolByName[def.Name] = item
@@ -205,7 +217,7 @@ func (s *Server) handleRequest(ctx context.Context, principal authweb.Principal,
 	case "tools/call":
 		return s.handleToolsCall(ctx, principal, req)
 	default:
-		return newErrorResponse(req.ID, ErrCodeMethodNotFound, fmt.Sprintf("method not found: %s", req.Method), nil)
+		return newErrorResponse(req.ID, ErrCodeMethodNotFound, "method not found", nil)
 	}
 }
 
@@ -229,9 +241,22 @@ func (s *Server) handleInitialize(req Request) *Response {
 			Name:    "115deck",
 			Version: info.Version,
 		},
-		Instructions: "115Deck MCP Server follows least-privilege access control: read API keys only expose read-only query and audit tools; controlled trigger tools require explicit operate scope; cloud file deletion and sensitive admin actions are permanently unavailable.",
+		Instructions: "115Deck MCP Server follows least-privilege access control: read API keys only expose read-only query and audit tools; operate does not grant cloud file management. Cloud tools require opt-in and separate scoped grants. Preview first, then confirm the exact plan. Permanent deletion and sensitive administration are unavailable.",
 	}
 	return newResultResponse(req.ID, res)
+}
+
+// 发现与调用始终走同一个权限判断，计划内每项动作由领域服务再次校验。
+func (s *Server) denial(t registeredTool, p authweb.Principal) fileops.ErrorCode {
+	if !p.HasAnyScope(t.anyScope...) {
+		return fileops.ErrInsufficientScope
+	}
+	if slices.Contains(t.anyScope, authweb.ScopeCloudOrganize) || slices.Contains(t.anyScope, authweb.ScopeCloudRecycle) {
+		if s.deps.FileOps == nil || !s.deps.FileOps.Enabled() {
+			return fileops.ErrFileOpsDisabled
+		}
+	}
+	return ""
 }
 
 func (s *Server) handleToolsList(principal authweb.Principal, req Request) *Response {
@@ -244,11 +269,19 @@ func (s *Server) handleToolsList(principal authweb.Principal, req Request) *Resp
 
 	visible := make([]ToolDefinition, 0, len(s.tools))
 	for _, t := range s.tools {
-		if principal.HasScope(t.requiredScope) {
+		if s.denial(t, principal) == "" {
 			visible = append(visible, t.def)
 		}
 	}
 	return newResultResponse(req.ID, ToolsListResult{Tools: visible})
+}
+
+func scopeNames(scopes []authweb.Scope) []string {
+	out := make([]string, len(scopes))
+	for i, scope := range scopes {
+		out[i] = string(scope)
+	}
+	return out
 }
 
 func (s *Server) handleToolsCall(ctx context.Context, principal authweb.Principal, req Request) *Response {
@@ -273,21 +306,19 @@ func (s *Server) handleToolsCall(ctx context.Context, principal authweb.Principa
 
 	tool, ok := s.toolByName[toolName]
 	if !ok {
-		return newErrorResponse(req.ID, ErrCodeInvalidParams, fmt.Sprintf("unknown tool: %s", toolName), nil)
+		return newErrorResponse(req.ID, ErrCodeInvalidParams, "unknown tool", nil)
 	}
 
 	// 核心安全防线：tools/call 强制二次权限复检，严防 read Key 绕过 tools/list 直接按工具名触发写操作。
-	if !principal.HasScope(tool.requiredScope) {
-		return newErrorResponse(
-			req.ID,
-			ErrCodeForbidden,
-			fmt.Sprintf("insufficient_scope: tool %q requires %s scope", tool.def.Name, tool.requiredScope),
-			map[string]any{
-				"code":           "insufficient_scope",
-				"required_scope": string(tool.requiredScope),
-				"tool":           tool.def.Name,
-			},
-		)
+	if code := s.denial(tool, principal); code != "" {
+		required := strings.Join(scopeNames(tool.anyScope), "|")
+		message := string(code)
+		if code == fileops.ErrInsufficientScope {
+			message = fmt.Sprintf("insufficient_scope: tool %q requires %s scope", tool.def.Name, required)
+		}
+		return newErrorResponse(req.ID, ErrCodeForbidden, message, map[string]any{
+			"code": code, "required_scope": required, "tool": tool.def.Name,
+		})
 	}
 
 	rawArgs := bytes.TrimSpace(params.Arguments)
@@ -295,11 +326,16 @@ func (s *Server) handleToolsCall(ctx context.Context, principal authweb.Principa
 		rawArgs = json.RawMessage("{}")
 	}
 
+	literals := sync.OnceValue(func() sensitiveLiterals { return s.collectSensitiveLiterals(ctx) })
+	ctx = context.WithValue(ctx, scrubLiteralsKey{}, literals)
 	payload, err := tool.handler(ctx, principal, rawArgs)
 	if err != nil {
+		if errors.Is(err, fileops.ErrInsufficientScope) {
+			return newErrorResponse(req.ID, ErrCodeForbidden, string(fileops.ErrInsufficientScope), map[string]any{"code": fileops.ErrInsufficientScope, "tool": tool.def.Name})
+		}
 		var pe *paramError
 		if errors.As(err, &pe) {
-			return newErrorResponse(req.ID, ErrCodeInvalidParams, pe.Error(), nil)
+			return newErrorResponse(req.ID, ErrCodeInvalidParams, s.scrubText(ctx, pe.Error()), nil)
 		}
 		errCode, errMsg := s.classifyToolError(ctx, err)
 		errJSON := mustMarshalJSON(map[string]any{
@@ -314,8 +350,14 @@ func (s *Server) handleToolsCall(ctx context.Context, principal authweb.Principa
 		})
 	}
 
-	dataJSON := mustMarshalJSON(payload)
-	return newResultResponse(req.ID, ToolCallResult{
+	if view, ok := payload.(planResponse); ok {
+		return s.renderPlan(ctx, req.ID, view)
+	}
+	return textResponse(req.ID, s.scrubPayload(ctx, payload))
+}
+
+func textResponse(id json.RawMessage, dataJSON []byte) *Response {
+	return newResultResponse(id, ToolCallResult{
 		Content: []ContentBlock{{Type: "text", Text: string(dataJSON)}},
 	})
 }

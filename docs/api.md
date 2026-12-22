@@ -1,26 +1,29 @@
-# 115Deck REST API、SSE 事件流与 MCP 协议契约（v0.3）
+# 115Deck REST API、SSE 事件流与 MCP 协议契约（v0.4）
 
-本文档定义 115Deck v0.3 服务端对外提供的全部 HTTP REST 接口、分级 API Key 权限矩阵、Server-Sent Events（SSE）实时事件流与纯 Go MCP（Model Context Protocol）JSON-RPC 2.0 端点契约，并与机器可读规范 [`docs/openapi.yaml`](openapi.yaml)（OpenAPI 3.1.0，由 `internal/server/openapi_parity_test.go` 强制做双向路由一致性校验）保持严格一致。
+本文档定义 115Deck v0.4 服务端对外提供的全部 HTTP REST 接口、分级 API Key 权限矩阵、Server-Sent Events（SSE）实时事件流与纯 Go MCP（Model Context Protocol）JSON-RPC 2.0 端点契约，并与机器可读规范 [`docs/openapi.yaml`](openapi.yaml)（OpenAPI 3.1.0，由 `internal/server/openapi_parity_test.go` 强制做双向路由一致性校验）保持严格一致。
 
-## 1. 通用约定与三层最小权限矩阵
+## 1. 通用约定与四层最小权限矩阵
 
 - **基础路径**：`/api/v1`
 - **编码格式**：请求与响应统一为 `application/json; charset=utf-8`（SSE 为 `text/event-stream; charset=utf-8`；诊断导出、离线比对 JSON/CSV 导出与本地命名修复脚本 `.sh` 附带 `Content-Disposition: attachment`）。
 - **双模鉴权与 Bearer 零回退原则**：
   - **管理员 Session Cookie**（`deck_session`，`HttpOnly + SameSite=Lax`，默认 `Secure=true`）：拥有全部只读、受控触发与高敏管理权限；
-  - **分级 Bearer API Key**（`Authorization: Bearer <API_KEY>`，前缀 `dk_live_`）：仅支持两级权限——`read`（默认最小权限）与 `operate`（显式授予受控触发权限，自动包含 `read`）；
+  - **分级 Bearer API Key**（`Authorization: Bearer <API_KEY>`，前缀 `dk_live_`）：默认只有 `read`。`operate`、`cloud_organize`、`cloud_recycle` 分别授权，每项只隐含 `read`。
   - **零回退规则**：请求一旦携带 `Authorization: Bearer ...` 头，则强制按 API Key 鉴权；密钥无效、过期或已吊销时直接返回 HTTP `401`（`unauthorized`），**绝不静默回退至浏览器 Session Cookie**。
 
-### 三层最小权限矩阵
+### 四层最小权限矩阵
 
-| 路由 / 能力层级 | `x-required-scope` | 匿名 | `read` API Key（默认） | `operate` API Key | 管理员 Session |
-| --- | --- | --- | --- | --- | --- |
-| 公开健康与登录（`GET /health`、`GET /auth/status`、`POST /auth/setup`、`POST /auth/login`） | `public` | 允许 | 允许 | 允许 | 允许 |
-| 只读查询、盘库审计、SSE 与诊断（`GET /capabilities`、`GET /events`、`GET /settings`、`GET /diagnostics/export`、`GET /accounts`、`GET /accounts/{id}`、`GET /accounts/{id}/dirs`、`GET /modules/{sync,insights,download,offline,notify}/*`） | `read` | `401` | **允许**（`accounts` 擦除 `app_id`） | **允许**（`accounts` 擦除 `app_id`） | **允许** |
-| Streamable HTTP MCP 入口（`POST /api/v1/mcp`） | `read`（内核按工具复检） | `401` | **仅 11 个只读工具**（调用写工具返 `-32003 insufficient_scope`） | **全部 17 个工具** | **全部 17 个工具** |
-| 受控触发与任务编排（`POST /accounts/{id}/probe`、`POST/PUT/PATCH/DELETE /modules/{sync,insights,download,offline}/*`） | `operate` | `401` | **`403 insufficient_scope`** | **允许**（`probe` 同样擦除 `app_id`） | **允许** |
-| 高敏管理（`POST /auth/logout`、`GET /auth/me`、`/api-keys*`、`PUT/PATCH /settings`、`POST /settings/password`、`POST/PUT/PATCH/DELETE /accounts*`、`/accounts/{id}/routing`、`/accounts/{id}/{openapi,cookie}/qr*`、`/accounts/{id}/cookie/import`、`/accounts/{id}/resume-risk`、`POST/PUT/PATCH/DELETE /modules/notify/*`） | `admin_session` | `401` | **`403 admin_session_required`** | **`403 admin_session_required`** | **允许** |
-| 云端删改已有文件 / 删除云端离线任务或文件 | 不存在 | 不存在 | 不存在 | 不存在 | 不存在 |
+公开入口包括 `GET /health`、`GET /auth/status`、`POST /auth/setup` 和 `POST /auth/login`。其他入口均需认证。下表按仅持有指定权限的密钥列示，组合密钥按显式授权取并集。
+
+| 能力与路径 | `x-required-scope` | `read` | `operate` | `cloud_organize` | `cloud_recycle` | 管理员会话 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 只读查询、账号摘要、实时目录与详情、计划和策略、盘库审计、SSE、诊断、MCP 入口 | `read` | 允许 | 允许 | 允许 | 允许 | 允许 |
+| 账号探活及同步、盘库、下载、离线任务触发与配置 | `operate` | 拒绝 | 允许 | 拒绝 | 拒绝 | 允许 |
+| 计划预览、执行、取消、重试 | `cloud_organize\|cloud_recycle` | 拒绝 | 拒绝 | 仅整理 | 仅回收 | 允许 |
+| 单条回收还原 | `cloud_recycle` | 拒绝 | 拒绝 | 拒绝 | 允许 | 允许 |
+| 会话管理、密钥管理、账号凭据和路由、全局设置修改、通知写入及文件管理策略修改 | `admin_session` | 拒绝 | 拒绝 | 拒绝 | 拒绝 | 允许 |
+
+竖线表示路由入口允许任一权限。服务端还要逐项核对，混合计划需要两项云端权限。管理员也受部署开关、账号策略、实时目录边界及计划确认约束。`auth.scopes` 对管理员仍显示 `read` 和 `operate`，同时返回 `is_admin=true`。
 
 - **错误响应格式**：
   ```json
@@ -33,7 +36,7 @@
   - 上游 405/429 限流、验证码或风控熔断窗口返回 HTTP `429`（`code: "risk_circuit_open"` 或 `"upstream_rate_limited"`）。
 - **核心安全红线**：
   - 任何接口均不返回明文 `access_token`、`refresh_token`、Cookie（`UID`/`CID`/`SEID`/`KID`）、通知加签 `secret`、原始 Webhook Token、API Key `key_hash` 或下载签名直链；API Key 调用 `/api/v1/accounts*` 时额外强制擦除 `app_id` 与 `openapi.app_id`；
-  - 严禁存在覆盖、删除、移动或静默重命名 115 远端已有文件的接口；本地源盘坚持 `:ro` 零写入；独立下载卷 `/downloads` 强制物理隔离，严禁写入 `/sources`、`/data` 或已配置 `local_root`。
+  - 仅独立 `fileops` 模块允许明确授权和确认后的整理、回收与单条还原，禁止永久删除、清空回收站及静默覆盖。本地源盘坚持 `:ro` 零写入；独立下载卷 `/downloads` 强制物理隔离，严禁写入 `/sources`、`/data` 或已配置 `local_root`。
 
 ---
 
@@ -91,9 +94,11 @@
       { "id": "sync", "name": "单向增量同步", "version": "0.1.0", "enabled": true, "required_capabilities": ["upload"], "provided_capabilities": ["upload"] },
       { "id": "insights", "name": "盘库与治理", "version": "0.2.0", "enabled": true, "required_capabilities": [], "provided_capabilities": ["insights", "export_dir"] },
       { "id": "download", "name": "校验补全下载", "version": "<module-version>", "enabled": true, "required_capabilities": ["download_url"], "provided_capabilities": ["download_url"] },
-      { "id": "offline", "name": "离线下载编排", "version": "<module-version>", "enabled": true, "required_capabilities": ["offline_task"], "provided_capabilities": ["offline_task"] }
+      { "id": "offline", "name": "离线下载编排", "version": "<module-version>", "enabled": true, "required_capabilities": ["offline_task"], "provided_capabilities": ["offline_task"] },
+      { "id": "fileops", "name": "云端文件管理", "version": "0.4.0", "enabled": true, "required_capabilities": ["cloud_fileops"], "provided_capabilities": ["cloud_fileops"] }
     ],
-    "capabilities": ["download_url", "export_dir", "insights", "notify", "offline_task", "upload"],
+    "fileops_enabled": false,
+    "capabilities": ["cloud_fileops", "download_url", "export_dir", "insights", "notify", "offline_task", "upload"],
     "accounts": [
       {
         "account_id": "uuid",
@@ -112,7 +117,13 @@
           "upload_resume": true,
           "export_dir": false,
           "download_url": true,
-          "offline_task": true
+          "offline_task": true,
+          "file_info": true,
+          "rename": true,
+          "move": true,
+          "recycle": true,
+          "recycle_list": true,
+          "recycle_revert": true
         }
       }
     ],
@@ -138,16 +149,17 @@
 
 所有端点均强制 `RequireAdminSession`，任何 API Key（含 `operate`）调用均返回 `403 admin_session_required`。
 - 密钥格式：`dk_live_` + 32 字节密码学随机 Base64 RawURL 字符串；明文 `secret_key` **仅在创建响应中展示一次**，数据库仅落盘 `key_prefix`（前 16 字符）与 SHA-256 哈希；
-- 合法 `scopes` 仅允许省略/`["read"]` 或 `["read", "operate"]`（传入 `["operate"]` 时自动归一化为 `["read", "operate"]`；传入 `admin`/`write`/`*` 一律返回 `400 invalid_input`）。
+- 合法 `scopes` 为 `read`、`operate`、`cloud_organize`、`cloud_recycle`。只有授予任一云端权限时才必须同时提交 `fileops_grant`。它绑定一个现存账号和 1 至 50 个不同的目录 CID，按十进制 uint64 字符串传递，禁止前导零。服务端将目录排序去重。无效权限、账号、目录或缺少绑定返回 `400 invalid_input`。
+- 整理密钥请求示例为 `{"name":"demo","scopes":["cloud_organize"],"fileops_grant":{"account_id":"demo","allowed_root_cids":["10"]}}`。密钥与管理员策略必须各自覆盖源目录和目标目录，双方的授权根可以嵌套。绑定限制云端写入，`read` 仍可读取历史与文件详情。
 
 | 方法与路径 | 权限 | 说明 | 请求体 | 响应 |
 | --- | --- | --- | --- | --- |
 | `GET /api/v1/api-keys` | `admin_session` | 列举全部 API Key 元数据（不含 `key_hash`/明文） | 无 | `200`: `{ "items": [APIKeyView] }` |
-| `POST /api/v1/api-keys` | `admin_session` | 签发新的分级 API Key 并一次性返回明文 `secret_key` | `{ "name": "MCP 只读助手", "scopes"?: ["read"], "expires_in_days"?: 90, "expires_at"?: "2027-01-01T00:00:00Z" }` | `201`: `{ "api_key": APIKeyView, "secret_key": "dk_live_..." }` |
+| `POST /api/v1/api-keys` | `admin_session` | 签发新的分级 API Key 并一次性返回明文 `secret_key` | `{ "name": "MCP 只读助手", "scopes"?: ["read"], "fileops_grant"?: FileOpsGrant, "expires_in_days"?: 90, "expires_at"?: "2027-01-01T00:00:00Z" }` | `201`: `{ "api_key": APIKeyView, "secret_key": "dk_live_..." }` |
 | `POST /api/v1/api-keys/{id}/revoke` | `admin_session` | 立即吊销指定 API Key（幂等，写入安全审计事件） | 无 | `200`: `{ "api_key": APIKeyView }` |
 | `DELETE /api/v1/api-keys/{id}` | `admin_session` | 永久删除指定 API Key 记录（写入安全审计事件） | 无 | `200`: `{ "ok": true }` |
 
-`APIKeyView` 字段：`id`、`name`、`key_prefix`、`scopes`（`["read"]` 或 `["read", "operate"]`）、`expires_at`、`revoked_at`、`last_used_at`、`created_at`、`active`。
+`APIKeyView` 字段：`id`、`name`、`key_prefix`、`scopes`、`fileops_grant`（仅云端授权密钥）、`expires_at`、`revoked_at`、`last_used_at`、`created_at`、`active`。
 
 ---
 
@@ -171,7 +183,8 @@
 | `POST /api/v1/accounts/{id}/cookie/import` | `admin_session` | 应急导入原始 Cookie | `{ "cookie": "...", "client_channel"? }` | `200`: `{ "account", "user_info" }` |
 | `POST /api/v1/accounts/{id}/probe` | `operate` | 手动探活并刷新空间配额（API Key 擦除 `app_id`） | 无 | `200`: `{ "account", "user_info" }` |
 | `POST /api/v1/accounts/{id}/resume-risk` | `admin_session` | 人工解除单账号风控熔断 | 无 | `200`: `{ "account": AccountView }` |
-| `GET /api/v1/accounts/{id}/dirs` | `read` | 只读列举 115 远端目录 | `?cid=0&offset=0&limit=200&only_dirs=false` | `200`: `DirListing` |
+| `GET /api/v1/accounts/{id}/dirs` | `read` | 只读列举 115 远端目录 | `?cid=0&offset=0&limit=200&only_dirs=false` | `200`: `DirListing`，原有字段外增加实际通道的 `capabilities` |
+| `GET /api/v1/accounts/{id}/files/{file_id}` | `read` | 实时核对文件或目录，按主体、策略和通道判断允许动作 | 十进制文件或目录 ID | `200`: `RemoteFileInspection`，含 `parent_cid`、`ancestors`、`name`、`is_dir`、`size`、`sha1`、`checksum_available`、`channel_used`、`allowed_operations`、`unavailable_reasons` |
 
 ---
 
@@ -205,7 +218,7 @@
 ## 6. 通知告警模块（`/api/v1/modules/notify`）
 
 - 支持渠道类型：`feishu`（飞书 v2 HMAC-SHA256 加签）、`webhook`（自定义 Header 与 HMAC 加签）。
-- 支持事件订阅：`auth_expired`、`risk_circuit`、`sync_failed`、`sync_conflict`、`insights_patrol`、**`download_task`**（v0.3 补全下载完成/失败脱敏摘要）、**`offline_task`**（v0.3 离线下载完成/失败脱敏摘要）；空数组 `[]` 表示订阅全部告警事件。
+- 支持事件订阅：`auth_expired`、`risk_circuit`、`sync_failed`、`sync_conflict`、`insights_patrol`、**`download_task`**（v0.3 补全下载完成/失败脱敏摘要）、**`offline_task`**（v0.3 离线下载完成/失败脱敏摘要）、`fileops`（计划完成、失败与还原计数）。空数组 `[]` 表示订阅全部告警事件。
 - **权限边界**：`GET` 需 `read`（仅返回脱敏元数据，不含 Webhook Token/Secret/Header 值）；全部写入与测试发送端点（`POST`/`PUT`/`PATCH`/`DELETE`）均为 **`admin_session` 独占**。
 
 | 方法与路径 | 权限 | 说明 | 响应 |
@@ -228,8 +241,9 @@
 | `POST /api/v1/settings/password` | `admin_session` | 修改管理员密码并吊销其他活跃会话 | `200`: `{ "ok": true }` |
 | `GET /api/v1/diagnostics/export` | `read` | 导出严格脱敏的系统诊断 JSON 快照附件 | `200`: `application/json` 附件 |
 
-### 诊断导出脱敏扩展（v0.3）
-`GET /api/v1/diagnostics/export` 在 v0.2 字段基础上新增三个严格脱敏节点：
+### 诊断导出脱敏扩展
+
+- `fileops` 仅返回 `enabled`、`total_plans`、`running_plans`、`interrupted_plans` 和 `summary` 聚合计数，省略目录授权、文件名、摘要、幂等键、回收凭据和明细。
 - `download`：`storage_status`（不含宿主机路径）、`summary`（任务/文件/字节聚合统计）与 `recent_tasks`（最近 20 条，不含 `dest_subdir` / 隐私文件名 / 签名直链）；
 - `offline`：`summary`（各状态计数）与 `recent_tasks`（最近 20 条，不含原始/脱敏离线 URL、passkey 或隐私文件名）；
 - `api_keys`：最近 100 条记录的 `total`、`active`、`revoked`、`expired` 统计及 `items`（仅 `id`/`name`/`key_prefix`/`scopes`/`active`/时间戳，**绝不输出 `key_hash` 或明文 Key**）；
@@ -350,11 +364,67 @@
 
 ---
 
-## 11. SSE 实时事件流（`GET /api/v1/events`，`read`）
+## 11. 云端文件管理（`/api/v1/modules/fileops`）
+
+模块始终挂载以便读取历史。`fileops_enabled` 反映部署开关 `DECK_ENABLE_CLOUD_FILEOPS`，默认 `false`。按权限检查后，开关关闭时本模块的写请求（含管理员策略更新）均返回 `409 fileops_disabled`。模块元数据中的 `enabled` 和账号能力位只表示路由和协议支持。
+
+| 相对路径 | 请求与限制 | 成功响应 |
+| --- | --- | --- |
+| `GET /policies/{account_id}` | `read`，缺省禁用 | `200 FileOpsPolicy` |
+| `PUT /policies/{account_id}` | 仅管理员会话。全量替换 `enabled`、`allowed_root_cids`、`allowed_actions`、`allow_recycle`、`max_batch_items`。启用时根列表非空，包含 `"0"` 时必须传 `confirm_root_cid_zero=true`。批量默认 200，上限 2000 | `200 FileOpsPolicy` |
+| `POST /plans` | 整理需 `cloud_organize`，回收需 `cloud_recycle`。任选一种输入模式，可传 `preview_idempotency_key`。只保存本地预览 | `201 FileOpsPlan` |
+| `GET /plans` | `read`，可按 `account_id`、`status` 分页 | `200`，计划摘要页，`planned_mkdirs` 为 `null` |
+| `GET /plans/{id}` | `read` | `200 FileOpsPlan`，含全部条目 |
+| `GET /plans/{id}/items` | `read`，按条目 `status` 分页 | `200`，计划明细页 |
+| `POST /plans/{id}/execute` | 由预览主体提交 `plan_digest`、`idempotency_key`。含回收项时同时提供 `confirm_recycle=true` 和与预览 `recycle_count` 相同的 `expected_recycle_count` | `202 FileOpsPlan` |
+| `POST /plans/{id}/cancel` | 原主体提交空请求，停止后续步骤，已执行动作保留 | `200 FileOpsPlan` |
+| `POST /plans/{id}/retry-failed` | 原主体重试已确认计划的失败或中断步骤，可传 `idempotency_key` | `202 FileOpsPlan` |
+| `POST /plans/{id}/items/{item_id}/revert` | `cloud_recycle`，空请求，仅凭本地计划条目核验回收记录、原目录授权和重名冲突 | `200 FileOpsPlanItem` |
+
+分页返回 `{items,total,page,page_size}`。`page` 从 1 起，`page_size` 默认 50、最大 200，可用 `limit` 替代。计划预览、执行、重试与取消都检查动作授权。幂等键最多 256 字节，重试请求可使用独立键。执行确认绑定预览摘要、主体和有效期（默认 30 分钟）。进程重启后运行中的计划标记为 `interrupted`，由原主体主动重试。
+
+### 预览与复核
+
+显式模式只处理 `items` 中选中的文件。`mkdir` 不传 `file_id`，其余动作需要非零、无前导零的十进制源文件 ID。`rename` 可在原目录只传新名称，`move` 保持原名，`move_and_rename` 同时指定目标和新名称，`recycle` 只接受源文件 ID。
+
+目标父目录 `target_parent_cid` 与根目录 `target_root_cid` 互斥。只要指定 `target_rel_path`，就必须传 `target_root_cid`，即使同时提供了 `target_name`。相对路径包含最终名称，若另传名称则必须与末段一致。
+
+```json
+{
+  "account_id": "demo",
+  "items": [
+    {"action": "move_and_rename", "file_id": "21", "target_root_cid": "10", "target_rel_path": "Season 01/episode.mkv"},
+    {"action": "recycle", "file_id": "22"}
+  ]
+}
+```
+
+比对模式改传 `{"account_id":"demo","compare_run_id":"run-demo","compare_item_ids":[7],"target_root_cid":"10"}`。只接受已完成批次的显式条目。默认 `action=organize`，从 `matched` 或 `moved_or_renamed` 取相对路径。`action=recycle` 只接受 `remote_only`，可省略目标根。两种模式互斥。
+
+预览先核对 `channel_planned`、`planned_mkdirs`、`preserved_siblings` 和每项前像、目标、冲突原因。执行前再次核对实时祖先链、文件 ID、父目录、名称、大小和可用 SHA-1。`checksum_available=false` 时使用前四项。来源变化或目标重名时跳过，结果不确定时标记 `needs_manual`。成功回收后读取 `recycle_item_id` 和 `recovery_hint`，受控还原使用本地 `item_id`。禁止永久删除和清空回收站。
+
+### 通道与错误处理
+
+OpenAPI 使用开放平台的详情、单文件更新、移动和回收站接口。Cookie 通道对未命中的文件另查目录，改名与移动每次只传一个文件，单项还原使用独立的回收记录参数。详见[双通道协议核验](protocol-spike-v0.4.md)。预览锁定通道，写入不会自动切换通道。
+
+| HTTP | 主要错误码与含义 |
+| --- | --- |
+| 400 / 404 | `invalid_input`、`root_confirmation_required`、`batch_limit_exceeded` 或 `not_found` |
+| 403 | `insufficient_scope`、`admin_session_required`、`policy_disabled`、`action_not_allowed`、`recycle_not_authorized`、`out_of_authorized_scope` |
+| 409 | `channel_not_configured`、`channel_capability_unsupported`、`ancestor_verification_unavailable`、`invalid_file_response` 或 `upstream_auth_expired` |
+| 409 | `plan_expired`、`plan_digest_mismatch`、`invalid_plan_state`、`idempotency_conflict` 或 `recycle_confirmation_required` |
+| 409 | `recycle_bin_password_locked`、`recycle_recoverability_unconfirmed` 或 `recycle_warning`，不能确认可恢复时拒绝回收 |
+| 429 | `risk_circuit_open`，风控中断时查看 `paused_risk` 及逐项记录 |
+
+异步执行已返回 `202` 时，从计划状态与明细 `reason_code` 读取后续结果，包括 `source_changed`、`target_name_exists` 和 `result_unconfirmed`。
+
+---
+
+## 12. SSE 实时事件流（`GET /api/v1/events`，`read`）
 
 建立持久 HTTP 流（`Content-Type: text/event-stream; charset=utf-8`），支持管理员 Session Cookie 与 Bearer API Key（`read` 及以上），连接建立立即下发 `connected` 握手帧并默认每 15 秒推送 `heartbeat`。
 
-### 推送事件类型清单（v0.1 + v0.2 + v0.3）
+### 推送事件类型清单
 
 | `event` 名称 | 触发时机 | `payload` 核心字段 |
 | --- | --- | --- |
@@ -366,18 +436,20 @@
 | `download.progress` | 单文件取链、Range 下载、SHA-1 校验与原子提交节流进度（v0.3） | `task_id`, `item_id`, `account_id`, `rel_path`, `phase`, `channel`, `downloaded_bytes`, `expected_size`, `task_downloaded_bytes`, `task_total_bytes`, `bytes_per_second`, `resumed`, `timestamp`（严禁含签名直链或宿主机路径） |
 | `download.task_updated` | 下载任务创建、暂停、恢复、取消或终态变更（v0.3） | `task_id`, `account_id`, `status`, `task`（`Task` 对象） |
 | `download.task_completed` / `download.task_failed` | 下载任务完成或失败（同步由 `notify` 模块按 `download_task` 脱敏分发，v0.3） | `task_id`, `task_name`, `account_id`, `status`, `total_files`, `completed_files`, `skipped_files`, `conflict_files`, `failed_files`, `total_bytes`, `downloaded_bytes`, `error_message` |
+| `fileops.plan_updated` | 计划进度 | `plan_id`、`status` 与七项计数 |
+| `fileops.plan_completed` / `fileops.plan_failed` / `fileops.item_reverted` | 文件管理订阅事件 | `total_items`、`planned_mkdir_count`、`succeeded_count`、`skipped_count`、`failed_count`、`needs_manual_count`、`reverted_count` |
 | `offline.task_updated` | 离线任务提交或远端对账状态更新（v0.3） | `task_id`, `account_id`, `status`, `task`（`OfflineTask` 对象，来源 URL 已脱敏） |
 | `offline.task_completed` / `offline.task_failed` | 离线任务完成或失败（原子去重，同步由 `notify` 模块按 `offline_task` 脱敏分发，v0.3） | `task_id`, `account_id`, `status`, `url_scheme`, `progress_percent`, `size_bytes`, `completed_count`, `failed_count`, `error_message` |
 
 ---
 
-## 12. 纯 Go MCP Server（`POST /api/v1/mcp` 与 `stdio` 桥接，v0.3 新增）
+## 13. 纯 Go MCP Server（`POST /api/v1/mcp` 与 `stdio` 桥接，v0.3 新增）
 
 115Deck 内置纯 Go 零外部依赖 MCP JSON-RPC 2.0 协议引擎（兼容 `protocolVersion` `2025-03-26` 与 `2024-11-05`），通过两种形态对外服务：
 1. **Streamable HTTP**：`POST http://127.0.0.1:8115/api/v1/mcp`（携带 `Authorization: Bearer <YOUR_API_KEY>` 或管理员 Session Cookie）；通知类消息（无 `id`，如 `notifications/initialized`）返回 `202 Accepted` 空响应体；
 2. **`StdioBridge`（`internal/mcp/stdio.go`）**：供同二进制 `115deck mcp` 命令复用，逐行桥接 `stdin`/`stdout` JSON-RPC 2.0 帧至服务端 `POST /api/v1/mcp`（所有诊断错误仅输出至 `stderr`，天然共享单真源鉴权且无 `flock` 冲突）。
 
-### 最小权限工具目录（11 只读 + 6 受控触发，零越权工具）
+### 最小权限工具目录（13 只读 + 6 受控触发 + 5 独立授权的云端工具）
 
 | 工具名 | 最低 Scope | 能力说明 |
 | --- | --- | --- |
@@ -398,10 +470,25 @@
 | `deck_start_naming_audit` | `operate` | 异步启动本地或云端命名深度体检 |
 | `deck_create_download_task` | `operate` | 创建补全下载任务（`file` / `dir` / `compare_remote_only`，严格受 `/downloads` `PathGuard` 约束） |
 | `deck_submit_offline_task` | `operate` | 批量提交离线下载链接（仅新增，严禁云端删改） |
+| `deck_inspect_remote_file` | `read` | 必传 `account_id`、`file_id`，返回实时核对详情 |
+| `deck_get_fileops_plan` | `read` | 省略 `plan_id` 时列出近期计划摘要，支持 `account_id`、`limit`。传入时返回 `{plan,items,total,page,page_size,has_more}`，`plan` 不重复包含条目。两种模式均可按 `status`、`page`、`page_size` 筛选分页 |
+| `deck_preview_cloud_fileops` | 按动作 | 参数与 `POST /plans` 一致，预览不写云端 |
+| `deck_execute_cloud_fileops` | 按动作 | 必传 `plan_id`、`plan_digest`、`idempotency_key`。涉及回收时还须传 `confirm_recycle=true` 和 `expected_recycle_count` |
+| `deck_retry_cloud_fileops_failed` | 按动作 | 必传 `plan_id`，可传 `idempotency_key` |
+| `deck_cancel_cloud_fileops` | 按动作 | 必传 `plan_id` |
+| `deck_revert_cloud_recycle_item` | `cloud_recycle` | 必传 `plan_id` 和本地 `item_id` |
 
-> **双层强校验与零越权红线**：
-> - 使用 `read` API Key 调用 `tools/list` 时**仅返回上述 11 个只读工具**；即使绕过列表直接 `tools/call` 任意 `operate` 工具，内核也会强制拒绝并返回 JSON-RPC 错误码 `-32003`（`data.code = "insufficient_scope"`）。
-> - 永久不注册任何云端删改文件、改密、凭据导入/删除、读取明文 Token/Cookie、修改通知敏感配置或 API Key CRUD 工具。
+`tools/list` 对 `read` 仅显示 13 个工具，`operate` 增加 6 个。开启部署开关后，任一云端权限增加预览、执行、重试和取消，`cloud_recycle` 另增加还原。管理员会话在开启时可见全部 24 个工具。没有修改授权策略、管理密钥和凭据、永久删除或清空回收站的工具。
+
+`tools/call` 每次重新检查权限及开关。权限不足返回 `-32003 insufficient_scope`，具备权限但部署未启用返回 `-32003 fileops_disabled`。业务失败返回 `result.isError=true`，`content[0].text` 为含 `error.code` 的 JSON。所有工具结果都经过脱敏。
+
+### MCP 计划分页核对
+
+HTTP 和 stdio 使用相同分页规则。预览、执行、重试和取消都在顶层返回 `plan_id`、`plan_digest`、整份计划的计数和明细首页。预览后按以下步骤核对。
+
+1. 检查 `items`、`planned_mkdirs` 和 `preserved_siblings`。三组明细分别按同一页码和每页条数切片。保留项按名称分页，跨页的同一父目录保留原始 `count`，空组占一条。
+2. 如果 `has_more=true`，向 `deck_get_fileops_plan` 传入 `plan_id`、下一页 `page` 和首页返回的 `page_size`。核对 `plan.plan_digest`，读取顶层 `items` 和 `plan` 内的目录、保留项。即使条目已经读完，仍要继续到 `has_more=false`。详情的 `status` 和 `total` 仅针对条目，确认前应无筛选地核对全部明细。
+3. 每页默认 50 条，最多 200 条。为适配 4 MiB 帧上限，转义后过大的首页会自动缩小。若后续页超限，服务返回 `-32602`，请减小 `page_size` 并从第 1 页重新查询同一计划。
 
 ### CLI 与 stdio
 
