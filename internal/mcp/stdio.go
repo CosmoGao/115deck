@@ -18,7 +18,8 @@ import (
 )
 
 const (
-	defaultBridgeHTTPTimeout = 60 * time.Second
+	// DefaultBridgeHTTPTimeout 是 stdio 桥接器转发单帧的默认 HTTP 超时。
+	DefaultBridgeHTTPTimeout = 60 * time.Second
 	maxStdioFrameBytes       = 4 << 20 // 4 MiB
 )
 
@@ -56,7 +57,7 @@ func NewStdioBridge(cfg StdioBridgeConfig) (*StdioBridge, error) {
 	}
 	hc := cfg.HTTPClient
 	if hc == nil {
-		hc = &http.Client{Timeout: defaultBridgeHTTPTimeout}
+		hc = &http.Client{Timeout: DefaultBridgeHTTPTimeout}
 	}
 	stdin := cfg.Stdin
 	if stdin == nil {

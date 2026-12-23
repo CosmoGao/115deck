@@ -310,6 +310,8 @@ Streamable HTTP 客户端可直接配置下列地址与请求头。跨主机请�
 115deck fileops status --plan-id "$PLAN_ID" --items --json
 ```
 
+Cookie 通道可能需要逐级核实目录归属，每次补查都计入账号限流。`115deck mcp` 的 stdio 桥接每帧默认等待服务端响应 60 秒，其他 CLI 命令默认 30 秒。目录较深或批量较大时，可用 `115deck mcp --timeout 2m` 延长等待时间，并检查 MCP 客户端自身的超时设置。
+
 使用 Streamable HTTP 或 `115deck mcp` stdio 桥接时，初始化后发送以下请求即可预览相同操作。
 
 ```json

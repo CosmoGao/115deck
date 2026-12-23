@@ -496,6 +496,8 @@ HTTP 和 stdio 使用相同分页规则。预览、执行、重试和取消都�
 
 `115deck status --json` 返回 `health` 和 `capabilities` 两个对象。CLI 与 `115deck mcp` 使用 `DECK_SERVER_URL`（默认 `http://127.0.0.1:8115`）和 `DECK_API_KEY`，也可使用全局参数 `--server`、`--api-key`。建议用客户端密钥管理器注入，避免在命令行传递明文。每条 stdio 消息独占一行，通知不产生响应。`tools/call` 越权拒绝是 HTTP 200 响应里的 JSON-RPC `error`，REST 写接口越权则直接返回 HTTP 403。配置示例见[接入指南](../README.zh-CN.md)。
 
+`115deck mcp` 对每帧发往 `POST /api/v1/mcp` 的 HTTP 请求单独计时，默认超时为 60 秒。其他 CLI 命令（含 `fileops preview`）默认 30 秒。可在命令前后用 `--timeout` 指定正时长，例如 `115deck --timeout 2m mcp` 和 `115deck mcp --timeout 2m` 等效。Cookie 预览逐级补查目录时，每次读取仍占用账号配额。大批量或深层目录可能需要更长时间，直连 Streamable HTTP 的客户端需自行设置超时。
+
 ### Streamable HTTP MCP 调用示例
 
 1. **握手初始化（`initialize`）**：

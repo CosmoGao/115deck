@@ -15,7 +15,7 @@ func rootHelpText() string {
   --server <url>        服务端地址（环境变量 DECK_SERVER_URL，默认 http://127.0.0.1:8115）
   --api-key <key>       分级 API Key（环境变量 DECK_API_KEY，通过 Bearer 头发送，永不回显）
   --json                以结构化 JSON 输出至 stdout（便于脚本与 jq 管道消费）
-  --timeout <duration>  HTTP 请求超时时间（默认 30s）
+  --timeout <duration>  单次 HTTP 请求超时（mcp 默认 60s，其他命令默认 30s）
   -h, --help            显示命令帮助
 
 命令分组 (Commands):
@@ -206,7 +206,7 @@ POST /api/v1/mcp 端点。
   --transport <mode>    传输协议，仅支持 stdio（默认 stdio）
   --server <url>        115Deck 服务端地址（环境变量 DECK_SERVER_URL，默认 http://127.0.0.1:8115）
   --api-key <key>       分级 API Key（必填，或通过 DECK_API_KEY 提供；read 默认仅暴露只读工具）
-  --timeout <duration>  单次 MCP 请求上游 HTTP 超时（默认 30s）
+  --timeout <duration>  每帧转发至 115Deck 服务端的 HTTP 超时（默认 60s）
 
 约束:
   - stdout 严格仅输出合法单行 JSON-RPC 2.0 响应帧；

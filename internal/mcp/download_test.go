@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/CosmoGao/115deck/internal/cli"
 	"github.com/CosmoGao/115deck/internal/download"
 	"github.com/CosmoGao/115deck/internal/mcp"
 )
@@ -29,14 +30,14 @@ func (c mcpTestClient) rpc(t *testing.T, key, method string, params, result any)
 	}
 	var out bytes.Buffer
 	if c.transport == "stdio" {
-		bridge, err := mcp.NewStdioBridge(mcp.StdioBridgeConfig{
-			ServerURL: c.server.URL, APIKey: key, Stdin: bytes.NewReader(append(frame, '\n')), Stdout: &out,
+		// 走实际命令分发，覆盖 CLI 创建的 HTTP 客户端、超时和响应校验。
+		var diag bytes.Buffer
+		code := cli.Run(t.Context(), []string{"mcp", "--server", c.server.URL, "--api-key", key}, cli.IO{
+			Stdin: bytes.NewReader(append(frame, '\n')), Stdout: &out, Stderr: &diag,
+			Getenv: func(string) string { return "" },
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := bridge.Run(t.Context()); err != nil {
-			t.Fatal(err)
+		if code != cli.ExitOK || diag.Len() != 0 {
+			t.Fatalf("mcp stdio 退出码 %d，诊断 %s", code, diag.String())
 		}
 	} else {
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, c.server.URL+"/api/v1/mcp", bytes.NewReader(frame))

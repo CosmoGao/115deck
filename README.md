@@ -310,6 +310,8 @@ Inject the scoped key as `DECK_API_KEY` as described above. For this fictional e
 115deck fileops status --plan-id "$PLAN_ID" --items --json
 ```
 
+The Cookie channel may need to verify each parent folder separately. Every lookup counts toward the account rate limit. The `115deck mcp` stdio bridge allows 60 seconds per HTTP request by default. Other CLI commands default to 30 seconds. For deeper folders or larger batches, use `115deck mcp --timeout 2m` and check your MCP client's own timeout.
+
 For the same preview over Streamable HTTP or `115deck mcp` stdio, send this request after initialization.
 
 ```json

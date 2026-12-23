@@ -20,6 +20,7 @@ import (
 	"github.com/CosmoGao/115deck/internal/provider"
 	"github.com/CosmoGao/115deck/internal/provider/cookie"
 	"github.com/CosmoGao/115deck/internal/provider/openapi"
+	"github.com/CosmoGao/115deck/internal/risk"
 	"github.com/CosmoGao/115deck/internal/server/fileopstest"
 )
 
@@ -40,6 +41,7 @@ func (sampleCredentials) RefreshAccessToken(context.Context, int64) (string, int
 type ancestorCloud struct {
 	mode                            string
 	fileAncestor                    atomic.Bool
+	getCount                        atomic.Int32
 	movedTo, locked, probes, writes atomic.Int32
 }
 
@@ -52,6 +54,7 @@ func (c *ancestorCloud) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	c.getCount.Add(1)
 	q := r.URL.Query()
 	if r.URL.Path == "/open/folder/get_info" && c.mode == "openapi" {
 		fmt.Fprint(w, `{"state":true,"data":{"file_id":21,"file_name":"one.txt","file_category":1,"parent_id":11,"size_byte":24}}`)
@@ -151,6 +154,11 @@ type ancestorEnv struct {
 
 func newAncestorEnv(t *testing.T, mode string) *ancestorEnv {
 	t.Helper()
+	return newAncestorEnvWithGuard(t, mode, fileopstest.FastGuard())
+}
+
+func newAncestorEnvWithGuard(t *testing.T, mode string, guard *risk.Guard) *ancestorEnv {
+	t.Helper()
 	upstream := &ancestorCloud{mode: mode}
 	srv := httptest.NewServer(upstream)
 	t.Cleanup(func() {
@@ -163,7 +171,7 @@ func newAncestorEnv(t *testing.T, mode string) *ancestorEnv {
 	if mode == "openapi" {
 		client = openapi.NewClient(openapi.Config{APIBaseURL: srv.URL, TokenSource: sampleCredentials{}})
 	}
-	env := fileopstest.NewWithProvider(t, true, client)
+	env := fileopstest.NewWithProvider(t, true, client, guard)
 	_, err := env.Ops.UpdatePolicy(t.Context(), fileops.ActorAuth{IsAdmin: true}, "demo", fileops.UpdatePolicyRequest{Policy: fileops.Policy{
 		Enabled: true, AllowedRootCIDs: []string{"10"}, AllowedActions: []string{"mkdir", "rename", "move", "move_and_rename"}, AllowRecycle: true,
 	}})
@@ -277,6 +285,25 @@ func TestCookieAncestorTransports(t *testing.T) {
 	}
 }
 
+func TestCookieAncestorStdioDefaultRate(t *testing.T) {
+	if testing.Short() {
+		t.Skip("默认单账号限流下两批预览需要约一分钟")
+	}
+	for _, mode := range []string{"category", "breadcrumb", "walk", "sort"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			e := newAncestorEnvWithGuard(t, mode, risk.NewGuard(risk.Config{}))
+			start := time.Now()
+			checkAncestorPlans(t, e, "stdio")
+			// 两批共用一个账号。首个令牌可立即使用，其余每次读取都要等待配额。
+			reads := e.upstream.getCount.Load()
+			if elapsed := time.Since(start); elapsed < time.Duration(reads-1)*time.Second {
+				t.Fatalf("%d 次读取仅耗时 %v，未遵守默认限流", reads, elapsed)
+			}
+		})
+	}
+}
+
 func organizeSampleItems() []fields {
 	return []fields{
 		{"action": "rename", "file_id": "22", "target_name": "new.txt"},
@@ -331,6 +358,10 @@ func checkAncestorPlans(t *testing.T, e *ancestorEnv, transport string) {
 		}
 		if plan.PlanDigest == "" || plan.ChannelPlanned != provider.ChannelCookie || len(plan.Items) != len(items) || len(plan.PreservedSiblings) != 1 || plan.PreservedSiblings[0].ParentCID != "11" {
 			t.Fatalf("预览不符 %+v", plan)
+		}
+		stored, err := e.Ops.GetPlan(t.Context(), plan.ID)
+		if err != nil || stored.PlanDigest != plan.PlanDigest {
+			t.Fatalf("预览摘要与保存的计划不一致，错误 %v", err)
 		}
 		for i, item := range plan.Items {
 			if item.Status != "planned" || item.Action != items[i]["action"] || item.FileID != items[i]["file_id"] || item.BeforeParentCID != "11" || item.BeforePathDisplay != "demo/input/"+item.BeforeName {
