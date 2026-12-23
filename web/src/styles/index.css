@@ -405,6 +405,12 @@ body {
   flex-shrink: 0;
 }
 
+.deck-btn.deck-btn-wrap {
+  flex-shrink: 1;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .deck-btn.deck-menu-trigger {
   display: none;
 }
@@ -977,6 +983,18 @@ body {
   text-align: right;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+/* 抵消按钮边框的缩进，让图标与表头、普通文件对齐，同时保留高对比度边框。 */
+.deck-btn.deck-dir-entry {
+  width: 100%;
+  min-width: 8em;
+  justify-content: flex-start;
+  margin-inline-start: calc(-1 * var(--border-width));
+  padding-inline: 0;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .deck-table-caption-sr {

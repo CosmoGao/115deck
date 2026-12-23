@@ -127,6 +127,7 @@ export function RemoteDirPickerModal({
           </Button>
           <Button
             variant="primary"
+            className="deck-btn-wrap"
             onClick={() => {
               const cid = manualCid.trim() || currentCrumb.cid || "0";
               const display = manualDisplay.trim() || currentPath;
@@ -143,11 +144,12 @@ export function RemoteDirPickerModal({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <nav aria-label="115 远端目录路径" className="flex flex-wrap items-center gap-1 min-w-0">
             {crumbs.map((c, idx) => (
-              <span key={`${c.cid}-${idx}`} className="inline-flex items-center gap-1">
-                {idx > 0 ? <IconChevronRight size={16} className="deck-text-muted" /> : null}
+              <span key={`${c.cid}-${idx}`} className="inline-flex min-w-0 items-center gap-1">
+                {idx > 0 ? <IconChevronRight size={16} className="deck-text-muted shrink-0" /> : null}
                 <Button
                   variant={idx === crumbs.length - 1 ? "secondary" : "ghost"}
                   compact
+                  className="deck-btn-wrap"
                   onClick={() => jumpCrumb(idx)}
                   aria-current={idx === crumbs.length - 1 ? "location" : undefined}
                 >
@@ -194,7 +196,7 @@ export function RemoteDirPickerModal({
             <span className="deck-text-muted">正在从 115 拉取子目录…</span>
           </div>
         ) : entries.length === 0 ? (
-          <div className="deck-subpanel deck-text-muted">
+          <div className="deck-subpanel deck-text-muted wrap-anywhere">
             当前目录（<span className="font-mono-code">{currentPath}</span>，CID:
             <span className="font-mono-code"> {currentCrumb.cid}</span>）下无子目录，可直接点击右下角确认选择此目录。
           </div>
@@ -216,14 +218,10 @@ export function RemoteDirPickerModal({
                 {entries.map((entry) => (
                   <tr key={entry.file_id}>
                     <td>
-                      <button
-                        type="button"
-                        className="deck-btn deck-btn-ghost deck-btn-compact w-full justify-start"
-                        onClick={() => enterDir(entry)}
-                      >
+                      <Button variant="ghost" compact className="deck-dir-entry" onClick={() => enterDir(entry)}>
                         <IconFolder size={16} />
-                        <span className="break-all text-left">{entry.name}</span>
-                      </button>
+                        <span>{entry.name}</span>
+                      </Button>
                     </td>
                     <td className="font-mono-code">{entry.file_id}</td>
                     <td className="deck-text-muted whitespace-nowrap">{formatDateTime(entry.updated_at)}</td>
