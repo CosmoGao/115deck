@@ -1979,6 +1979,7 @@ func TestV03ServerModulesPermissionMatrixAPIKeysMCPAndDiagnostics(t *testing.T) 
 		{http.MethodGet, "/api/v1/capabilities"},
 		{http.MethodGet, "/api/v1/api-keys"},
 		{http.MethodPost, "/api/v1/api-keys"},
+		{http.MethodPatch, "/api/v1/api-keys/demo"},
 		{http.MethodPost, "/api/v1/mcp"},
 		{http.MethodGet, "/api/v1/modules/download/summary"},
 		{http.MethodGet, "/api/v1/modules/download/storage-status"},
@@ -2124,12 +2125,31 @@ func TestV03ServerModulesPermissionMatrixAPIKeysMCPAndDiagnostics(t *testing.T) 
 	}
 	_ = json.Unmarshal(raw, &tempKeyCreated)
 
+	keyURL := ts.URL + "/api/v1/api-keys/" + tempKeyCreated.APIKey.ID
+	change := map[string]any{"scopes": []string{"operate"}}
+	resp, raw = doAuthAPIReq(t, http.MethodPatch, keyURL, adminCookie, tempKeyCreated.SecretKey, change)
+	assertAPIErrorCode(t, "bearer cannot edit even with session", resp, raw, http.StatusForbidden, "admin_session_required")
+	resp, raw = doAuthAPIReq(t, http.MethodPatch, keyURL, adminCookie, "", map[string]any{"scopes": []string{"read"}, "name": "changed"})
+	assertAPIErrorCode(t, "reject unrelated fields", resp, raw, http.StatusBadRequest, "bad_request")
+	resp, raw = doAuthAPIReq(t, http.MethodPatch, keyURL, adminCookie, "", map[string]any{})
+	assertAPIErrorCode(t, "require explicit scopes", resp, raw, http.StatusBadRequest, "invalid_input")
+	resp, raw = doAuthAPIReq(t, http.MethodPatch, keyURL, adminCookie, "", change)
+	var updated struct {
+		APIKey authweb.APIKeyView `json:"api_key"`
+	}
+	if resp.StatusCode != http.StatusOK || json.Unmarshal(raw, &updated) != nil || updated.APIKey.ID != tempKeyCreated.APIKey.ID ||
+		!reflect.DeepEqual(updated.APIKey.Scopes, []authweb.Scope{authweb.ScopeRead, authweb.ScopeOperate}) ||
+		strings.Contains(string(raw), "secret_key") || strings.Contains(string(raw), "key_hash") || strings.Contains(string(raw), tempKeyCreated.SecretKey) {
+		t.Fatalf("unexpected permission update response (status %d)", resp.StatusCode)
+	}
 	resp, raw = doAuthAPIReq(t, http.MethodPost, ts.URL+"/api/v1/api-keys/"+tempKeyCreated.APIKey.ID+"/revoke", adminCookie, "", nil)
 	if resp.StatusCode != http.StatusOK || strings.Contains(string(raw), `"active":true`) {
 		t.Fatalf("revoke api key failed: %d %s", resp.StatusCode, string(raw))
 	}
 	resp, raw = doAuthAPIReq(t, http.MethodGet, ts.URL+"/api/v1/capabilities", nil, tempKeyCreated.SecretKey, nil)
 	assertAPIErrorCode(t, "revoked api key must be 401", resp, raw, http.StatusUnauthorized, "unauthorized")
+	resp, raw = doAuthAPIReq(t, http.MethodPatch, keyURL, adminCookie, "", change)
+	assertAPIErrorCode(t, "reject revoked key changes", resp, raw, http.StatusConflict, "api_key_inactive")
 
 	// Bearer 零回退原则：即使同时附带有效 Admin Session Cookie，失效 Bearer 也绝不回退至 Cookie。
 	resp, raw = doAuthAPIReq(t, http.MethodGet, ts.URL+"/api/v1/capabilities", adminCookie, tempKeyCreated.SecretKey, nil)
@@ -2141,6 +2161,8 @@ func TestV03ServerModulesPermissionMatrixAPIKeysMCPAndDiagnostics(t *testing.T) 
 	}
 	resp, raw = doAuthAPIReq(t, http.MethodPost, ts.URL+"/api/v1/api-keys/"+tempKeyCreated.APIKey.ID+"/revoke", adminCookie, "", nil)
 	assertAPIErrorCode(t, "revoke deleted key should 404", resp, raw, http.StatusNotFound, "not_found")
+	resp, raw = doAuthAPIReq(t, http.MethodPatch, keyURL, adminCookie, "", change)
+	assertAPIErrorCode(t, "update deleted key should 404", resp, raw, http.StatusNotFound, "not_found")
 
 	// GET /api/v1/api-keys 仅返回元数据，严禁包含明文密钥或 key_hash。
 	resp, raw = doAuthAPIReq(t, http.MethodGet, ts.URL+"/api/v1/api-keys", adminCookie, "", nil)
@@ -2301,6 +2323,7 @@ func TestV03ServerModulesPermissionMatrixAPIKeysMCPAndDiagnostics(t *testing.T) 
 		{http.MethodPost, "/api/v1/auth/logout", nil},
 		{http.MethodGet, "/api/v1/api-keys", nil},
 		{http.MethodPost, "/api/v1/api-keys", map[string]any{"name": "hijack"}},
+		{http.MethodPatch, "/api/v1/api-keys/" + readKeyCreated.APIKey.ID, change},
 		{http.MethodPost, "/api/v1/api-keys/" + readKeyCreated.APIKey.ID + "/revoke", nil},
 		{http.MethodDelete, "/api/v1/api-keys/" + readKeyCreated.APIKey.ID, nil},
 		{http.MethodPut, "/api/v1/settings", map[string]any{"theme": "dark"}},

@@ -1776,6 +1776,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify(input),
     }),
+  updateApiKeyPermissions: (id: string, input: Pick<ApiKeyView, "scopes" | "fileops_grant">) =>
+    requestJSON<{ api_key: ApiKeyView }>(`/api/v1/api-keys/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    }),
   revokeApiKey: (id: string) =>
     requestJSON<{ api_key: ApiKeyView }>(`/api/v1/api-keys/${encodeURIComponent(id)}/revoke`, {
       method: "POST",

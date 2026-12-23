@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- Administrators can edit an active API key’s scopes, cloud account and root directories in Settings. Existing clients use the new permissions on their next request without replacing the key.
+
 ## [0.4.0] - 2026-12-22
 
 **115Deck v0.4.0** adds opt-in cloud file management. Sync remains append-only and Insights stays read-only.

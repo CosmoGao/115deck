@@ -219,7 +219,11 @@ chown -R 10001:10001 /share/Container/115deck/data
 
 ### 分级 API Key 与同二进制 CLI
 
-在「设置 → API Key 与 CLI / MCP」签发默认 `read` 密钥，选好有效期并立即将一次性明文存入密钥管理器。每个调用方使用独立密钥，丢失时吊销并重新签发。通过密钥管理器将 `DECK_API_KEY` 注入当前客户端进程。以下命令可使用本机二进制，或在命令前加 `docker compose exec -T -e DECK_API_KEY 115deck` 并将程序名换为 `/usr/local/bin/115deck`。
+在「设置 → API Key 与 CLI / MCP」签发默认 `read` 密钥，选好有效期并立即将一次性明文存入密钥管理器。每个调用方使用独立密钥，丢失时吊销并重新签发。
+
+管理员可在列表中点击生效中密钥的「修改权限」，调整权限、绑定账号和授权目录。保存后从下次请求起生效，密钥和到期时间不变，客户端无需重新配置。
+
+通过密钥管理器将 `DECK_API_KEY` 注入当前客户端进程。以下命令可使用本机二进制，或在命令前加 `docker compose exec -T -e DECK_API_KEY 115deck` 并将程序名换为 `/usr/local/bin/115deck`。
 
 ```bash
 export DECK_SERVER_URL=http://127.0.0.1:8115

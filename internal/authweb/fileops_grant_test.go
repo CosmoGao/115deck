@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func newGrantService(t *testing.T) *Service {
@@ -211,6 +212,91 @@ func TestFileOpsGrantLifecycle(t *testing.T) {
 	}
 }
 
+func TestUpdateAPIKeyPermissions(t *testing.T) {
+	svc := newGrantService(t)
+	ctx := t.Context()
+	expires := svc.now().Add(time.Hour)
+	view, raw, err := svc.CreateAPIKey(ctx, CreateAPIKeyInput{Name: "demo", ExpiresAt: &expires})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.db.ExecContext(ctx, `INSERT INTO accounts (id, name, created_at, updated_at)
+		VALUES ('other', '其他账号', ?, ?)`, formatTimestamp(svc.now()), formatTimestamp(svc.now())); err != nil {
+		t.Fatal(err)
+	}
+	first := &FileOpsGrant{AccountID: "demo", AllowedRootCIDs: []string{"12", "32"}}
+	second := &FileOpsGrant{AccountID: "other", AllowedRootCIDs: []string{"42"}}
+	for _, tc := range []struct {
+		input APIKeyPermissions
+		want  []Scope
+		grant *FileOpsGrant
+	}{
+		{APIKeyPermissions{[]Scope{" OPERATE ", ScopeOperate}, nil}, []Scope{ScopeRead, ScopeOperate}, nil},
+		{APIKeyPermissions{[]Scope{ScopeCloudOrganize}, &FileOpsGrant{"demo", []string{"32", "12", "32"}}}, []Scope{ScopeRead, ScopeCloudOrganize}, first},
+		{APIKeyPermissions{[]Scope{ScopeCloudOrganize}, second}, []Scope{ScopeRead, ScopeCloudOrganize}, second},
+		{APIKeyPermissions{[]Scope{ScopeCloudRecycle}, second}, []Scope{ScopeRead, ScopeCloudRecycle}, second},
+		{APIKeyPermissions{[]Scope{ScopeRead}, nil}, []Scope{ScopeRead}, nil},
+		{APIKeyPermissions{[]Scope{ScopeRead}, nil}, []Scope{ScopeRead}, nil}, // 重复保存不重复审计
+	} {
+		before, err := svc.GetAPIKey(ctx, view.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := svc.UpdateAPIKeyPermissions(ctx, view.ID, tc.input)
+		before.Scopes, before.FileOpsGrant = tc.want, tc.grant
+		if err != nil || !reflect.DeepEqual(got, before) {
+			t.Fatalf("修改后的元数据不符，got=%+v want=%+v err=%v", got, before, err)
+		}
+		p, err := svc.ValidateAPIKey(ctx, raw)
+		if err != nil || p.APIKeyID != view.ID || !slices.Equal(p.EffectiveScopes(), tc.want) || !reflect.DeepEqual(p.FileOpsGrant, tc.grant) {
+			t.Fatalf("原密钥未获得预期权限 %v，错误 %v", tc.want, err)
+		}
+	}
+	var grants, changes int
+	var audit string
+	err = svc.db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM api_key_fileops_grants), count(*),
+		group_concat(summary || details_json) FROM audit_events WHERE category = 'security' AND event_type = 'api_key.permissions_updated'`).
+		Scan(&grants, &changes, &audit)
+	if err != nil || grants != 0 || changes != 5 || !strings.Contains(audit, view.ID) ||
+		!strings.Contains(audit, `"fileops_grant_changed":true`) || strings.Contains(audit, raw) || strings.Contains(audit, hashToken(raw)) {
+		t.Fatalf("目录绑定清理或审计异常，剩余绑定 %d，事件 %d，错误 %v", grants, changes, err)
+	}
+	svc.now = func() time.Time { return expires }
+	if _, err := svc.UpdateAPIKeyPermissions(ctx, view.ID, APIKeyPermissions{Scopes: []Scope{ScopeOperate}}); !errors.Is(err, ErrAPIKeyInactive) {
+		t.Fatalf("不应修改过期密钥，错误 %v", err)
+	}
+}
+
+func TestUpdateAPIKeyPermissionsRollback(t *testing.T) {
+	svc := newGrantService(t)
+	ctx := t.Context()
+	grant := &FileOpsGrant{AccountID: "demo", AllowedRootCIDs: []string{"12"}}
+	before, _, err := svc.CreateAPIKey(ctx, CreateAPIKeyInput{Name: "demo", Scopes: []Scope{ScopeCloudOrganize}, FileOpsGrant: grant})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, in := range []APIKeyPermissions{
+		{}, {Scopes: []Scope{}}, {Scopes: []Scope{"admin"}}, {Scopes: []Scope{ScopeCloudRecycle}},
+		{[]Scope{ScopeOperate}, grant},
+		{[]Scope{ScopeCloudOrganize}, &FileOpsGrant{"demo", []string{"01"}}},
+		{[]Scope{ScopeCloudRecycle}, &FileOpsGrant{"missing", []string{"12"}}},
+	} {
+		if _, err := svc.UpdateAPIKeyPermissions(ctx, before.ID, in); !errors.Is(err, ErrInvalidInput) && !errors.Is(err, ErrInvalidScope) {
+			t.Fatalf("未拒绝非法授权 %+v，错误 %v", in, err)
+		}
+	}
+	if _, err := svc.db.ExecContext(ctx, `CREATE TRIGGER reject_change BEFORE INSERT ON audit_events
+		BEGIN SELECT RAISE(ABORT,'audit unavailable'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.UpdateAPIKeyPermissions(ctx, before.ID, APIKeyPermissions{Scopes: []Scope{ScopeRead}}); err == nil || !strings.Contains(err.Error(), "audit unavailable") {
+		t.Fatalf("审计故障注入失败，错误 %v", err)
+	}
+	if got, err := svc.GetAPIKey(ctx, before.ID); err != nil || !reflect.DeepEqual(got, before) {
+		t.Fatalf("失败后权限或目录绑定发生变化，错误 %v", err)
+	}
+}
+
 func TestFileOpsGrantCorruption(t *testing.T) {
 	for name, stmt := range map[string]string{
 		"missing grant":   "DELETE FROM api_key_fileops_grants",
@@ -245,6 +331,9 @@ func TestFileOpsGrantCorruption(t *testing.T) {
 			got, err := svc.GetAPIKey(ctx, view.ID)
 			if err != nil || got.Active || got.LastUsedAt != nil || got.FileOpsGrant != nil {
 				t.Fatalf("失效密钥状态异常，错误 %v", err)
+			}
+			if _, err := svc.UpdateAPIKeyPermissions(ctx, view.ID, APIKeyPermissions{Scopes: []Scope{ScopeRead}}); !errors.Is(err, ErrAPIKeyInactive) {
+				t.Fatalf("失效绑定不得通过修改权限重新激活，错误 %v", err)
 			}
 			if _, err := svc.RevokeAPIKey(ctx, view.ID); err != nil {
 				t.Fatalf("失效密钥应仍可吊销，错误 %v", err)

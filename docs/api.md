@@ -150,12 +150,14 @@
 所有端点均强制 `RequireAdminSession`，任何 API Key（含 `operate`）调用均返回 `403 admin_session_required`。
 - 密钥格式：`dk_live_` + 32 字节密码学随机 Base64 RawURL 字符串；明文 `secret_key` **仅在创建响应中展示一次**，数据库仅落盘 `key_prefix`（前 16 字符）与 SHA-256 哈希；
 - 合法 `scopes` 为 `read`、`operate`、`cloud_organize`、`cloud_recycle`。只有授予任一云端权限时才必须同时提交 `fileops_grant`。它绑定一个现存账号和 1 至 50 个不同的目录 CID，按十进制 uint64 字符串传递，禁止前导零。服务端将目录排序去重。无效权限、账号、目录或缺少绑定返回 `400 invalid_input`。
+- 修改权限时必须显式提交非空 `scopes` 和所需的完整云端绑定。发送 `{"scopes":["read"]}` 可收回全部操作权限并清除绑定。原密钥、名称和到期时间保持不变，下一次鉴权即按新权限执行。权限变更与 `api_key.permissions_updated` 安全审计事件在同一事务中提交。已吊销、过期或绑定失效的密钥返回 `409 api_key_inactive`，不存在的密钥返回 `404 not_found`。
 - 整理密钥请求示例为 `{"name":"demo","scopes":["cloud_organize"],"fileops_grant":{"account_id":"demo","allowed_root_cids":["10"]}}`。密钥与管理员策略必须各自覆盖源目录和目标目录，双方的授权根可以嵌套。绑定限制云端写入，`read` 仍可读取历史与文件详情。
 
 | 方法与路径 | 权限 | 说明 | 请求体 | 响应 |
 | --- | --- | --- | --- | --- |
 | `GET /api/v1/api-keys` | `admin_session` | 列举全部 API Key 元数据（不含 `key_hash`/明文） | 无 | `200`: `{ "items": [APIKeyView] }` |
 | `POST /api/v1/api-keys` | `admin_session` | 签发新的分级 API Key 并一次性返回明文 `secret_key` | `{ "name": "MCP 只读助手", "scopes"?: ["read"], "fileops_grant"?: FileOpsGrant, "expires_in_days"?: 90, "expires_at"?: "2027-01-01T00:00:00Z" }` | `201`: `{ "api_key": APIKeyView, "secret_key": "dk_live_..." }` |
+| `PATCH /api/v1/api-keys/{id}` | `admin_session` | 整体替换生效中密钥的权限与目录绑定 | `{ "scopes": ["read", "operate"], "fileops_grant"?: FileOpsGrant }` | `200`: `{ "api_key": APIKeyView }` |
 | `POST /api/v1/api-keys/{id}/revoke` | `admin_session` | 立即吊销指定 API Key（幂等，写入安全审计事件） | 无 | `200`: `{ "api_key": APIKeyView }` |
 | `DELETE /api/v1/api-keys/{id}` | `admin_session` | 永久删除指定 API Key 记录（写入安全审计事件） | 无 | `200`: `{ "ok": true }` |
 
