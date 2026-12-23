@@ -447,6 +447,7 @@ done
 - [现网协议 Spike 核验报告（v0.1）](docs/protocol-spike.md) — 115 OpenAPI 与独立端 Cookie 协议细节与选型结论。
 - [目录树快照协议 Spike 核验报告（v0.2）](docs/protocol-spike-v0.2.md) — `ListDir` 单页上限（`<= 1150`）、原生 `export_dir` 限制与双策略回退决策。
 - [变更日志](CHANGELOG.md) — 历次版本说明与变更对比。
+- [v0.4.1 发布核验记录](docs/releases/v0.4.1.md) — 固定镜像摘要、双架构下载校验、密钥权限与升级回退测试结果。
 - [v0.4.0 发布核验记录](docs/releases/v0.4.0.md) — 固定镜像摘要、双架构下载校验与升级测试结果。
 - [第三方开源许可清单](THIRD_PARTY_NOTICES.md) — 基于 `go.mod` 与 `web/package-lock.json` 的全量依赖 SPDX 清单（v0.4 零新增依赖）。
 - [Agent 与贡献者维护约定](AGENTS.md) — 仓库索引、安全红线与 Frontend Standard 约束。
