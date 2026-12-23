@@ -11,7 +11,7 @@
 ## Core Safety Guarantees
 
 1. **Strictly Read-Only Source Mounts (`:ro`) & Zero Source Writes**: All local source directories (used by one-way sync, offline tree diff, and local naming audits) are designed to be mounted read-only (`:ro`). 115Deck never creates, modifies, renames, or deletes files in your source directories. Mount status is detected solely by reading `/proc/self/mountinfo` (zero probe writes), and the WebUI displays a prominent warning if a source path is mounted writable (`rw`). Naming remediation scripts are generated strictly for `local` audits, never executed by the container, do not hardcode host paths, and default to `--dry-run` (`DRY_RUN=1`) for manual host review.
-2. **Append-only sync and read-only audits**. Sync enforces `conflict_policy = skip_and_record` in the API and SQLite. Same-name files with different SHA-1 values enter the conflict queue. Insights audits the metadata cache. Only the separate, opt-in [file management module](#cloud-file-management-v040) can change selected cloud files after confirmation.
+2. **Append-only sync and read-only audits**. Sync enforces `conflict_policy = skip_and_record` in the API and SQLite. Same-name files with different SHA-1 values enter the conflict queue. Insights audits the metadata cache. Only the separate, opt-in [file management module](#cloud-file-management-v04) can change selected cloud files after confirmation.
 3. **Zero Hardcoded Third-Party Public `AppID`**: 115Deck never embeds any third-party public `AppID`. OpenAPI authentication requires your own self-registered 115 Open Platform `AppID`, configured at runtime via the WebUI.
 4. **Single-Instance `flock` & 4-Layer Rolling `refresh_token` Protection**: 115 OpenAPI `refresh_token` values are single-use rolling tokens. 115Deck protects them via process-level exclusive `flock` (`/data/115deck.lock`, rejecting concurrent instances sharing `/data`), per-account mutexes, monotonic `token_version` double-checks, and atomic SQLite `BEGIN IMMEDIATE` transactions paired with encrypted dual-write backups (`/data/auth_state.<account_id>.enc`).
 5. **Encrypted Credential Vault & Permissive License Baseline**: All 115 tokens, cookies, and notification secrets are encrypted with **AES-256-GCM** using a 32-byte master key (`DECK_MASTER_KEY` or auto-generated `/data/.master.key` with `0600` permissions). All Go and frontend runtime dependencies are audited against a permissive license whitelist with zero `GPL`/`AGPL`/`LGPL`/`SSPL` code (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
@@ -66,15 +66,19 @@ Local downloads stay off until you configure a separate writable volume. The v0.
 
 ### v0.4.0 — Controlled file operations
 
-[Cloud file management](#cloud-file-management-v040) is off by default. Select files in an Insights comparison or in Tasks, preview the changes, then confirm a plan to create folders, rename or move files. Recycling requires separate permission and a second confirmation. Existing `read` and `operate` keys gain no cloud write access.
+[Cloud file management](#cloud-file-management-v04) is off by default. Select files in an Insights comparison or in Tasks, preview the changes, then confirm a plan to create folders, rename or move files. Recycling requires separate permission and a second confirmation. Neither `read` nor `operate` grants cloud file management permissions.
+
+### v0.4.1 — Edit API key permissions
+
+Administrators can change an active key’s scopes, cloud account and authorized folders in Settings. Clients use the same key with the new permissions on their next request. Upgrading alone grants no additional permissions.
 
 ---
 
 ## Quick Start (Docker Compose)
 
-**Before upgrading an existing instance**, stop 115Deck and [make a cold backup of the entire `/data` volume](#upgrade) first. Startup migrates the database to schema 4 even with cloud file management disabled.
+**Before upgrading an existing instance**, stop 115Deck and [make a cold backup of the entire `/data` volume](#upgrade). Upgrades from v0.4.0 keep schema 4. Change only the image and keep your configuration and mounts.
 
-Both Compose templates default to `latest`. The example below pins `ghcr.io/cosmogao/115deck:v0.4.0`. For a reproducible deployment, use the corresponding multi-architecture image digest from [GitHub Releases](https://github.com/CosmoGao/115deck/releases).
+Both Compose templates default to `latest` with cloud file management disabled. The example below pins `ghcr.io/cosmogao/115deck:v0.4.1`. For a reproducible deployment, use the corresponding multi-architecture image digest from [GitHub Releases](https://github.com/CosmoGao/115deck/releases).
 
 1. Prepare persistent `/data` storage and a read-only source directory on the host:
 
@@ -88,7 +92,7 @@ chown -R 10001:10001 ./data
 ```yaml
 services:
   115deck:
-    image: ghcr.io/cosmogao/115deck:v0.4.0
+    image: ghcr.io/cosmogao/115deck:v0.4.1
     container_name: 115deck
     restart: unless-stopped
     stop_grace_period: 20s
@@ -221,7 +225,7 @@ File management plans always use the channel selected at preview, even when fall
 
 In Settings → API Key & CLI / MCP, issue a default `read` key, pick an expiry and save the one-time secret immediately in a secret manager. Use one key per client. Revoke and replace lost keys.
 
-Administrators can edit permissions on an active key in the same list. Changes to scopes and cloud directory grants apply to the next request. The secret and expiry stay the same.
+Only administrators can edit permissions in the key list, and only for active keys. Revoked keys, expired keys and keys with invalid grants cannot be edited. Changes take effect on the next request and appear in the security audit log. The secret and expiry stay the same, so clients need no reconfiguration.
 
 Inject `DECK_API_KEY` into the client process from the secret manager. Run these examples with a local binary, or replace `115deck` with `docker compose exec -T -e DECK_API_KEY 115deck /usr/local/bin/115deck` to use the container.
 
@@ -269,7 +273,7 @@ Both transports enforce the same policy. After `initialize`, check `tools/list`.
 
 ---
 
-## Cloud file management (v0.4.0)
+## Cloud file management (v0.4)
 
 The [file management module](docs/design-v0.4.md) uses the same permissions in the WebUI, REST API, CLI and MCP. Integration tests simulated both OpenAPI and Cookie operations. **Cloud file operations on live 115 accounts remain unverified.**
 
@@ -277,7 +281,7 @@ The [file management module](docs/design-v0.4.md) uses the same permissions in t
 
 1. **Deployment**. Leave `DECK_ENABLE_CLOUD_FILEOPS` unset or `false` for read-only inspection and plan history. To opt in, set it to `"true"` in the Compose environment and recreate the service with `docker compose up -d 115deck`. Check `fileops_enabled` in authenticated `GET /api/v1/capabilities`. Setting it back to `"false"` and recreating disables writes.
 2. **Account policy**. In an admin session open `/settings?tab=fileops`. Enable one account, restrict root folder IDs (CIDs), select allowed actions and cap the batch size. CID `0` covers the entire drive and requires extra confirmation. Recycling and restoration require a separate opt-in (`allow_recycle`), off by default.
-3. **Caller**. For automation, issue a new key at `/settings?tab=api-keys`. Bind it to one account and the smallest set of folders. Both policy and key must cover the source and destination. Grant `cloud_organize` for folder creation, rename and move, or `cloud_recycle` for recycling and restoration. Each implies only `read`. Existing `read` and `operate` keys cannot write through this module (REST `403`, MCP `-32003 insufficient_scope`).
+3. **Caller**. At `/settings?tab=api-keys`, an administrator can issue a key for automation or, starting with v0.4.1, edit an active key. Bind it to one account and the smallest set of folders. Both policy and key must cover the source and destination. Grant `cloud_organize` for folder creation, rename and move, or `cloud_recycle` for recycling and restoration. Each implies only `read`. Keys with only `read` or `operate` cannot write through this module (REST `403`, MCP `-32003 insufficient_scope`).
 4. **Plan confirmation**. Select specific comparison rows or open `/tasks?tab=fileops`. Preview saves a local plan with zero cloud writes. Review the source, target, conflicts, `planned_mkdirs`, `preserved_siblings` and `channel_planned`. Only the original caller may confirm the exact `plan_digest` before expiry (default 30 minutes). Reuse the same idempotency key when resending a confirmation.
 
 ### Preview one file with the CLI or MCP
@@ -319,9 +323,10 @@ Read every page with `deck_get_fileops_plan` until `has_more=false`. After appro
 
 ---
 
-## v0.3 → v0.4.0 cold backup, upgrade and rollback
+## v0.4.1 cold backup, upgrade and rollback
 
-On startup, v0.4.0 runs `004_v04_fileops.sql` to migrate schema 3 to 4, even with file management disabled. It retains accounts, encrypted credentials, jobs, comparisons, downloads, offline history and API keys. Older databases apply missing migrations in order. Migrations are forward-only.
+- **From v0.4.0**. The database stays on schema 4 with no new migrations. Existing API keys retain their scopes, account bindings and authorized folders.
+- **From v0.3 or earlier**. Startup applies missing migrations in order. Even with file management disabled, `004_v04_fileops.sql` migrates schema 3 to 4. It retains accounts, encrypted credentials, jobs, comparisons, downloads, offline history and API keys. Migrations are forward-only.
 
 ### Critical Files Inside `/data`
 - `115deck.db`, `115deck.db-wal`, `115deck.db-shm` — SQLite database and active WAL/SHM files.
@@ -342,7 +347,7 @@ tar -cpzf "$backup" -C ./data .
 tar -dzf "$backup" -C ./data
 ```
 
-Pin the v0.4.0 image in Compose, preferably by its published multi-architecture digest. Keep all sources read-only (`:ro`), preserve the separate download volume if configured and leave `DECK_ENABLE_CLOUD_FILEOPS` off.
+In your existing Compose configuration, change only the image to v0.4.1, preferably pinned by its published multi-architecture digest. Preserve the network, environment (including `DECK_ENABLE_CLOUD_FILEOPS`), `/data` volume, read-only sources (`:ro`) and any separate download volume. Do not overwrite your configuration with a public template.
 
 ```bash
 docker compose config -q
@@ -352,11 +357,11 @@ docker compose exec -T 115deck /usr/local/bin/115deck healthcheck
 curl -fsS http://127.0.0.1:8115/api/v1/health
 ```
 
-Check that health reports `status=ok`, `version=0.4.0`, `db.schema_version=4`, `db.journal_mode=wal` and `lock.held=true`. Sign in and verify `fileops_enabled=false` in `GET /api/v1/capabilities`. Check accounts, sync jobs, comparisons, downloads, offline history and key scopes before resuming schedules.
+Check that health reports `status=ok`, `version=0.4.1`, `db.schema_version=4`, `db.journal_mode=wal` and `lock.held=true`. Sign in and verify that `fileops_enabled` in `GET /api/v1/capabilities` matches your original setting (default `false`). Check accounts, sync jobs, comparisons, downloads, offline history and key scopes before resuming schedules.
 
 ### Deterministic rollback
 
-Restoring the snapshot discards subsequent database changes, including local records needed for single-item restoration. Set `backup` to the archive above. Stop 115Deck and keep the upgraded directory intact. Never run the old binary against schema 4.
+Restoring the snapshot undoes permission changes and key revocations made after the backup. It also discards new local records needed for single-item restoration. Suspend client access, stop 115Deck and keep the upgraded directory intact. Set `backup` to the archive above. A v0.4.0 backup already uses schema 4. Never open schema 4 with a v0.3 or earlier binary.
 
 ```bash
 set -e
@@ -380,7 +385,7 @@ docker compose exec -T 115deck /usr/local/bin/115deck healthcheck
 curl -fsS http://127.0.0.1:8115/api/v1/health
 ```
 
-Verify the original version, schema and job history. Keep `/downloads` separate. Rolling back cannot undo remote submissions or cloud file changes. If tokens rotated after the backup, reauthorize affected accounts.
+Verify the original version, schema and job history. Before reconnecting clients, review key permissions and repeat any necessary revocations. Keep `/downloads` separate. Rolling back cannot undo remote submissions or cloud file changes. If tokens rotated after the backup, reauthorize affected accounts.
 
 ---
 

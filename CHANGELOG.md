@@ -6,9 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-23
+
 ### Added
 
-- Administrators can edit an active API key’s scopes, cloud account and root directories in Settings. Existing clients use the new permissions on their next request without replacing the key.
+- Administrators can edit an active API key’s scopes, cloud account and root directories in Settings or via `PATCH /api/v1/api-keys/{id}`. Clients use the same key with the new permissions on their next request. The expiry stays the same. Revoked, expired or otherwise inactive keys cannot be edited.
+
+### Upgrading from v0.4.0
+
+- The database stays on schema 4. The upgrade grants no additional permissions to existing keys. Both Compose templates keep `DECK_ENABLE_CLOUD_FILEOPS` off by default.
+- **Stop 115Deck and make a cold backup of the entire `/data` volume** before upgrading. Include hidden files and any SQLite WAL/SHM files. Verify the backup and save the original image digest, configuration and any external master key. Change only the image, keeping your settings and volume mounts.
+- To roll back, stop the service, set aside the upgraded data and restore the previous image, configuration, matching master key and full backup together. Check key permissions and revocations before reconnecting clients. Restoring the backup reverts local changes made since the snapshot.
 
 ## [0.4.0] - 2026-12-22
 
@@ -140,7 +148,8 @@ Initial **v0.1 MVP** release of **115Deck**, a self-hosted, single-container (`A
 - Bilingual documentation (`README.md` and `README.zh-CN.md`), architecture design (`docs/design.md`), API contract (`docs/api.md`), protocol spike report (`docs/protocol-spike.md`), and complete third-party dependency license inventory (`THIRD_PARTY_NOTICES.md`).
 - Hardened CI & local verification scripts: `scripts/check-licenses.sh` (D1 permissive license whitelist + `node_modules` `LICENSE` text inspection + `THIRD_PARTY_NOTICES.md` sync check), `scripts/check-hygiene.sh` (public repository hygiene & secret scan), and `scripts/smoke-e2e.sh` (end-to-end cold-start smoke test used in GitHub Actions multi-arch Docker CI).
 
-[Unreleased]: https://github.com/CosmoGao/115deck/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/CosmoGao/115deck/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/CosmoGao/115deck/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/CosmoGao/115deck/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/CosmoGao/115deck/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/CosmoGao/115deck/compare/v0.1.0...v0.2.0
