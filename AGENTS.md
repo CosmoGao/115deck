@@ -56,6 +56,7 @@
 - `docs/releases/v0.3.0.md`：`v0.3.0` 发布归档记录
 - `docs/releases/v0.4.0.md`：`v0.4.0` 发布归档记录
 - `docs/releases/v0.4.1.md` 记录 `v0.4.1` 发布产物、密钥权限回归与升级回退验证。
+- `docs/releases/v0.4.2.md` 记录 `v0.4.2` 双架构产物、目录和单文件选择器对齐测试与升级回退验证。
 - `docs/frontend-standard/`：`Frontend Standard v1.0.0` 仓内固定副本（含 `MANIFEST.sha256`、`validate.py`）
 
 ### Go 后端模块（`internal/`）
