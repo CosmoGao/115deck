@@ -46,6 +46,11 @@ const EXPIRY_OPTIONS: ReadonlyArray<{ value: ExpiryOption; label: string }> = [
   { value: "365", label: "365 天" },
 ];
 
+// 浏览器可能只露出按钮的一部分，连同焦点环一起滚入可视区域。
+function revealFocusedAction(table: HTMLTableElement) {
+  table.querySelector("button:focus-visible")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+
 export function ApiKeysTab({
   refreshSignal,
   createDrawerOpen,
@@ -64,6 +69,20 @@ export function ApiKeysTab({
   const [keys, setKeys] = useState<ApiKeyView[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [tableOverflows, setTableOverflows] = useState(false);
+
+  // 可用宽度和密钥内容都可能改变表格是否需要横滚。
+  const observeTable = useCallback((table: HTMLTableElement | null) => {
+    const wrap = table?.parentElement;
+    if (!table || !wrap) return;
+    const observer = new ResizeObserver(() => {
+      setTableOverflows(wrap.scrollWidth > wrap.clientWidth);
+      revealFocusedAction(table);
+    });
+    observer.observe(wrap);
+    observer.observe(table);
+    return () => observer.disconnect();
+  }, []);
 
   // 签发和修改权限共用同一套授权表单。
   const [editTarget, setEditTarget] = useState<ApiKeyView | null>(null);
@@ -377,9 +396,9 @@ export function ApiKeysTab({
           />
         ) : (
           <>
-          <p className="deck-text-muted xl:hidden">可左右滑动表格查看全部权限与操作。</p>
+          <p className="deck-text-muted" hidden={!tableOverflows}>可左右滑动表格查看全部权限与操作。</p>
           <div className="deck-table-wrap">
-            <table className="deck-table">
+            <table ref={observeTable} className="deck-table" onFocus={(event) => revealFocusedAction(event.currentTarget)}>
               <caption className="deck-table-caption-sr">已签发的分级 API Key 元数据列表</caption>
               <thead>
                 <tr>
@@ -388,7 +407,7 @@ export function ApiKeysTab({
                   <th scope="col">状态</th>
                   <th scope="col">最近使用</th>
                   <th scope="col">到期时间</th>
-                  <th scope="col" className="num">
+                  <th scope="col" className="num w-84">
                     操作
                   </th>
                 </tr>
@@ -428,7 +447,7 @@ export function ApiKeysTab({
                         {item.expires_at ? formatDateTime(item.expires_at) : "永不过期"}
                       </td>
                       <td className="num">
-                        <div className="inline-flex w-max flex-col items-end gap-2 xl:flex-row xl:items-center">
+                        <div className="flex flex-wrap items-center justify-end gap-2 [&>button]:min-w-max [&>button]:scroll-m-2">
                           {item.active && (
                             <Button variant="secondary" compact onClick={() => openEdit(item)}
                               aria-label={`修改权限（${item.name}）`}>
