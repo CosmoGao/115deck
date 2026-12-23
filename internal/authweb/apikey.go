@@ -31,10 +31,11 @@ const (
 	MinAPIKeyExpiresDays = 1
 	MaxAPIKeyExpiresDays = 3650
 
-	auditCategorySecurity = "security"
-	auditEventKeyCreated  = "api_key.created"
-	auditEventKeyRevoked  = "api_key.revoked"
-	auditEventKeyDeleted  = "api_key.deleted"
+	auditCategorySecurity           = "security"
+	auditEventKeyCreated            = "api_key.created"
+	auditEventKeyPermissionsUpdated = "api_key.permissions_updated"
+	auditEventKeyRevoked            = "api_key.revoked"
+	auditEventKeyDeleted            = "api_key.deleted"
 )
 
 // CreateAPIKeyInput 定义创建分级 API Key 的入参。
@@ -44,6 +45,12 @@ type CreateAPIKeyInput struct {
 	FileOpsGrant  *FileOpsGrant `json:"fileops_grant,omitempty"`
 	ExpiresAt     *time.Time    `json:"expires_at,omitempty"`
 	ExpiresInDays *int          `json:"expires_in_days,omitempty"`
+}
+
+// APIKeyPermissions 仅包含可整体替换的授权，不允许修改密钥身份或有效期。
+type APIKeyPermissions struct {
+	Scopes       []Scope       `json:"scopes"`
+	FileOpsGrant *FileOpsGrant `json:"fileops_grant,omitempty"`
 }
 
 // APIKeyView 为对外暴露的 API Key 元数据视图（绝不包含 key_hash 或明文密钥）。
@@ -91,7 +98,7 @@ func normalizeFileOpsGrant(in *FileOpsGrant, actions []string) (*FileOpsGrant, e
 	return grant, nil
 }
 
-func insertFileOpsGrant(ctx context.Context, conn *sql.Conn, keyID string, grant *FileOpsGrant, actions []string, now string) error {
+func upsertFileOpsGrant(ctx context.Context, conn *sql.Conn, keyID string, grant *FileOpsGrant, actions []string, now string) error {
 	rootsJSON, err := json.Marshal(grant.AllowedRootCIDs)
 	if err != nil {
 		return err
@@ -100,14 +107,19 @@ func insertFileOpsGrant(ctx context.Context, conn *sql.Conn, keyID string, grant
 	if err != nil {
 		return err
 	}
-	// 在签发事务内只从现存账号写入，账号不存在时连同密钥一起回滚。
+	// 只从现存账号写入，账号不存在时连同密钥变更一起回滚。
 	res, err := conn.ExecContext(ctx, `
 		INSERT INTO api_key_fileops_grants
 			(api_key_id, account_id, allowed_root_cids_json, allowed_actions_json, created_at, updated_at)
-		SELECT ?, id, ?, ?, ?, ? FROM accounts WHERE id = ?`,
+		SELECT ?, id, ?, ?, ?, ? FROM accounts WHERE id = ?
+		ON CONFLICT(api_key_id) DO UPDATE SET
+			account_id = excluded.account_id,
+			allowed_root_cids_json = excluded.allowed_root_cids_json,
+			allowed_actions_json = excluded.allowed_actions_json,
+			updated_at = excluded.updated_at`,
 		keyID, string(rootsJSON), string(actionsJSON), now, now, grant.AccountID)
 	if err != nil {
-		return fmt.Errorf("insert api key fileops grant: %w", err)
+		return fmt.Errorf("save api key fileops grant: %w", err)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
@@ -188,7 +200,7 @@ func (s *Service) CreateAPIKey(ctx context.Context, in CreateAPIKeyInput) (APIKe
 			return fmt.Errorf("insert api key: %w", err)
 		}
 		if grant != nil {
-			if err := insertFileOpsGrant(ctx, conn, id, grant, actions, nowStr); err != nil {
+			if err := upsertFileOpsGrant(ctx, conn, id, grant, actions, nowStr); err != nil {
 				return err
 			}
 		}
@@ -283,16 +295,91 @@ func (s *Service) GetAPIKey(ctx context.Context, id string) (APIKeyView, error) 
 	if id == "" {
 		return APIKeyView{}, ErrAPIKeyNotFound
 	}
-	now := s.now().UTC()
-	row := s.db.QueryRowContext(ctx, apiKeyViewQuery+` WHERE k.id = ?`, id)
+	return queryAPIKey(ctx, s.db, id, s.now().UTC())
+}
+
+type apiKeyQuerier interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func queryAPIKey(ctx context.Context, db apiKeyQuerier, id string, now time.Time) (APIKeyView, error) {
+	row := db.QueryRowContext(ctx, apiKeyViewQuery+` WHERE k.id = ?`, id)
 	view, err := scanAPIKeyRow(row, now)
 	if errors.Is(err, sql.ErrNoRows) {
 		return APIKeyView{}, ErrAPIKeyNotFound
 	}
+	return view, err
+}
+
+// UpdateAPIKeyPermissions 在同一写事务内检查有效性、替换权限和目录绑定并记录审计。
+func (s *Service) UpdateAPIKeyPermissions(ctx context.Context, id string, in APIKeyPermissions) (APIKeyView, error) {
+	if s.db == nil {
+		return APIKeyView{}, errors.New("database is not configured")
+	}
+	if len(in.Scopes) == 0 {
+		return APIKeyView{}, fmt.Errorf("%w: scopes must not be empty", ErrInvalidInput)
+	}
+	scopes, err := NormalizeScopes(in.Scopes)
 	if err != nil {
 		return APIKeyView{}, err
 	}
-	return view, nil
+	actions := fileOpsActions(scopes)
+	grant, err := normalizeFileOpsGrant(in.FileOpsGrant, actions)
+	if err != nil {
+		return APIKeyView{}, err
+	}
+	scopesJSON, err := json.Marshal(scopes)
+	if err != nil {
+		return APIKeyView{}, fmt.Errorf("marshal api key scopes: %w", err)
+	}
+
+	var result APIKeyView
+	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		now := s.now().UTC()
+		view, err := queryAPIKey(ctx, conn, strings.TrimSpace(id), now)
+		if err != nil {
+			return err
+		}
+		if !view.Active {
+			return ErrAPIKeyInactive
+		}
+		sameGrant := view.FileOpsGrant.equal(grant)
+		if sameGrant && slices.Equal(view.Scopes, scopes) {
+			result = view
+			return nil
+		}
+
+		nowStr := formatTimestamp(now)
+		if _, err := conn.ExecContext(ctx, `UPDATE api_keys SET scopes_json = ? WHERE id = ?`, string(scopesJSON), view.ID); err != nil {
+			return fmt.Errorf("update api key scopes: %w", err)
+		}
+		if grant != nil {
+			if err := upsertFileOpsGrant(ctx, conn, view.ID, grant, actions, nowStr); err != nil {
+				return err
+			}
+		} else if _, err := conn.ExecContext(ctx, `DELETE FROM api_key_fileops_grants WHERE api_key_id = ?`, view.ID); err != nil {
+			return fmt.Errorf("remove api key fileops grant: %w", err)
+		}
+
+		details := mustMarshalAuditJSON(map[string]any{
+			"api_key_id":            view.ID,
+			"key_prefix":            view.KeyPrefix,
+			"previous_scopes":       view.Scopes,
+			"scopes":                scopes,
+			"fileops_grant_changed": !sameGrant,
+		})
+		summary := fmt.Sprintf("修改 API Key 权限：%s（ID=%s，权限=%s）", redact.Text(view.Name), view.ID, formatScopeList(scopes, ","))
+		if err := insertSecurityAudit(ctx, conn, auditEventKeyPermissionsUpdated, summary, details, nowStr); err != nil {
+			return fmt.Errorf("record api key permissions audit: %w", err)
+		}
+		view.Scopes, view.FileOpsGrant = scopes, grant
+		result = view
+		return nil
+	})
+	if err != nil {
+		return APIKeyView{}, err
+	}
+	return result, nil
 }
 
 // RevokeAPIKey 立即吊销指定 API Key（对已吊销密钥幂等返回当前状态），并写入安全审计事件。
@@ -310,11 +397,7 @@ func (s *Service) RevokeAPIKey(ctx context.Context, id string) (APIKeyView, erro
 	var result APIKeyView
 
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		row := conn.QueryRowContext(ctx, apiKeyViewQuery+` WHERE k.id = ?`, id)
-		view, err := scanAPIKeyRow(row, now)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrAPIKeyNotFound
-		}
+		view, err := queryAPIKey(ctx, conn, id, now)
 		if err != nil {
 			return err
 		}

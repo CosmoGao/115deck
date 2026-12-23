@@ -673,6 +673,13 @@ def verify_v03(account_id):
         verify_mcp(key, scopes)
     read_id, read = keys["read"]
     operate_id, operate = keys["operate"]
+    # 同一密钥增权再收回，HTTP 与 stdio 都应按最新授权列出工具。
+    for scopes in (["read", "operate"], ["read"]):
+        changed = api("/api-keys/" + read_id, "PATCH", {"scopes": scopes})
+        assert set(changed) == {"api_key"} and changed["api_key"]["id"] == read_id
+        check_redaction(changed, [read])
+        assert api("/capabilities", key=read)["auth"]["scopes"] == scopes
+        verify_mcp(read, scopes)
     for path in ("/modules/download/tasks", "/modules/offline/tasks", "/modules/sync/probe-source"):
         api(path, "POST", {}, read, 403, "insufficient_scope")
     probe = api("/modules/sync/probe-source", "POST", {"path": source_dir}, operate)

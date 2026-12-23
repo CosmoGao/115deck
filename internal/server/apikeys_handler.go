@@ -13,6 +13,7 @@ import (
 func (s *Server) mountAPIKeyRoutes(r chi.Router) {
 	r.Get("/api-keys", s.handleListAPIKeys)
 	r.Post("/api-keys", s.handleCreateAPIKey)
+	r.Patch("/api-keys/{id}", s.handleUpdateAPIKeyPermissions)
 	r.Post("/api-keys/{id}/revoke", s.handleRevokeAPIKey)
 	r.Delete("/api-keys/{id}", s.handleDeleteAPIKey)
 }
@@ -56,6 +57,25 @@ func (s *Server) handleCreateAPIKey(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleUpdateAPIKeyPermissions(w http.ResponseWriter, r *http.Request) {
+	if s.opts.Auth == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "auth_unavailable", "auth service is not configured")
+		return
+	}
+	var in authweb.APIKeyPermissions
+	if err := decodeJSONBody(r, &in); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "bad_request", "invalid JSON request body")
+		return
+	}
+	view, err := s.opts.Auth.UpdateAPIKeyPermissions(r.Context(), chi.URLParam(r, "id"), in)
+	if err != nil {
+		writeAPIKeyError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"api_key": view})
+}
+
 func (s *Server) handleRevokeAPIKey(w http.ResponseWriter, r *http.Request) {
 	if s.opts.Auth == nil {
 		writeAPIError(w, http.StatusServiceUnavailable, "auth_unavailable", "auth service is not configured")
@@ -88,6 +108,8 @@ func writeAPIKeyError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, authweb.ErrAPIKeyNotFound):
 		writeAPIError(w, http.StatusNotFound, "not_found", msg)
+	case errors.Is(err, authweb.ErrAPIKeyInactive):
+		writeAPIError(w, http.StatusConflict, "api_key_inactive", msg)
 	case errors.Is(err, authweb.ErrInvalidInput), errors.Is(err, authweb.ErrInvalidScope):
 		writeAPIError(w, http.StatusBadRequest, "invalid_input", msg)
 	default:

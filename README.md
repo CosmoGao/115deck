@@ -219,7 +219,11 @@ File management plans always use the channel selected at preview, even when fall
 
 ### Scoped API keys and the single-binary CLI
 
-In Settings → API Key & CLI / MCP, issue a default `read` key, pick an expiry and save the one-time secret immediately in a secret manager. Use one key per client. Revoke and replace lost keys. Inject `DECK_API_KEY` into the client process from the secret manager. Run these examples with a local binary, or replace `115deck` with `docker compose exec -T -e DECK_API_KEY 115deck /usr/local/bin/115deck` to use the container.
+In Settings → API Key & CLI / MCP, issue a default `read` key, pick an expiry and save the one-time secret immediately in a secret manager. Use one key per client. Revoke and replace lost keys.
+
+Administrators can edit permissions on an active key in the same list. Changes to scopes and cloud directory grants apply to the next request. The secret and expiry stay the same.
+
+Inject `DECK_API_KEY` into the client process from the secret manager. Run these examples with a local binary, or replace `115deck` with `docker compose exec -T -e DECK_API_KEY 115deck /usr/local/bin/115deck` to use the container.
 
 ```bash
 export DECK_SERVER_URL=http://127.0.0.1:8115

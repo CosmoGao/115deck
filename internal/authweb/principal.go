@@ -33,6 +33,7 @@ var (
 	scopeOrder        = [...]Scope{ScopeRead, ScopeOperate, ScopeCloudOrganize, ScopeCloudRecycle}
 	ErrInvalidScope   = errors.New("invalid api key scope")
 	ErrAPIKeyNotFound = errors.New("api key not found")
+	ErrAPIKeyInactive = errors.New("api key is inactive")
 )
 
 type principalCtxKey struct{}
@@ -65,6 +66,13 @@ func (g *FileOpsGrant) clone() *FileOpsGrant {
 		return nil
 	}
 	return &FileOpsGrant{AccountID: g.AccountID, AllowedRootCIDs: slices.Clone(g.AllowedRootCIDs)}
+}
+
+func (g *FileOpsGrant) equal(other *FileOpsGrant) bool {
+	if g == nil || other == nil {
+		return g == other
+	}
+	return g.AccountID == other.AccountID && slices.Equal(g.AllowedRootCIDs, other.AllowedRootCIDs)
 }
 
 // Principal 表示已通过鉴权的请求主体（管理员 Session 或分级 API Key）。

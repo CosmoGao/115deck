@@ -409,6 +409,42 @@ paths:
           $ref: '#/components/responses/NotFound'
 
   /api/v1/api-keys/{id}:
+    patch:
+      tags: [APIKeys]
+      summary: 替换生效中 API Key 的权限和目录绑定，保留原密钥和有效期
+      operationId: updateAPIKeyPermissions
+      x-required-scope: admin_session
+      security:
+        - sessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/APIKeyPermissions'
+      responses:
+        '200':
+          description: 更新后的密钥元数据，下一次鉴权使用新权限
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [api_key]
+                properties:
+                  api_key:
+                    $ref: '#/components/schemas/APIKeyView'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenAdmin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
     delete:
       tags: [APIKeys]
       summary: 永久删除指定 API Key 记录（仅管理员 Session）
@@ -4008,6 +4044,27 @@ components:
           type: string
         active:
           type: boolean
+
+    APIKeyPermissions:
+      type: object
+      additionalProperties: false
+      required: [scopes]
+      description: 必须提交完整权限列表。仅保留 read 可收回全部操作权限并移除目录绑定。
+      if:
+        properties:
+          scopes:
+            contains: {enum: [cloud_organize, cloud_recycle]}
+      then: {required: [fileops_grant]}
+      else: {not: {required: [fileops_grant]}}
+      properties:
+        scopes:
+          type: array
+          minItems: 1
+          items:
+            type: string
+            enum: [read, operate, cloud_organize, cloud_recycle]
+        fileops_grant:
+          $ref: '#/components/schemas/FileOpsGrant'
 
     CreateAPIKeyRequest:
       type: object

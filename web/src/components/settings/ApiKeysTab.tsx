@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { AccountSelect, RootSelection } from "./CloudGrant";
-import { api, type ApiKeyScope, type FileOpsGrant, type ApiKeyView, type CreateApiKeyResponse } from "../../api";
+import { api, ApiError, type ApiKeyScope, type FileOpsGrant, type ApiKeyView, type CreateApiKeyResponse } from "../../api";
 import { apiKeyStatusBadge, formatDateTime } from "../../utils/format";
-import { IconBan, IconKey, IconPlus, IconShield, IconTerminal, IconTrash } from "../Icons";
+import { IconBan, IconEdit, IconKey, IconPlus, IconShield, IconTerminal, IconTrash } from "../Icons";
 import { ConfirmDialog, Drawer, Modal } from "../Overlay";
 import { useDraftGuard } from "../useDraftGuard";
 import { useToast } from "../Toast";
@@ -65,7 +65,8 @@ export function ApiKeysTab({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  // 创建抽屉表单状态
+  // 签发和修改权限共用同一套授权表单。
+  const [editTarget, setEditTarget] = useState<ApiKeyView | null>(null);
   const [formName, setFormName] = useState("");
   const [scopes, setScopes] = useState<ApiKeyScope[]>(["read"]);
   const [grant, setGrant] = useState<FileOpsGrant>({ account_id: "", allowed_root_cids: [] });
@@ -77,7 +78,7 @@ export function ApiKeysTab({
   const [formExpiry, setFormExpiry] = useState<ExpiryOption>("90");
   const [formNameErr, setFormNameErr] = useState<string | null>(null);
   const [formSubmitErr, setFormSubmitErr] = useState<string | null>(null);
-  const [creating, setCreating] = useState(false);
+  const [saving, setSaving] = useState(false);
 
   // 一次性明文展示弹窗（关闭后立即清空内存状态）
   const [createdSecret, setCreatedSecret] = useState<CreateApiKeyResponse | null>(null);
@@ -91,8 +92,25 @@ export function ApiKeysTab({
   // CLI / MCP 示例权限等级切换（默认推荐只读 read）
   const [exampleTier, setExampleTier] = useState<ExampleTier>("read");
 
-  const draft = useDraftGuard(createDrawerOpen, creating, onCloseCreateDrawer);
-  const wasCreateOpenRef = useRef(false);
+  const drawerOpen = createDrawerOpen || editTarget !== null;
+  const openEdit = (item: ApiKeyView) => {
+    setEditTarget(item);
+    setScopes(item.scopes);
+    setGrant(item.fileops_grant ?? { account_id: "", allowed_root_cids: [] });
+  };
+  const closeDrawer = () => {
+    if (editTarget) setEditTarget(null);
+    else onCloseCreateDrawer();
+    setFormName("");
+    setFormExpiry("90");
+    setScopes(["read"]);
+    setGrant({ account_id: "", allowed_root_cids: [] });
+    setCheckGrant(false);
+    setConfirmRoot(false);
+    setFormNameErr(null);
+    setFormSubmitErr(null);
+  };
+  const draft = useDraftGuard(drawerOpen, saving, closeDrawer);
 
   const loadKeys = useCallback(async () => {
     setLoading(true);
@@ -120,32 +138,17 @@ export function ApiKeysTab({
     };
   }, []);
 
-  useEffect(() => {
-    const justOpened = createDrawerOpen && !wasCreateOpenRef.current;
-    wasCreateOpenRef.current = createDrawerOpen;
-    if (!justOpened) return;
-    setFormName("");
-    setScopes(["read"]);
-    setGrant({ account_id: "", allowed_root_cids: [] });
-    setCheckGrant(false);
-    setConfirmRoot(false);
-    setFormExpiry("90");
-    setFormNameErr(null);
-    setFormSubmitErr(null);
-  }, [createDrawerOpen]);
-
-  const handleCreate = async (e?: FormEvent) => {
-    e?.preventDefault();
-    if (creating) return;
+  const handleSave = async () => {
+    if (saving) return;
     setFormSubmitErr(null);
 
     const trimmed = formName.trim();
-    if (!trimmed) {
+    if (!editTarget && !trimmed) {
       setFormNameErr("请输入 API Key 名称，便于识别用途（如「MCP 只读盘库助手」）。");
       focusInvalidField("apikey-name");
       return;
     }
-    if (trimmed.length > 80) {
+    if (!editTarget && trimmed.length > 80) {
       setFormNameErr("API Key 名称长度不能超过 80 个字符。");
       focusInvalidField("apikey-name");
       return;
@@ -163,26 +166,40 @@ export function ApiKeysTab({
         return;
       }
     }
-    setCreating(true);
+    setSaving(true);
     try {
+      const permissionsInput = { scopes, fileops_grant: cloud ? grant : undefined };
+      if (editTarget) {
+        const { api_key } = await api.updateApiKeyPermissions(editTarget.id, permissionsInput);
+        setKeys((prev) => prev.map((key) => key.id === api_key.id ? api_key : key));
+        closeDrawer();
+        pushToast(`已更新 API Key「${api_key.name}」的权限，下次请求生效。`, "success");
+        return;
+      }
+
       const expiresInDays = formExpiry === "never" ? undefined : Number(formExpiry);
       const res = await api.createApiKey({
         name: trimmed,
-        scopes,
-        fileops_grant: cloud ? grant : undefined,
+        ...permissionsInput,
         ...(expiresInDays !== undefined ? { expires_in_days: expiresInDays } : {}),
       });
       setKeys((prev) => [res.api_key, ...prev]);
       onCountChange?.(keys.length + 1);
-      onCloseCreateDrawer();
+      closeDrawer();
       setCreatedSecret(res);
       pushToast(`已签发 API Key「${res.api_key.name}」，请立即复制保存明文密钥。`, "success");
     } catch (err) {
-      setFormSubmitErr(err instanceof Error ? err.message : "创建 API Key 失败");
+      if (editTarget && err instanceof ApiError && (err.code === "api_key_inactive" || err.status === 404)) {
+        setFormSubmitErr("该密钥已失效或已删除，无法修改权限。请关闭抽屉并刷新列表。");
+      } else if (editTarget && err instanceof ApiError && err.code === "invalid_input") {
+        setFormSubmitErr("授权信息无效，请检查所选权限、账号和目录后重试。");
+      } else {
+        setFormSubmitErr(err instanceof Error ? err.message : "保存失败，请重试。");
+      }
       window.requestAnimationFrame(() => focusInvalidField("apikey-form-error"));
     } finally {
       setConfirmRoot(false);
-      setCreating(false);
+      setSaving(false);
     }
   };
 
@@ -309,9 +326,8 @@ export function ApiKeysTab({
       className="flex flex-col gap-5"
     >
       {/* 最小权限安全说明横幅 */}
-      <AlertBanner tone="info" title="按需授权，旧密钥权限不变">
-        默认仅授予 read。operate 可触发同步、盘库、补全与离线任务。旧版 read / operate 密钥不会获得云端写权限。
-        云端整理和回收需分别授权，均不能管理凭据、账号策略或密钥。
+      <AlertBanner tone="info" title="按需授权，默认只读">
+        所有密钥均含 read。operate 可触发同步、盘库、补全与离线任务。云端整理和回收需分别授权。仅管理员可管理凭据、账号策略和密钥。
       </AlertBanner>
 
       {error ? (
@@ -336,7 +352,7 @@ export function ApiKeysTab({
               已签发 API Key 列表
             </h2>
             <p className="mt-1 mb-0 deck-small-text deck-text-muted">
-              服务端仅存储前缀与 SHA-256 哈希，不保存可逆明文；支持随时吊销并实时写入安全审计日志。
+              生效中的密钥可直接修改权限，无需重新配置客户端。修改权限和吊销都会写入安全审计日志。
             </p>
           </div>
           <Badge tone="neutral">共 {keys.length} 条记录</Badge>
@@ -361,7 +377,7 @@ export function ApiKeysTab({
           />
         ) : (
           <>
-          <p className="deck-text-muted lg:hidden">可左右滑动表格查看全部权限与操作。</p>
+          <p className="deck-text-muted xl:hidden">可左右滑动表格查看全部权限与操作。</p>
           <div className="deck-table-wrap">
             <table className="deck-table">
               <caption className="deck-table-caption-sr">已签发的分级 API Key 元数据列表</caption>
@@ -384,7 +400,7 @@ export function ApiKeysTab({
                     <tr key={item.id}>
                       <td>
                         <div className="flex flex-col gap-1 min-w-[180px]">
-                          <span className="font-medium break-words">{item.name}</span>
+                          <span className="font-medium wrap-anywhere">{item.name}</span>
                           <span className="deck-small-text deck-text-muted font-mono-code">
                             {item.key_prefix}… · 创建于 {formatDateTime(item.created_at)}
                           </span>
@@ -412,7 +428,14 @@ export function ApiKeysTab({
                         {item.expires_at ? formatDateTime(item.expires_at) : "永不过期"}
                       </td>
                       <td className="num">
-                        <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                        <div className="inline-flex w-max flex-col items-end gap-2 xl:flex-row xl:items-center">
+                          {item.active && (
+                            <Button variant="secondary" compact onClick={() => openEdit(item)}
+                              aria-label={`修改权限（${item.name}）`}>
+                              <IconEdit size={16} />
+                              <span>修改权限</span>
+                            </Button>
+                          )}
                           {!item.revoked_at ? (
                             <Button
                               variant="danger-secondary"
@@ -565,70 +588,83 @@ export function ApiKeysTab({
         </div>
       </section>
 
-      {/* 创建 API Key 抽屉 */}
       <Drawer
-        open={createDrawerOpen}
-        title="创建分级 API Key"
-        description="签发仅限单次展示明文的 Bearer API Key，用于 115deck CLI 与 MCP Server 最小权限接入。"
+        open={drawerOpen}
+        title={editTarget ? "修改 API Key 权限" : "创建分级 API Key"}
+        description={editTarget
+          ? "新权限从下次请求起生效。密钥和有效期不变。"
+          : "签发仅限单次展示明文的 Bearer API Key，用于 115deck CLI 与 MCP Server 最小权限接入。"}
         onClose={draft.requestClose}
         footer={
           <>
-            <Button variant="secondary" disabled={creating} onClick={draft.requestClose}>
+            <Button variant="secondary" disabled={saving} onClick={draft.requestClose}>
               取消
             </Button>
             <Button
               type="submit"
-              form="deck-apikey-create-form"
+              form="deck-apikey-form"
               variant="primary"
-              loading={creating}
-              loadingText="签发中…"
+              loading={saving}
+              loadingText={editTarget ? "保存中…" : "签发中…"}
               reserveLoadingWidth
             >
-              确认签发 API Key
+              {editTarget ? "保存权限" : "确认签发 API Key"}
             </Button>
           </>
         }
       >
         <form
-          id="deck-apikey-create-form"
+          id="deck-apikey-form"
           onChangeCapture={draft.markDirty}
-          onSubmit={(e) => void handleCreate(e)}
+          onSubmit={(e) => {
+            e.preventDefault();
+            void handleSave();
+          }}
           noValidate
           className="flex flex-col gap-4"
         >
           {formSubmitErr ? (
             <div id="apikey-form-error" tabIndex={-1}>
-              <AlertBanner tone="danger" title="创建 API Key 失败">
+              <AlertBanner tone="danger" title={editTarget ? "修改权限失败" : "创建 API Key 失败"}>
                 {formSubmitErr}
               </AlertBanner>
             </div>
           ) : null}
 
-          <Field
-            id="apikey-name"
-            label="API Key 名称"
-            required
-            help="用于标识调用方用途（1–80 字符），例如「桌面 AI 只读盘库」或「NAS 定时巡检脚本」。"
-            error={formNameErr}
-          >
-            <input
+          {editTarget ? (
+            <div className="flex flex-col gap-1 wrap-anywhere">
+              <strong>{editTarget.name}</strong>
+              <span className="deck-text-muted">
+                {editTarget.key_prefix}… · {editTarget.expires_at ? `到期 ${formatDateTime(editTarget.expires_at)}` : "永不过期"}
+              </span>
+            </div>
+          ) : (
+            <Field
               id="apikey-name"
-              type="text"
-              className="deck-input"
-              placeholder="例如：MCP 只读盘库助手"
-              value={formName}
-              onChange={(e) => {
-                setFormName(e.target.value);
-                if (formNameErr) setFormNameErr(null);
-              }}
-              aria-invalid={formNameErr ? "true" : "false"}
-              aria-describedby={fieldDescribedBy("apikey-name", true, Boolean(formNameErr))}
-              disabled={creating}
+              label="API Key 名称"
               required
-            />
-          </Field>
+              help="用于标识调用方用途（1–80 字符），例如「桌面 AI 只读盘库」或「NAS 定时巡检脚本」。"
+              error={formNameErr}
+            >
+              <input
+                id="apikey-name"
+                type="text"
+                className="deck-input"
+                placeholder="例如：MCP 只读盘库助手"
+                value={formName}
+                onChange={(e) => {
+                  setFormName(e.target.value);
+                  if (formNameErr) setFormNameErr(null);
+                }}
+                aria-invalid={formNameErr ? "true" : "false"}
+                aria-describedby={fieldDescribedBy("apikey-name", true, Boolean(formNameErr))}
+                disabled={saving}
+                required
+              />
+            </Field>
+          )}
 
-          <fieldset className="min-w-0 flex flex-col gap-2" disabled={creating}>
+          <fieldset className="min-w-0 flex flex-col gap-2" disabled={saving}>
             <legend className="deck-label mb-1">权限范围（必填）</legend>
             {permissions.map(([scope, label, help]) => (
               <label key={scope} className="deck-radio-card" data-selected={scopes.includes(scope)}>
@@ -649,52 +685,55 @@ export function ApiKeysTab({
             ))}
           </fieldset>
           {scopes.includes("operate") && <AlertBanner tone="warning">
-            受控触发允许脚本和 AI 客户端启动任务，建议设置有限有效期。
+            受控触发允许脚本和 AI 客户端启动任务，请仅向可信客户端授权。
           </AlertBanner>}
           {cloud && <>
             <AlertBanner tone="warning" title="绑定单个账号及 1 至 50 个目录">
-              云端写权限与账号策略取交集，源目录和目标目录都需获授权。旧版密钥不会自动提权。仅在部署开关开启后生效。
+              需开启云端文件管理。账号策略和密钥都必须允许操作源目录和目标目录。
             </AlertBanner>
-            <AccountSelect id="grant-account" value={grant.account_id} disabled={creating}
+            <AccountSelect id="grant-account" value={grant.account_id} disabled={saving}
               error={checkGrant && !grant.account_id ? "请选择绑定账号。" : ""}
               onChange={(account_id) => setGrant({ account_id, allowed_root_cids: [] })} />
-            <RootSelection key={grant.account_id} grant={grant} disabled={creating} required
+            <RootSelection key={grant.account_id} grant={grant} disabled={saving} required
               error={checkGrant && grant.account_id ? rootError : ""} onChange={(allowed_root_cids) => {
                 draft.markDirty();
                 setGrant({ ...grant, allowed_root_cids });
               }} />
           </>}
 
-          <Field
-            id="apikey-expiry"
-            label="过期策略"
-            required
-            help="到期后 Key 将自动失效；您随时可在列表中提前吊销任意 Key。"
-          >
-            <select
+          {!editTarget && (
+            <Field
               id="apikey-expiry"
-              className="deck-select"
+              label="过期策略"
               required
-              aria-describedby="apikey-expiry-help"
-              value={formExpiry}
-              onChange={(e) => setFormExpiry(e.target.value as ExpiryOption)}
-              disabled={creating}
+              help="到期后 Key 将自动失效；您随时可在列表中提前吊销任意 Key。"
             >
-              {EXPIRY_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-          </Field>
+              <select
+                id="apikey-expiry"
+                className="deck-select"
+                required
+                aria-describedby="apikey-expiry-help"
+                value={formExpiry}
+                onChange={(e) => setFormExpiry(e.target.value as ExpiryOption)}
+                disabled={saving}
+              >
+                {EXPIRY_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </Field>
+          )}
         </form>
       </Drawer>
       {draft.confirmation}
       <ConfirmDialog open={confirmRoot} title="确认密钥绑定整个网盘？"
         description="CID 0 涵盖账号下所有现有及新增目录，写权限仍受账号策略限制。"
-        confirmLabel="确认整盘绑定并签发" loading={creating} reserveLoadingWidth onCancel={() => setConfirmRoot(false)}
-        onConfirm={() => void handleCreate()}>
-        <p className="wrap-anywhere">即将为「{formName}」绑定账号 {grant.account_id} 整盘范围，授予 {scopes.join("、")}。若无必要，请取消并选择子目录。</p>
+        confirmLabel={editTarget ? "确认整盘绑定并保存" : "确认整盘绑定并签发"}
+        loading={saving} reserveLoadingWidth onCancel={() => setConfirmRoot(false)}
+        onConfirm={() => void handleSave()}>
+        <p className="wrap-anywhere">即将为「{editTarget?.name ?? formName}」绑定账号 {grant.account_id} 整盘范围，授予 {scopes.join("、")}。若无必要，请取消并选择子目录。</p>
       </ConfirmDialog>
 
       {/* 一次性明文展示弹窗（关闭后立即清除前端内存中的 secret_key） */}

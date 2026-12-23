@@ -1633,8 +1633,13 @@ body {
 }
 
 /* 键盘移到末尾字段时，在滚动区与操作底栏之间留出焦点环空间。 */
-.deck-overlay-body:has(> #fileops-preview, > #policy-edit, > #deck-apikey-create-form) {
+.deck-overlay-body:has(> #fileops-preview, > #policy-edit, > #deck-apikey-form) {
   scroll-padding-block: var(--space-2);
+}
+
+/* 连续编辑时，上一条成功提示不应遮住抽屉的保存操作。 */
+body:has(#deck-apikey-form) .deck-toast-stack {
+  z-index: var(--z-popover);
 }
 
 .deck-fileops .deck-badge,
@@ -1696,14 +1701,14 @@ body:has(.deck-fileops, #settings-panel-fileops, #settings-panel-api-keys) :is(.
 
 /* 原生复选框保留系统勾选与高对比度模式，常规模式为未选框补上可辨轮廓。 */
 @media (forced-colors: none) {
-  :is(#insights-panel-compare, #policy-edit, #deck-apikey-create-form, #deck-notify-channel-form,
+  :is(#insights-panel-compare, #policy-edit, #deck-apikey-form, #deck-notify-channel-form,
     body:has(.deck-fileops) .deck-dialog) .deck-checkbox:not(:checked):enabled {
     appearance: none;
     border: var(--border-width) solid var(--color-control-border);
     border-radius: var(--space-1);
     background: var(--color-surface);
   }
-  :is(#insights-panel-compare, #policy-edit, #deck-apikey-create-form, #deck-notify-channel-form,
+  :is(#insights-panel-compare, #policy-edit, #deck-apikey-form, #deck-notify-channel-form,
     body:has(.deck-fileops) .deck-dialog) .deck-checkbox:not(:checked):enabled:hover {
     border-color: var(--color-control-border-hover);
   }
