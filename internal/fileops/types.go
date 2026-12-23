@@ -120,10 +120,11 @@ type ItemSpec struct {
 }
 
 type RecoveryHint struct {
-	ParentCID      string    `json:"parent_cid"`
-	DeletedAt      time.Time `json:"deleted_at"`
-	Instructions   string    `json:"instructions"`
-	RevertEndpoint string    `json:"revert_endpoint,omitempty"`
+	ParentCID       string    `json:"parent_cid"`
+	DeletedAt       time.Time `json:"deleted_at"`
+	Instructions    string    `json:"instructions"`
+	RevertEndpoint  string    `json:"revert_endpoint,omitempty"`
+	WriteReasonCode ErrorCode `json:"write_reason_code,omitempty"`
 }
 
 // 只持久化核对所需的标识与摘要，不在计划响应中暴露回收站历史。

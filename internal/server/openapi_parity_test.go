@@ -314,6 +314,7 @@ func TestOpenAPISpecMatchesChiRoutesBidirectionally(t *testing.T) {
 		"POST " + prefix + "/plans/{id}/execute":                "cloud_organize|cloud_recycle",
 		"POST " + prefix + "/plans/{id}/cancel":                 "cloud_organize|cloud_recycle",
 		"POST " + prefix + "/plans/{id}/retry-failed":           "cloud_organize|cloud_recycle",
+		"POST " + prefix + "/plans/{id}/recycle-receipt":        "cloud_recycle",
 		"POST " + prefix + "/plans/{id}/items/{item_id}/revert": "cloud_recycle",
 	} {
 		if got := spec.Routes[route]; got != want {

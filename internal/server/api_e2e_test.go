@@ -2579,7 +2579,7 @@ func TestFileOpsREST(t *testing.T) {
 			const plans = root + "/plans"
 			const policy = root + "/policies/demo"
 			const inspect = "/accounts/demo/files/21"
-			writes := []string{"", "/p/execute", "/p/cancel", "/p/retry-failed", "/p/items/i/revert"}
+			writes := []string{"", "/p/execute", "/p/cancel", "/p/retry-failed", "/p/recycle-receipt", "/p/items/i/revert"}
 			var caps struct {
 				Enabled  *bool                        `json:"fileops_enabled"`
 				Accounts []accounts.CapabilitySummary `json:"accounts"`
@@ -2594,7 +2594,7 @@ func TestFileOpsREST(t *testing.T) {
 			call("", "POST", "/mcp", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, 200, "", &catalog)
 			wantCount := 19
 			if enabled {
-				wantCount = 24
+				wantCount = 25
 			}
 			if len(catalog.Result.Tools) != wantCount {
 				t.Fatalf("管理员工具数 %d", len(catalog.Result.Tools))
@@ -2611,6 +2611,7 @@ func TestFileOpsREST(t *testing.T) {
 					call(key, "POST", plans+suffix, nil, 403, "insufficient_scope", nil)
 				}
 			}
+			call(org, "POST", plans+"/p/recycle-receipt", nil, 403, "insufficient_scope", nil)
 			call(org, "POST", plans+"/p/items/i/revert", nil, 403, "insufficient_scope", nil)
 			var info fileops.Inspection
 			call(read, "GET", inspect, nil, 200, "", &info)
@@ -2626,7 +2627,7 @@ func TestFileOpsREST(t *testing.T) {
 				call("", "PUT", policy, nil, 409, "fileops_disabled", nil)
 				for _, key := range []string{"", org, rec, combined.Key} {
 					for _, suffix := range writes {
-						if key == org && strings.HasSuffix(suffix, "/revert") {
+						if key == org && (strings.HasSuffix(suffix, "/revert") || suffix == "/p/recycle-receipt") {
 							continue
 						}
 						call(key, "POST", plans+suffix, nil, 409, "fileops_disabled", nil)
@@ -2700,6 +2701,8 @@ func TestFileOpsREST(t *testing.T) {
 			}
 			call(rec, "POST", plans, recycle, 201, "", &plan)
 			path = plans + "/" + plan.ID
+			call(rec, "POST", path+"/recycle-receipt", map[string]string{"mode": "apply", "rid": "71"}, 400, "invalid_input", nil)
+			call(rec, "POST", path+"/recycle-receipt", map[string]string{"mode": "apply"}, 409, "invalid_plan_state", nil)
 			confirm = fileops.ExecuteRequest{PlanDigest: plan.PlanDigest, IdempotencyKey: "example-second"}
 			call(rec, "POST", path+"/execute", confirm, 409, "recycle_confirmation_required", nil)
 			confirm.ConfirmRecycle, confirm.ExpectedRecycleCount = true, 1

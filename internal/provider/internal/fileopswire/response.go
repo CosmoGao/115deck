@@ -89,6 +89,9 @@ func (o Object) single() (Object, error) {
 		if len(items) == 0 {
 			return nil, provider.ErrNotFound
 		}
+		if items[0] == nil {
+			return nil, provider.ErrInvalidFileResponse
+		}
 		return items[0], nil
 	}
 	var data Object
@@ -195,12 +198,43 @@ func (o Object) checkedDetail(ch provider.ChannelType, op string, mapError error
 	return item, nil
 }
 
+// 只把明确的空列表或已知缺失码用于回收核验。空对象、无标识统计和
+// 含其他身份字段的响应都不能证明按 ID 查询未命中。
+func (o Object) confirmsMissing() bool {
+	for key := range o {
+		switch key {
+		case "state", "errno", "errNo", "errcode", "code", "error", "message", "error_msg", "data":
+		case "count":
+			if o.text(key) != "0" {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	data := o["data"]
+	empty := len(data) > 0 && data[0] == '[' && len(bytes.TrimSpace(data[1:len(data)-1])) == 0
+	state := o.text("state")
+	code, err := o.errorCode(true)
+	if err != nil {
+		return false
+	}
+	if code == 0 {
+		return (state == "true" || state == "1") && empty
+	}
+	return (code == 430004 || code == 20018) && (o["state"] == nil || state == "false" || state == "0") &&
+		(data == nil || empty || string(data) == "null")
+}
+
 func (o Object) FileInfo(ch provider.ChannelType, id string, category bool, mapError errorMapper) (*provider.FileInfo, error) {
 	op := "getFileInfo"
 	if category {
 		op = "getCategory"
 	}
 	item, err := o.checkedDetail(ch, op, mapError)
+	if errors.Is(err, provider.ErrNotFound) && !o.confirmsMissing() {
+		return nil, provider.ErrInvalidFileResponse
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -209,9 +243,6 @@ func (o Object) FileInfo(ch provider.ChannelType, id string, category bool, mapE
 	isDir := category || kind == "0" || (fileID == "" && item.text("cid", "category_id") != "")
 	if isDir && (fileID == "" || (fileID == "0" && id != "0")) {
 		fileID = item.text("cid", "category_id")
-	}
-	if fileID == "" && len(item) == 0 {
-		return nil, provider.ErrNotFound
 	}
 	if fileID != id || (ch == provider.ChannelOpenAPI && kind != "0" && kind != "1") || (ch == provider.ChannelCookie && isDir && !item.validDirectoryKind()) {
 		return nil, provider.ErrInvalidFileResponse
@@ -355,17 +386,39 @@ type errorMapper func(string, int, int64, string) error
 
 // CheckStatus 每层独立校验。业务错误优先于成功标志、列表内容和回收站锁状态。
 func (o Object) CheckStatus(ch provider.ChannelType, op string, mapError errorMapper) error {
-	code, err := o.errorCode()
-	if err != nil {
-		return err
-	}
 	_, hasState := o["state"]
 	state := o.text("state")
+	// 仅 Cookie 明确成功的详情和移入允许 errno 为空串，其余码仍逐一检查。
+	allowEmpty := ch == provider.ChannelCookie && (state == "true" || state == "1") &&
+		(op == "getFileInfo" || op == "getCategory" || op == "recycle")
+	code, err := o.errorCode(allowEmpty)
+	msg := strings.TrimSpace(strings.Join([]string{o.text("error"), o.text("message"), o.text("error_msg")}, " "))
+	// 空列表和成功标志不能掩盖同一响应中的认证或风控提示。
+	if mapError != nil && msg != "" && (err != nil || code == 0) &&
+		(op == "getFileInfo" || op == "getCategory" || op == "recycle" || op == "listRecycleBin") {
+		cause := mapError(op, 200, 0, msg)
+		if provider.IsAuthExpired(cause) || provider.IsRiskTrigger(cause) {
+			return provider.SafeFileOpError(cause, ch, op)
+		}
+	}
+	if err != nil {
+		// 冲突的业务字段仍须优先处理认证和风控，不能用错误响应继续读回。
+		if mapError != nil {
+			for _, key := range []string{"errno", "errNo", "errcode", "code"} {
+				n, _ := strconv.ParseInt(o.text(key), 10, 64)
+				cause := mapError(op, 200, n, "")
+				if provider.IsAuthExpired(cause) || provider.IsRiskTrigger(cause) {
+					return provider.SafeFileOpError(cause, ch, op)
+				}
+			}
+		}
+		return err
+	}
 	if code != 0 || (hasState && (state == "0" || state == "false")) {
 		if mapError == nil {
 			return provider.ErrInvalidFileResponse
 		}
-		return provider.SafeFileOpError(mapError(op, 200, code, o.text("error", "message", "error_msg")), ch, op)
+		return provider.SafeFileOpError(mapError(op, 200, code, msg), ch, op)
 	}
 	if hasState && state != "true" && state != "1" {
 		return provider.ErrInvalidFileResponse
@@ -395,7 +448,14 @@ func (o Object) WriteResult(id string, ch provider.ChannelType, op string, mapEr
 		return "", provider.ErrInvalidFileResponse
 	}
 	data, err := o.single()
+	if ch == provider.ChannelCookie && op == "recycle" && string(o["data"]) == `""` {
+		// 空串仅表示没有分项载荷。仍需检查顶层 ID，随后读回确认。
+		data, err = nil, nil
+	}
 	if err != nil && !errors.Is(err, provider.ErrNotFound) {
+		if op == "recycle" && o.hasRecycleWarning() {
+			return "", provider.ErrRecycleWarning
+		}
 		return "", err
 	}
 	if err := data.CheckStatus(ch, op, mapError); err != nil {
@@ -428,14 +488,43 @@ func (o Object) WriteResult(id string, ch provider.ChannelType, op string, mapEr
 		}
 		item = inner
 	}
-	if op == "recycle" && (o.hasRecycleWarning() || data.hasRecycleWarning() || item.hasRecycleWarning()) {
-		return "", provider.ErrRecycleWarning
+	if op == "recycle" {
+		return o.recycleReceipt(id, data, item)
 	}
 	rid := item.text("recycle_item_id", "rid", "tid", "id")
 	if rid == "" {
 		rid = o.text("recycle_item_id", "rid", "tid", "id")
 	}
-	if op == "recycle" && rid != "" && !ValidID(rid, false) {
+	return rid, nil
+}
+
+// 移入可能只有顶层成功标志。若有分项，必须属于本文件，所有回执 ID 都要一致。
+func (o Object) recycleReceipt(id string, data, item Object) (string, error) {
+	var rid string
+	for _, part := range []Object{o, data, item} {
+		if part.hasRecycleWarning() {
+			return "", provider.ErrRecycleWarning
+		}
+		for key := range part {
+			if ValidID(key, true) && key != id {
+				return "", provider.ErrInvalidFileResponse
+			}
+		}
+		source, err := part.consistentID("file_id", "fid")
+		if err != nil || source != "" && source != id {
+			return "", provider.ErrInvalidFileResponse
+		}
+		value, err := part.consistentID("recycle_item_id", "rid", "tid", "id")
+		if err != nil || value == "0" || value != "" && rid != "" && value != rid {
+			return "", provider.ErrInvalidFileResponse
+		}
+		if value != "" {
+			rid = value
+		}
+	}
+	// 空列表与 Cookie 空串表示无分项。非空载荷中缺少身份和状态的对象不可采信。
+	if string(o["data"]) == "null" || o["data"] != nil && item != nil &&
+		item.text("state", "file_id", "fid", "rid", "tid", "recycle_item_id", "id") == "" {
 		return "", provider.ErrInvalidFileResponse
 	}
 	return rid, nil
@@ -533,18 +622,31 @@ func (o Object) RecycleBin(ch provider.ChannelType, page url.Values, mapError er
 		if err := item.CheckStatus(ch, "listRecycleBin", mapError); err != nil {
 			return nil, err
 		}
-		id := item.text("id", "rid", "tid")
+		if item.hasRecycleWarning() || item["sha1"] != nil && item["sha"] != nil && !strings.EqualFold(item.text("sha1"), item.text("sha")) {
+			return nil, provider.ErrInvalidFileResponse
+		}
+		id, err := item.consistentID("id", "rid", "tid", "recycle_item_id")
+		if err != nil {
+			return nil, err
+		}
+		parent, err := item.consistentID("cid", "parent_id")
+		if err != nil {
+			return nil, err
+		}
 		size, err := strconv.ParseInt(item.text("file_size", "size", "s"), 10, 64)
 		if !ValidID(id, false) || err != nil || size < 0 {
 			return nil, provider.ErrInvalidFileResponse
 		}
 		result.Entries = append(result.Entries, provider.RecycleBinEntry{
-			ID: id, CID: item.text("cid", "parent_id"), ParentName: item.text("parent_name"), Name: item.text("file_name", "name", "n"),
+			ID: id, CID: parent, ParentName: item.text("parent_name"), Name: item.text("file_name", "name", "n"),
 			Size: size, SHA1: strings.ToUpper(strings.TrimSpace(item.text("sha1", "sha"))), PickCode: item.text("pick_code", "pc"), DeletedAt: timestamp(item.text("dtime")),
 		})
 	}
-	if read("count") == "" {
-		result.Total = offset + int64(len(entries))
+	// 无总数不能证明读完了所有页，不能据此计算写前或写后摘要。
+	if o.hasRecycleWarning() || meta.hasRecycleWarning() || read("count") == "" || o["count"] != nil && o.text("count") != read("count") ||
+		meta["offset"] != nil && meta.text("offset") != page.Get("offset") ||
+		o["offset"] != nil && o.text("offset") != page.Get("offset") {
+		return nil, provider.ErrInvalidFileResponse
 	}
 	result.HasMore = offset+int64(len(entries)) < result.Total
 	if result.HasMore && len(entries) == 0 {
@@ -553,18 +655,31 @@ func (o Object) RecycleBin(ch provider.ChannelType, page url.Values, mapError er
 	return result, nil
 }
 
-func (o Object) errorCode() (int64, error) {
+func (o Object) errorCode(allowEmpty bool) (int64, error) {
+	var result int64
+	var invalid bool
 	for _, key := range []string{"errno", "errNo", "errcode", "code"} {
-		if _, ok := o[key]; !ok {
+		if _, ok := o[key]; !ok || allowEmpty && key == "errno" && string(o[key]) == `""` {
 			continue
 		}
 		code, err := strconv.ParseInt(o.text(key), 10, 64)
 		if err != nil {
-			return 0, provider.ErrInvalidFileResponse
+			invalid = true
+			continue
 		}
-		if code != 0 {
+		switch code {
+		case 405, 429, 911, 700001:
 			return code, nil
+		case 0:
+			continue
 		}
+		if result != 0 && result != code {
+			invalid = true
+		}
+		result = code
 	}
-	return 0, nil
+	if invalid {
+		return 0, provider.ErrInvalidFileResponse
+	}
+	return result, nil
 }

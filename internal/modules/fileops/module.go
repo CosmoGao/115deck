@@ -140,6 +140,15 @@ func (m *Module) RegisterRoutes(r chi.Router) {
 		}
 		return m.svc.RetryFailed(ctx, a, chi.URLParam(r, "id"), req)
 	}))
+	r.Post("/plans/{id}/recycle-receipt", m.wrap(http.StatusOK, func(ctx context.Context, r *http.Request, a core.ActorAuth) (any, error) {
+		var req struct {
+			Mode string `json:"mode"`
+		}
+		if err := decode(r, &req, false); err != nil {
+			return nil, err
+		}
+		return m.svc.VerifyRecycleReceipt(ctx, a, chi.URLParam(r, "id"), req.Mode)
+	}))
 	r.Post("/plans/{id}/items/{item_id}/revert", m.wrap(http.StatusOK, func(ctx context.Context, r *http.Request, a core.ActorAuth) (any, error) {
 		if err := decode(r, &struct{}{}, true); err != nil {
 			return nil, err

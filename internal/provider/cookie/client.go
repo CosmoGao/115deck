@@ -873,6 +873,13 @@ func (c *Client) doCookieJSON(ctx context.Context, op, method, endpoint string, 
 		return err
 	}
 
+	// 详情的缺失码和回收回执均需结合完整对象判断，交给 fileopswire 逐层核验。
+	if op == "getFileInfo" || op == "getCategory" || op == "recycle" {
+		if json.Unmarshal(body, dst) != nil {
+			return provider.ErrInvalidFileResponse
+		}
+		return nil
+	}
 	var env struct {
 		State   flexBool        `json:"state"`
 		HasStat bool            `json:"-"`

@@ -122,6 +122,10 @@ func SafeFileOpError(err error, ch ChannelType, op string) error {
 	}
 	var api *APIError
 	if errors.As(err, &api) {
+		// 外层固定通道再次脱敏时保留目录补查阶段。
+		if op == "getFileInfo" && api.Operation == "getCategory" {
+			op = "getCategory"
+		}
 		sentinel := api.Sentinel
 		switch {
 		case api.HTTPStatus == 405 || api.HTTPStatus == 429:
@@ -132,7 +136,9 @@ func SafeFileOpError(err error, ch ChannelType, op string) error {
 			sentinel = ErrRateLimited
 		case IsRiskTrigger(err), IsAuthExpired(err):
 			// 风控和认证分类优先于文本匹配。
-		case api.HTTPStatus == 404 || api.Code == 430004 || api.Code == 20018 || strings.Contains(api.Message, "不存在") || strings.Contains(strings.ToLower(api.Message), "not found"):
+		case api.Code == 430004 || api.Code == 20018:
+			sentinel = ErrNotFound
+		case op != "getFileInfo" && op != "getCategory" && (api.HTTPStatus == 404 || strings.Contains(api.Message, "不存在") || strings.Contains(strings.ToLower(api.Message), "not found")):
 			sentinel = ErrNotFound
 		case op == "recycle" && ch == ChannelCookie && sentinel == nil && api.HTTPStatus == 200:
 			sentinel = ErrRecycleWarning

@@ -474,7 +474,7 @@ paths:
       summary: Streamable HTTP MCP JSON-RPC 2.0 端点（默认只读，写工具按各自权限二次校验）
       description: |
         仅 POST。read 可见 13 个只读工具，operate 或管理员会话增加 6 个受控触发工具。
-        开启云端整理后，cloud_organize 或 cloud_recycle 增加预览、执行、取消和重试。单项还原需要 cloud_recycle。
+        开启云端整理后，cloud_organize 或 cloud_recycle 增加预览、执行、取消和重试。单项回执补查和还原需要 cloud_recycle。
         tools/call 二次检查权限，越权在 HTTP 200 内返回 JSON-RPC -32003，data.code 为 insufficient_scope 或 fileops_disabled。
         无 id 的通知返回空体 202。同二进制 115deck mcp 以 stdio 逐行桥接此端点。
       operationId: handleMCP
@@ -3657,6 +3657,54 @@ paths:
         '500':
           $ref: '#/components/responses/FileOpsFailure'
 
+  /api/v1/modules/fileops/plans/{id}/recycle-receipt:
+    post:
+      tags: [FileOps]
+      summary: 原主体核验已确认的单项回收断点，可在证据完整时补齐本地回执
+      operationId: verifyFileOpsRecycleReceipt
+      x-required-scope: cloud_recycle
+      security:
+        - sessionCookie: []
+        - bearerApiKey: []
+      parameters:
+        - $ref: '#/components/parameters/ResourceID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [mode]
+              properties:
+                mode: {type: string, enum: [check, apply]}
+      responses:
+        '200':
+          description: check 不修改计划，apply 重新核验通过后才更新本地计划。均不写云端。
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [can_apply, applied]
+                properties:
+                  can_apply: {type: boolean}
+                  applied: {type: boolean}
+                  reason_code: {type: string}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/FileOpsForbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/FileOpsFailure'
+
   /api/v1/modules/fileops/plans/{id}/items/{item_id}/revert:
     post:
       tags: [FileOps]
@@ -4548,6 +4596,7 @@ components:
             deleted_at: {type: string, format: date-time}
             instructions: {type: string}
             revert_endpoint: {type: string}
+            write_reason_code: {type: string}
         reverted_at: {type: string}
 
     FileOpsPlan:

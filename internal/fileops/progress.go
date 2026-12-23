@@ -20,49 +20,58 @@ func (x *execution) save(i *Item, event string) error {
 	s, p := x.svc, x.plan
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	ts := s.timestamp()
-	hint := ""
-	if i.RecoveryHint != nil {
-		hint = encode(recoveryRecord{RecoveryHint: *i.RecoveryHint, Checkpoint: i.checkpoint})
-	}
 	err := s.immediate(ctx, func(c *sql.Conn) error {
-		res, err := c.ExecContext(ctx, `UPDATE fileops_plan_items SET step_state=?,actual_parent_cid=?,actual_name=?,recycle_item_id=?,
-   recovery_hint=?,reverted_at=NULLIF(?,''),status=?,reason_code=?,error_message=?,attempts=?,channel_used=?,executed_at=NULLIF(?,''),updated_at=?
-   WHERE id=? AND plan_id=?`, i.StepState, i.ActualParentCID, i.ActualName, i.RecycleItemID, hint, i.RevertedAt, i.Status, i.ReasonCode, i.ErrorMessage,
-			i.Attempts, i.ChannelUsed, i.ExecutedAt, ts, i.ID, p.ID)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n != 1 {
-			return ErrState
-		}
-		counts := Counts{TotalItems: p.TotalItems, PlannedMkdirCount: p.PlannedMkdirCount}
-		for _, entry := range p.Items {
-			switch entry.Status {
-			case "succeeded":
-				counts.SucceededCount++
-			case "skipped":
-				counts.SkippedCount++
-			case "failed":
-				counts.FailedCount++
-			case "needs_manual":
-				counts.NeedsManualCount++
-			case "reverted":
-				counts.RevertedCount++
-			}
-		}
-		p.Counts = counts
-		err = c.QueryRowContext(ctx, `UPDATE fileops_plans SET succeeded_count=?,skipped_count=?,failed_count=?,needs_manual_count=?,reverted_count=?,updated_at=?
-   WHERE id=? RETURNING status`, p.SucceededCount, p.SkippedCount, p.FailedCount, p.NeedsManualCount, p.RevertedCount, ts, p.ID).Scan(&p.Status)
-		if err != nil {
-			return err
-		}
-		return s.audit(ctx, c, p.AccountID, p.ID, event, strconv.Itoa(i.Seq)+" "+i.Action+" "+i.StepState+" "+i.Status+" "+i.ReasonCode)
+		return x.saveItem(ctx, c, i, event)
 	})
 	if err == nil {
 		s.publish(p, "plan_updated")
 	}
 	return err
+}
+
+func (x *execution) saveItem(ctx context.Context, c *sql.Conn, i *Item, event string) error {
+	s, p := x.svc, x.plan
+	ts := s.timestamp()
+	hint := ""
+	if i.RecoveryHint != nil {
+		hint = encode(recoveryRecord{RecoveryHint: *i.RecoveryHint, Checkpoint: i.checkpoint})
+	}
+	res, err := c.ExecContext(ctx, `UPDATE fileops_plan_items SET step_state=?,actual_parent_cid=?,actual_name=?,recycle_item_id=?,
+   recovery_hint=?,reverted_at=NULLIF(?,''),status=?,reason_code=?,error_message=?,attempts=?,channel_used=?,executed_at=NULLIF(?,''),updated_at=?
+   WHERE id=? AND plan_id=?`, i.StepState, i.ActualParentCID, i.ActualName, i.RecycleItemID, hint, i.RevertedAt, i.Status, i.ReasonCode, i.ErrorMessage,
+		i.Attempts, i.ChannelUsed, i.ExecutedAt, ts, i.ID, p.ID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrState
+	}
+	counts := Counts{TotalItems: p.TotalItems, PlannedMkdirCount: p.PlannedMkdirCount}
+	for _, entry := range p.Items {
+		switch entry.Status {
+		case "succeeded":
+			counts.SucceededCount++
+		case "skipped":
+			counts.SkippedCount++
+		case "failed":
+			counts.FailedCount++
+		case "needs_manual":
+			counts.NeedsManualCount++
+		case "reverted":
+			counts.RevertedCount++
+		}
+	}
+	p.Counts = counts
+	err = c.QueryRowContext(ctx, `UPDATE fileops_plans SET succeeded_count=?,skipped_count=?,failed_count=?,needs_manual_count=?,reverted_count=?,updated_at=?
+   WHERE id=? RETURNING status`, p.SucceededCount, p.SkippedCount, p.FailedCount, p.NeedsManualCount, p.RevertedCount, ts, p.ID).Scan(&p.Status)
+	if err != nil {
+		return err
+	}
+	summary := strconv.Itoa(i.Seq) + " " + i.Action + " " + i.StepState + " " + i.Status + " " + i.ReasonCode
+	if i.RecoveryHint != nil && i.RecoveryHint.WriteReasonCode != "" {
+		summary += " " + string(i.RecoveryHint.WriteReasonCode)
+	}
+	return s.audit(ctx, c, p.AccountID, p.ID, event, summary)
 }
 
 func (x *execution) saveDir(d *PlanDir, err error) error {
@@ -167,7 +176,8 @@ func (s *Service) run(ctx context.Context, a ActorAuth, id string) {
 				i.Status, i.ReasonCode = "skipped", "out_of_scope"
 			case ErrSourceChanged, ErrTargetChanged, ErrTargetExists, ErrAncestors:
 				i.Status = "skipped"
-			case ErrManual, "recycle_warning":
+			case ErrManual, "recycle_warning", ErrReceiptCheckpoint, ErrWriteInvalid, ErrSourcePresent,
+				ErrNoCandidate, ErrMultipleCandidates, ErrReceiptMismatch, ErrBinDrift:
 				i.Status = "needs_manual"
 			default:
 				i.Status = "failed"

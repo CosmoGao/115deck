@@ -329,6 +329,7 @@ Cookie 通道可能需要逐级核实目录归属，每次补查都计入账号�
 - OpenAPI 使用开放平台文件和回收站接口。Cookie 在文件查询未命中时补查目录，批量接口每次只传一个文件。[两个通道](docs/protocol-spike-v0.4.md)均锁定预览通道，缺少能力时拒绝操作，限流时计划进入 `paused_risk`，不会自动切换通道。
 - 每次写入前复核祖先链、文件 ID、父目录 CID、名称、大小与可用的 SHA-1。若 `checksum_available=false`，则要求前四项文件属性一致。来源变化或目标重名时跳过。核对逐项结果后，用 `115deck fileops retry-failed --plan-id "$PLAN_ID" --confirm` 仅补跑失败或中断的步骤。移动成功后改名失败，重试只补改名。
 - **回收**另需 `confirm_recycle=true` 和与预览一致的 `expected_recycle_count`（CLI 使用 `--confirm-recycle --recycle-count N`）。回收站不可读或有密码锁（`rb_pass=1`）时拒绝回收。成功后及时核对 `recycle_item_id` 和 `recovery_hint`。禁止永久删除和清空回收站。
+- **回收后缺少还原入口**时，请保留原计划。用原主体调用 MCP 工具 `deck_verify_cloud_recycle_receipt`，传入 `plan_id` 和 `mode=check`。仅在 `can_apply=true` 时用 `mode=apply` 重新核验并补齐本地回执。两步均不写云端。证据不足时，请在保留期内通过官方客户端核对，避免重复移入或用通用重试试探。详见[已有计划的安全补查](docs/api.md#已有计划的安全补查)。
 - **单项还原**使用**本地计划明细**的 `item_id` 执行 `115deck fileops revert --plan-id "$PLAN_ID" --item-id "$ITEM_ID" --confirm`。服务会重新核验本地回收凭据与回收站记录是否匹配、原目录是否仍获授权、原文件名是否可用。全部通过后才能还原。
 
 ---

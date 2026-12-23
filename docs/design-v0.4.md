@@ -67,7 +67,7 @@ erDiagram
 
 ### 回收与受控还原
 
-预览和每次移入前，使用原通道执行 `ListRecycleBin(0, 1)`。能力不足、探测失败或锁状态不明，返回 `recycle_recoverability_unconfirmed`。`rb_pass=1` 返回 `recycle_bin_password_locked`，禁止绕过。回收后复查近期列表，用原父 CID、名称、大小、可用 SHA-1 和时间窗口唯一匹配，记录 `recycle_item_id` 与 `recovery_hint`。无法唯一匹配时标记需人工处理，不重复回收。提示用户保留期取决于上游，到期前可在官方客户端回收站核对原位置并还原。
+预览和每次移入前，使用原通道执行 `ListRecycleBin(0, 1)`。能力不足、探测失败或锁状态不明，返回 `recycle_recoverability_unconfirmed`。`rb_pass=1` 返回 `recycle_bin_password_locked`，禁止绕过。移入前记录回收站全量 ID 摘要、已匹配的旧项和请求时间。回收后须先确认原文件按 ID 未命中，再遍历回收站全量列表，用原父 CID、名称、大小、可用 SHA-1 和时间窗口排除旧项并唯一匹配。核对已知回执，剔除唯一候选后全量 ID 摘要须与原摘要相同，才记录 `recycle_item_id` 与 `recovery_hint`。无法唯一匹配时标记需人工处理，不重复回收。提示用户保留期取决于上游，到期前可在官方客户端回收站核对原位置并还原。
 
 受控还原只接收本地计划和条目 ID。要求 `action=recycle`、`status=succeeded`、已核实的回收项 ID。重验开关、独立回收权限、账号策略、原目录授权链、同名冲突、回收站锁和入站记录。锁定原通道调用 `RevertRecycleBin`（`rb/revert`），核对结果与原位置，成功才记 `reverted_at`。禁止任意传入上游回收项 ID。整理回退依据为前像与实际位置，需要逆向操作时生成新计划重新确认。
 
@@ -83,6 +83,7 @@ erDiagram
 | `GET /plans`、`GET /plans/{id}`、`GET /plans/{id}/items` | `deck_get_fileops_plan` | `list / status` | read |
 | `POST /plans/{id}/execute` | `deck_execute_cloud_fileops` | `execute --confirm` | 逐项权限与摘要确认 |
 | `POST /plans/{id}/retry-failed`、`POST /plans/{id}/cancel` | `deck_retry_cloud_fileops_failed`、`deck_cancel_cloud_fileops` | `retry-failed --confirm / cancel` | 检查计划动作权限 |
+| `POST /plans/{id}/recycle-receipt` | `deck_verify_cloud_recycle_receipt` | 无 | 原主体和独立回收权限，[只读检查或补齐本地回执](api.md#已有计划的安全补查) |
 | `POST /plans/{id}/items/{item_id}/revert` | `deck_revert_cloud_recycle_item` | `revert --confirm` | 独立回收权限 |
 
 未授权工具不出现在 MCP 列表，调用时再次校验。REST 权限不足返回 `403 insufficient_scope`，上游登录失效沿用 `409 upstream_auth_expired`。每次授权、确认、步骤和还原写脱敏 `audit_events`。受控计划明细保存核对所需的前像和回执，日志、诊断和通知均不复制明细。SSE 订阅 `fileops.plan_updated`。通知订阅键 `fileops` 对应 `fileops.plan_completed`、`fileops.plan_failed`、`fileops.item_reverted`，只输出固定文案和七项数值计数，不转发账号、文件名、路径、密钥、摘要或错误原文。
