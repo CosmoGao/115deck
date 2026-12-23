@@ -24,7 +24,7 @@ func (r fileOpsRouter) Post(pattern string, h http.HandlerFunc) {
 	switch pattern {
 	case "/plans", "/plans/{id}/execute", "/plans/{id}/cancel", "/plans/{id}/retry-failed":
 		guard = authweb.RequireAnyScope(authweb.ScopeCloudOrganize, authweb.ScopeCloudRecycle)
-	case "/plans/{id}/items/{item_id}/revert":
+	case "/plans/{id}/recycle-receipt", "/plans/{id}/items/{item_id}/revert":
 		guard = authweb.RequireScope(authweb.ScopeCloudRecycle)
 	default:
 		panic("missing fileops scope for " + pattern)

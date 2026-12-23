@@ -356,3 +356,67 @@ func TestCookieAncestorDepth(t *testing.T) {
 		})
 	}
 }
+
+func TestReceiptMissingEvidence(t *testing.T) {
+	const empty = `{"state":true,"errno":"","data":[]}`
+	const missing = `{"state":false,"errno":430004}`
+	for _, tc := range []struct {
+		name, detail, category string
+		want                   error
+	}{
+		{"empty", empty, missing, provider.ErrNotFound},
+		{"both-empty", empty, empty, provider.ErrNotFound},
+		{"empty-string", `{"state":true,"data":""}`, "", provider.ErrInvalidFileResponse},
+		{"no-state", `{"data":[]}`, "", provider.ErrInvalidFileResponse},
+		{"null", `{"state":true,"data":null}`, "", provider.ErrInvalidFileResponse},
+		{"unexpected", `{"state":true,"data":[null]}`, "", provider.ErrInvalidFileResponse},
+		{"invalid-json", `{`, "", provider.ErrInvalidFileResponse},
+		{"wrong-id", `{"state":true,"file_id":42,"data":[]}`, "", provider.ErrInvalidFileResponse},
+		{"conflict", `{"state":false,"errno":430004,"data":{"fid":42}}`, "", provider.ErrInvalidFileResponse},
+		{"category-id", empty, `{"state":true,"cid":42,"file_name":"other"}`, provider.ErrInvalidFileResponse},
+		{"category-stats", empty, `{"count":0,"folder_count":0,"file_name":"","file_category":0,"paths":[]}`, provider.ErrInvalidFileResponse},
+		{"category-invalid", empty, `{}`, provider.ErrInvalidFileResponse},
+		{"error-object", `{"state":true,"data":[],"error":{"kind":"unknown"}}`, "", provider.ErrInvalidFileResponse},
+		{"error-array", empty, `{"state":true,"data":[],"error_msg":[]}`, provider.ErrInvalidFileResponse},
+		{"failure-text", empty, `{"state":true,"data":[],"error":"request failed"}`, provider.ErrInvalidFileResponse},
+		{"missing-with-message", `{"state":false,"errno":430004,"error":"文件不存在"}`, missing, provider.ErrNotFound},
+		{"contradictory-message", empty, `{"state":false,"errno":430004,"message":"查询失败"}`, provider.ErrInvalidFileResponse},
+		{"failure-message", `{"state":true,"data":[],"message":"查询失败"}`, "", provider.ErrInvalidFileResponse},
+		{"nested-risk", `{"state":true,"data":[],"error":{"code":911}}`, "", provider.ErrCaptchaRequired},
+		{"nested-auth", empty, `{"state":true,"data":[],"error":{"errno":"99"}}`, provider.ErrAuthExpired},
+		{"duplicate-data", `{"state":true,"data":{"fid":"7"},"data":[]}`, "", provider.ErrInvalidFileResponse},
+		{"login-message", `{"state":true,"errno":"","data":[],"error":"未登录"}`, "", provider.ErrAuthExpired},
+		{"risk-message", empty, `{"state":true,"data":[],"message":"captcha"}`, provider.ErrCaptchaRequired},
+		{"category-auth", empty, `{"state":false,"errno":"","code":99}`, provider.ErrAuthExpired},
+		{"category-risk", empty, `{"state":true,"errno":"","code":911,"data":[]}`, provider.ErrCaptchaRequired},
+		{"http-error", empty, "404", nil},
+		{"unrelated-error", empty, `{"state":false,"error":"resource not found"}`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				switch r.URL.Path {
+				case "/files/get_info":
+					fmt.Fprint(w, tc.detail)
+				case "/category/get":
+					if tc.category == "404" {
+						w.WriteHeader(404)
+					}
+					fmt.Fprint(w, tc.category)
+				default:
+					t.Error("意外请求")
+				}
+			}))
+			defer srv.Close()
+			_, err := fileOpsClient(srv.URL).GetFileInfo(t.Context(), "7")
+			n := int32(1)
+			if tc.category != "" {
+				n++
+			}
+			if calls.Load() != n || err == nil || tc.want != nil && !errors.Is(err, tc.want) || tc.want == nil && errors.Is(err, provider.ErrNotFound) {
+				t.Fatal(err, calls.Load())
+			}
+		})
+	}
+}

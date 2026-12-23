@@ -28,7 +28,8 @@ func (r remote) bin(ctx context.Context, offset, limit int64) (*provider.Recycle
 }
 
 func matchesEntry(i *Item, e provider.RecycleBinEntry) bool {
-	return validCID(e.ID) && e.ID != "0" && e.CID == i.BeforeParentCID && e.Name == i.BeforeName && e.Size == i.BeforeSize &&
+	return validCID(e.ID) && e.ID != "0" && (e.SourceFileID == "" || e.SourceFileID == i.FileID) &&
+		e.CID == i.BeforeParentCID && e.Name == i.BeforeName && e.Size == i.BeforeSize &&
 		(!i.ChecksumAvailable || strings.EqualFold(i.BeforeSHA1, e.SHA1)) && !e.DeletedAt.IsZero()
 }
 
@@ -94,6 +95,9 @@ func (x *execution) recycle(ctx context.Context, i *Item) error {
 		// 重启、响应丢失或入站核验中断后，只允许读回核验。
 		return x.verifyReceipt(ctx, i)
 	case "pending":
+		if i.checkpoint != nil || i.RecoveryHint != nil || i.RecycleItemID != "" {
+			return ErrReceiptCheckpoint
+		}
 	default:
 		return ErrManual
 	}
@@ -139,13 +143,35 @@ func (x *execution) recycle(ctx context.Context, i *Item) error {
 		return err
 	}
 	res, err := x.pin.Recycle(ctx, i.FileID, i.BeforeParentCID)
+	if err == nil && (res.FileID != i.FileID || res.ParentCID != i.BeforeParentCID) {
+		err = provider.ErrInvalidFileResponse
+	}
 	if err != nil {
-		if ctx.Err() != nil || errors.Is(err, provider.ErrRecycleWarning) {
-			return err
-		}
-		// 只判断移入请求本身的拦截或明确拒绝。之后读回核验时遇到相同错误仍须保留断点。
+		// 只判断移入请求本身的拦截或明确拒绝。读回遇到相同错误仍须保留断点。
 		if isRisk(err) || provider.IsAuthExpired(err) || errors.Is(err, provider.ErrChannelNotConfigured) || provider.IsUnsupportedCapability(err) {
 			i.resetRecycleRequest()
+			return err
+		}
+		// 警告或矛盾回执必须随断点落盘。即使执行器此时退出，也不能在重启后按丢包处理。
+		var api *provider.APIError
+		errors.As(err, &api)
+		switch {
+		case errors.Is(err, provider.ErrRecycleWarning):
+			i.RecoveryHint.WriteReasonCode = "recycle_warning"
+		case errors.Is(err, provider.ErrInvalidFileResponse), api != nil && api.HTTPStatus > 0 && api.HTTPStatus < 500:
+			i.RecoveryHint.WriteReasonCode = ErrWriteInvalid
+		case api != nil && api.HTTPStatus >= 500:
+			i.RecoveryHint.WriteReasonCode = "recycle_write_server_error"
+		default:
+			i.RecoveryHint.WriteReasonCode = "recycle_write_transport"
+		}
+		if reason := i.RecoveryHint.WriteReasonCode; reason == ErrWriteInvalid || reason == "recycle_warning" {
+			if err = x.save(i, "recycle_write_rejected"); err != nil {
+				return err
+			}
+			return reason
+		}
+		if err = x.save(i, "recycle_write_uncertain"); err != nil {
 			return err
 		}
 		return x.verifyReceipt(ctx, i)
@@ -159,45 +185,19 @@ func (x *execution) recycle(ctx context.Context, i *Item) error {
 }
 
 func (x *execution) verifyReceipt(ctx context.Context, i *Item) error {
-	cp := i.checkpoint
-	if cp == nil || cp.IDsDigest == "" || i.RecoveryHint == nil {
-		return ErrManual
-	}
-	if _, err := x.pin.GetFileInfo(ctx, i.FileID); !errors.Is(err, provider.ErrNotFound) {
-		if err != nil {
-			return err
-		}
-		return ErrManual
-	}
-	after, err := x.snapshotBin(ctx, i)
+	match, err := x.findReceipt(ctx, i)
 	if err != nil {
 		return err
 	}
-	start := i.RecoveryHint.DeletedAt
-	var match *provider.RecycleBinEntry
-	for j := range after.candidates {
-		e := &after.candidates[j]
-		if cp.PreviousMatches[e.ID] || e.DeletedAt.Before(start.Truncate(time.Second)) || e.DeletedAt.After(start.Add(2*time.Minute)) {
-			continue
-		}
-		if match != nil {
-			return ErrManual
-		}
-		match = e
-	}
-	if match == nil || cp.Receipt != "" && cp.Receipt != match.ID {
-		return ErrManual
-	}
-	// 去掉唯一候选后必须与移入前的全部 ID 完全一致。列表延迟或并发增删均交人工确认。
-	delete(after.ids, match.ID)
-	if after.idsDigest() != cp.IDsDigest {
-		return ErrManual
-	}
+	x.bindReceipt(i, match)
+	return nil
+}
+
+func (x *execution) bindReceipt(i *Item, match *provider.RecycleBinEntry) {
 	i.RecycleItemID = match.ID
 	i.checkpoint = nil
 	i.RecoveryHint.DeletedAt = match.DeletedAt
 	i.RecoveryHint.RevertEndpoint = "/api/v1/modules/fileops/plans/" + x.plan.ID + "/items/" + i.ID + "/revert"
-	return nil
 }
 
 func (x *execution) verifyBinItem(ctx context.Context, i *Item) error {

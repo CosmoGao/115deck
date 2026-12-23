@@ -22,6 +22,7 @@ const (
 	executeTool = "deck_execute_cloud_fileops"
 	retryTool   = "deck_retry_cloud_fileops_failed"
 	cancelTool  = "deck_cancel_cloud_fileops"
+	receiptTool = "deck_verify_cloud_recycle_receipt"
 	revertTool  = "deck_revert_cloud_recycle_item"
 )
 
@@ -91,8 +92,8 @@ func TestFileOpsTransports(t *testing.T) {
 					if scope == authweb.ScopeOperate {
 						count += 6
 					}
-					for _, name := range []string{previewTool, executeTool, retryTool, cancelTool, revertTool} {
-						allowed := cloud && (name != revertTool || scope == authweb.ScopeCloudRecycle)
+					for _, name := range []string{previewTool, executeTool, retryTool, cancelTool, receiptTool, revertTool} {
+						allowed := cloud && (name != revertTool && name != receiptTool || scope == authweb.ScopeCloudRecycle)
 						tool, ok := seen[name]
 						if ok != (enabled && allowed) {
 							t.Fatalf("%s: %s 可见性错误", scope, name)

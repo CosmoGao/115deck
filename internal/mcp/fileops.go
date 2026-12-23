@@ -65,6 +65,9 @@ func (s *Server) registerFileOpsTools() {
 	register(write, "deck_execute_cloud_fileops", "仅由预览主体确认并执行该份计划。含回收项必须同时传 confirm_recycle=true 和 expected_recycle_count。", execute, true, s.executePlan)
 	register(write, "deck_retry_cloud_fileops_failed", "仅重试已确认计划的失败或中断步骤。", objectSchema(map[string]any{"plan_id": plan, "idempotency_key": key}, []string{"plan_id"}), true, s.retryPlan)
 	register(write, "deck_cancel_cloud_fileops", "取消计划，已完成的动作不会自动撤销。", objectSchema(map[string]any{"plan_id": plan}, []string{"plan_id"}), false, s.cancelPlan)
+	register(recycle, "deck_verify_cloud_recycle_receipt", "原主体补查单项回收断点。先用 check 判断能否补齐，apply 重新核验后仅更新本地计划。两种模式都不写云端。", objectSchema(map[string]any{
+		"plan_id": plan, "mode": propEnum("检查或核验后补齐", []string{"check", "apply"}),
+	}, []string{"plan_id", "mode"}), false, s.verifyReceipt)
 	register(recycle, "deck_revert_cloud_recycle_item", "仅还原经本计划回收且原目录仍获授权的单个条目。", objectSchema(map[string]any{"plan_id": plan, "item_id": nonemptyString("计划明细的本地条目 ID")}, []string{"plan_id", "item_id"}), true, s.revertItem)
 }
 
@@ -337,6 +340,20 @@ func (s *Server) cancelPlan(ctx context.Context, p authweb.Principal, raw json.R
 		return nil, invalidParams("plan_id is required")
 	}
 	return s.deps.FileOps.CancelPlan(ctx, fileopsapi.Actor(p), in.ID)
+}
+
+func (s *Server) verifyReceipt(ctx context.Context, p authweb.Principal, raw json.RawMessage) (any, error) {
+	var in struct {
+		ID   string `json:"plan_id"`
+		Mode string `json:"mode"`
+	}
+	if err := decodeStrictArgs(raw, &in); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(in.ID) == "" || in.Mode != "check" && in.Mode != "apply" {
+		return nil, invalidParams("plan_id and mode (check or apply) are required")
+	}
+	return s.deps.FileOps.VerifyRecycleReceipt(ctx, fileopsapi.Actor(p), in.ID, in.Mode)
 }
 
 func (s *Server) revertItem(ctx context.Context, p authweb.Principal, raw json.RawMessage) (any, error) {

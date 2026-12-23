@@ -68,11 +68,11 @@ func (c *Client) fetchFileDetail(ctx context.Context, fileID string) (*provider.
 		return nil, false, err
 	}
 	raw, err = c.fetchCategory(ctx, fileID)
-	if err != nil {
-		return nil, true, err
+	var info *provider.FileInfo
+	if err == nil {
+		info, err = raw.FileInfo(provider.ChannelCookie, fileID, true, mapCookieBusinessError)
 	}
-	info, err := raw.FileInfo(provider.ChannelCookie, fileID, true, mapCookieBusinessError)
-	return info, true, err
+	return info, true, provider.SafeFileOpError(err, provider.ChannelCookie, "getCategory")
 }
 
 func (c *Client) fetchCategory(ctx context.Context, id string) (fileopswire.Object, error) {
@@ -170,7 +170,7 @@ func (c *Client) fileWrite(ctx context.Context, op, path, id string, form url.Va
 	if err != nil {
 		return "", err
 	}
-	return raw.WriteResult(id, provider.ChannelCookie, op, mapCookieBusinessError)
+	return raw.WriteResult(id, form.Get("pid"), provider.ChannelCookie, op, mapCookieBusinessError)
 }
 
 func (c *Client) Rename(ctx context.Context, fileID, newName string) (*provider.RenameResult, error) {

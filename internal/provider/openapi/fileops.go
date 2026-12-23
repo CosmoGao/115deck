@@ -51,7 +51,7 @@ func (c *Client) fileWrite(ctx context.Context, op, path, id string, form url.Va
 	if err != nil {
 		return "", err
 	}
-	return raw.WriteResult(id, provider.ChannelOpenAPI, op, mapBusinessError)
+	return raw.WriteResult(id, form.Get("parent_id"), provider.ChannelOpenAPI, op, mapBusinessError)
 }
 
 func (c *Client) Rename(ctx context.Context, fileID, newName string) (*provider.RenameResult, error) {

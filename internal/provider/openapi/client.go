@@ -670,6 +670,10 @@ func (c *Client) doAuthenticated(ctx context.Context, op, method, endpoint strin
 		if env.State.val && env.Code != 0 && (op == "mkdir" || op == "listDir") {
 			return mapBusinessError(op, httpStatus, int64(env.Code), env.Message)
 		}
+		// 缺失码不能遮蔽同时返回的身份或状态冲突。
+		if op == "getFileInfo" && (env.Code == 430004 || env.Code == 20018) {
+			return json.Unmarshal(bodyBytes, dst)
+		}
 		if !env.State.val {
 			if isTokenExpiredCode(int64(env.Code)) && attempt == 0 {
 				nextToken, nextVer, refErr := c.tokenSource.RefreshAccessToken(ctx, version)

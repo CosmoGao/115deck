@@ -102,9 +102,13 @@ func validPolicy(p Policy) bool {
 }
 
 func (s *Service) GetPolicy(ctx context.Context, account string) (Policy, error) {
+	return loadPolicy(ctx, s.cfg.DB, account)
+}
+
+func loadPolicy(ctx context.Context, q reader, account string) (Policy, error) {
 	p := Policy{AccountID: account, AllowedActions: []string{}, AllowedRootCIDs: []string{}, MaxBatchItems: 200}
 	var roots, actions string
-	err := s.cfg.DB.QueryRowContext(ctx, `SELECT COALESCE(p.enabled,0),COALESCE(p.allowed_root_cids_json,'[]'),COALESCE(p.allowed_actions_json,'[]'),
+	err := q.QueryRowContext(ctx, `SELECT COALESCE(p.enabled,0),COALESCE(p.allowed_root_cids_json,'[]'),COALESCE(p.allowed_actions_json,'[]'),
  COALESCE(p.allow_recycle,0),COALESCE(p.max_batch_items,200),COALESCE(p.updated_at,'')
  FROM accounts a LEFT JOIN cloud_fileops_policies p ON a.id=p.account_id WHERE a.id=?`, account).
 		Scan(&p.Enabled, &roots, &actions, &p.AllowRecycle, &p.MaxBatchItems, &p.UpdatedAt)

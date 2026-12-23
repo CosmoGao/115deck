@@ -410,14 +410,15 @@ type RecycleResult struct {
 }
 
 type RecycleBinEntry struct {
-	ID         string    `json:"id"`
-	CID        string    `json:"cid"`
-	ParentName string    `json:"parent_name"`
-	Name       string    `json:"file_name"`
-	Size       int64     `json:"file_size"`
-	SHA1       string    `json:"sha1"`
-	PickCode   string    `json:"pick_code"`
-	DeletedAt  time.Time `json:"deleted_at"`
+	ID           string    `json:"id"` // 回收项 ID，仅此字段可用于还原
+	SourceFileID string    `json:"-"`  // 可选的原文件 ID，只用于核验
+	CID          string    `json:"cid"`
+	ParentName   string    `json:"parent_name"`
+	Name         string    `json:"file_name"`
+	Size         int64     `json:"file_size"`
+	SHA1         string    `json:"sha1"`
+	PickCode     string    `json:"pick_code"`
+	DeletedAt    time.Time `json:"deleted_at"`
 }
 
 type RecycleBinListing struct {

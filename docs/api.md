@@ -20,7 +20,7 @@
 | 只读查询、账号摘要、实时目录与详情、计划和策略、盘库审计、SSE、诊断、MCP 入口 | `read` | 允许 | 允许 | 允许 | 允许 | 允许 |
 | 账号探活及同步、盘库、下载、离线任务触发与配置 | `operate` | 拒绝 | 允许 | 拒绝 | 拒绝 | 允许 |
 | 计划预览、执行、取消、重试 | `cloud_organize\|cloud_recycle` | 拒绝 | 拒绝 | 仅整理 | 仅回收 | 允许 |
-| 单条回收还原 | `cloud_recycle` | 拒绝 | 拒绝 | 拒绝 | 允许 | 允许 |
+| 单项回执补查、单条回收还原 | `cloud_recycle` | 拒绝 | 拒绝 | 拒绝 | 允许 | 允许 |
 | 会话管理、密钥管理、账号凭据和路由、全局设置修改、通知写入及文件管理策略修改 | `admin_session` | 拒绝 | 拒绝 | 拒绝 | 拒绝 | 允许 |
 
 竖线表示路由入口允许任一权限。服务端还要逐项核对，混合计划需要两项云端权限。管理员也受部署开关、账号策略、实时目录边界及计划确认约束。`auth.scopes` 对管理员仍显示 `read` 和 `operate`，同时返回 `is_admin=true`。
@@ -381,6 +381,7 @@
 | `POST /plans/{id}/execute` | 由预览主体提交 `plan_digest`、`idempotency_key`。含回收项时同时提供 `confirm_recycle=true` 和与预览 `recycle_count` 相同的 `expected_recycle_count` | `202 FileOpsPlan` |
 | `POST /plans/{id}/cancel` | 原主体提交空请求，停止后续步骤，已执行动作保留 | `200 FileOpsPlan` |
 | `POST /plans/{id}/retry-failed` | 原主体重试已确认计划的失败或中断步骤，可传 `idempotency_key` | `202 FileOpsPlan` |
+| `POST /plans/{id}/recycle-receipt` | 原主体和 `cloud_recycle`，必传 `mode`，仅支持 `check` 和 `apply` | `200`，返回 `can_apply`、`applied` 和可选的 `reason_code` |
 | `POST /plans/{id}/items/{item_id}/revert` | `cloud_recycle`，空请求，仅凭本地计划条目核验回收记录、原目录授权和重名冲突 | `200 FileOpsPlanItem` |
 
 分页返回 `{items,total,page,page_size}`。`page` 从 1 起，`page_size` 默认 50、最大 200，可用 `limit` 替代。计划预览、执行、重试与取消都检查动作授权。幂等键最多 256 字节，重试请求可使用独立键。执行确认绑定预览摘要、主体和有效期（默认 30 分钟）。进程重启后运行中的计划标记为 `interrupted`，由原主体主动重试。
@@ -404,6 +405,26 @@
 比对模式改传 `{"account_id":"demo","compare_run_id":"run-demo","compare_item_ids":[7],"target_root_cid":"10"}`。只接受已完成批次的显式条目。默认 `action=organize`，从 `matched` 或 `moved_or_renamed` 取相对路径。`action=recycle` 只接受 `remote_only`，可省略目标根。两种模式互斥。
 
 预览先核对 `channel_planned`、`planned_mkdirs`、`preserved_siblings` 和每项前像、目标、冲突原因。执行前再次核对实时祖先链、文件 ID、父目录、名称、大小和可用 SHA-1。`checksum_available=false` 时使用前四项。来源变化或目标重名时跳过，结果不确定时标记 `needs_manual`。成功回收后读取 `recycle_item_id` 和 `recovery_hint`，受控还原使用本地 `item_id`。禁止永久删除和清空回收站。
+
+### 已有计划的安全补查
+
+当文件已在官方回收站可见，但本地缺少还原入口时，请保留原计划。不要新建移入计划，也不要用通用重试试探。通用重试可能将项置为 `needs_manual`，还可能执行同批其他步骤。
+
+1. 读取原计划，检查是否已完成执行确认、仅有一项回收、计划状态为 `failed` 或 `interrupted`，且明细保留 `recycle_requested` 或 `recycled_pending_verification` 断点。旧版 `invalid_file_response` 可按此流程检查。已确认的计划可以在预览过期后补查。运行中、暂停、取消、需人工处理的计划及无效断点不适用。
+2. 用原管理员身份或原密钥向 `POST /api/v1/modules/fileops/plans/{id}/recycle-receipt` 提交 `{"mode":"check"}`。MCP 可调用 `deck_verify_cloud_recycle_receipt`，参数为 `{"plan_id":"<原计划 ID>","mode":"check"}`。检查不改计划、明细或尝试次数，不返回候选 ID。
+3. 仅当 `can_apply=true` 时，在同一入口把 `mode` 改为 `apply`。服务重新核验，只有 `applied=true` 才已补齐。重新读取原计划，确认明细为 `succeeded / done`，存在 `recycle_item_id` 和 `recovery_hint.revert_endpoint`。两种模式均只读云端，补齐只更新本地记录。还原需要单独确认。
+4. 如果不能补齐，原断点保持不变。根据下表核对原因，在保留期内通过官方客户端按原父目录、名称、大小和移入时间人工核实。不要手填回收项 ID、改库或清理回收站来凑匹配。
+
+| 原因码 | 含义 |
+| --- | --- |
+| `recycle_write_server_error`、`recycle_write_transport` | 移入响应不确定，单独保留在 `recovery_hint.write_reason_code`。旧断点可能没有此字段，无法据读回错误反推首次写入错误 |
+| `recycle_write_invalid`、`recycle_warning` | 回执异常、被拒绝或有警告，停止自动处理 |
+| `recycle_detail_unconfirmed`、`recycle_category_unconfirmed` | 原文件详情或同 ID 目录补查证据不足。无标识的空统计、错误 ID、解析失败及源目录不再列出文件均不足以确认回收 |
+| `recycle_source_present`、`recycle_no_matching_item`、`recycle_multiple_matches` | 原 ID 还存在，或排除旧记录后没有唯一匹配 |
+| `recycle_receipt_mismatch`、`recycle_bin_changed` | 已知回执不符，或剔除候选后全量 ID 摘要与写前不同 |
+| `recycle_checkpoint_invalid`、`result_unconfirmed` | 断点无效，或分页结果不一致等情况使证据不可靠 |
+
+每次核验都复核原主体、账号、回收权限、策略、原父目录授权链和原通道，要求回收站明确未锁且全量可读。只有原文件按 ID 明确未命中，才会核对回收站。匹配要求原父 CID、名称、字节数一致，预览有 SHA-1 时候选也必须有且相同，移入时间须在原请求所在秒起至请求后两分钟内。即便候选唯一，其他记录的增删或延迟可见也可能导致摘要不同。例如连续两份计划中，第二次写前已见第一项时，只有第二份可能补齐。两项都在第二次快照后出现时，两份都不能绑定。
 
 ### 通道与错误处理
 
@@ -478,9 +499,10 @@ OpenAPI 使用开放平台的详情、单文件更新、移动和回收站接口
 | `deck_execute_cloud_fileops` | 按动作 | 必传 `plan_id`、`plan_digest`、`idempotency_key`。涉及回收时还须传 `confirm_recycle=true` 和 `expected_recycle_count` |
 | `deck_retry_cloud_fileops_failed` | 按动作 | 必传 `plan_id`，可传 `idempotency_key` |
 | `deck_cancel_cloud_fileops` | 按动作 | 必传 `plan_id` |
+| `deck_verify_cloud_recycle_receipt` | `cloud_recycle` | 必传原 `plan_id` 和 `mode`，先 `check`，再按需 `apply` |
 | `deck_revert_cloud_recycle_item` | `cloud_recycle` | 必传 `plan_id` 和本地 `item_id` |
 
-`tools/list` 对 `read` 仅显示 13 个工具，`operate` 增加 6 个。开启部署开关后，任一云端权限增加预览、执行、重试和取消，`cloud_recycle` 另增加还原。管理员会话在开启时可见全部 24 个工具。没有修改授权策略、管理密钥和凭据、永久删除或清空回收站的工具。
+`tools/list` 对 `read` 仅显示 13 个工具，`operate` 增加 6 个。开启部署开关后，任一云端权限增加预览、执行、重试和取消，`cloud_recycle` 另增加回执补查和还原。管理员会话在开启时可见全部 25 个工具。没有修改授权策略、管理密钥和凭据、永久删除或清空回收站的工具。
 
 `tools/call` 每次重新检查权限及开关。权限不足返回 `-32003 insufficient_scope`，具备权限但部署未启用返回 `-32003 fileops_disabled`。业务失败返回 `result.isError=true`，`content[0].text` 为含 `error.code` 的 JSON。所有工具结果都经过脱敏。
 

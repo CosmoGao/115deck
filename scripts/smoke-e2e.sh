@@ -754,7 +754,7 @@ PLANS = "/modules/fileops/plans"
 ORGANIZE_TOOLS = {"deck_preview_cloud_fileops", "deck_execute_cloud_fileops",
                   "deck_retry_cloud_fileops_failed", "deck_cancel_cloud_fileops"}
 REVERT_TOOL = "deck_revert_cloud_recycle_item"
-CLOUD_TOOLS = ORGANIZE_TOOLS | {REVERT_TOOL}
+CLOUD_TOOLS = ORGANIZE_TOOLS | {REVERT_TOOL, "deck_verify_cloud_recycle_receipt"}
 
 
 def rpc(key, method, params=None, stdio=False):
@@ -787,7 +787,7 @@ def verify_upgrade_v03():
     assert api("/modules/offline/tasks/offline-v03")["task"]["status"] == "completed"
     keys = api("/api-keys")["items"]
     assert len(keys) == 2 and all(k["active"] and not k.get("fileops_grant") for k in keys)
-    paths = [PLANS] + [PLANS + "/demo/" + op for op in ("execute", "cancel", "retry-failed", "items/item/revert")]
+    paths = [PLANS] + [PLANS + "/demo/" + op for op in ("execute", "cancel", "retry-failed", "recycle-receipt", "items/item/revert")]
     if not enabled:
         assert all(not k.get("last_used_at") for k in keys)
         api(POLICY, "PUT", {}, expected=409, code="fileops_disabled")

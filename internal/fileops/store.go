@@ -202,7 +202,9 @@ func scanItem(row scanner) (Item, error) {
 		&i.ActualParentCID, &i.ActualName, &i.RecycleItemID, &hint, &i.RevertedAt, &i.Status, &i.ReasonCode, &i.ErrorMessage, &i.Attempts, &i.ChannelUsed, &i.ExecutedAt)
 	if err == nil && hint != "" {
 		var rec recoveryRecord
-		err = json.Unmarshal([]byte(hint), &rec)
+		if json.Unmarshal([]byte(hint), &rec) != nil {
+			return Item{}, ErrReceiptCheckpoint
+		}
 		i.RecoveryHint, i.checkpoint = &rec.RecoveryHint, rec.Checkpoint
 	}
 	return i, err
