@@ -6,6 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-23
+
+### Fixed
+
+- **Cookie folder paths.** Missing paths in remote file and folder details could block organize and recycle previews. In `fileopswire`, an explicit JSON `null` or empty array (`[]`) no longer hides a later valid `path` or `paths` field. If the initial response for a non-root item leaves `ancestors` empty, 115Deck makes live, read-only checks on the same locked Cookie channel, following parent folders up to 128 levels. Each lookup respects the account rate limit and circuit breaker.
+  Folder authorization still fails closed. 115Deck never invents ancestors or reports the target as `not_found` just because an ancestor is missing. The existing folder checks and OpenAPI channel behavior are unchanged.
+- **MCP preview timeouts.** The CLI's 30-second HTTP default no longer overrides the `115deck mcp` stdio bridge's 60-second timeout per frame. This prevents Cookie organize previews from timing out at 30 seconds under default rate limiting. Explicit `--timeout` values, cancellation signals, rate limits and the 30-second default for other CLI commands still apply.
+
+This patch keeps schema 4 without a migration, adds no dependencies or permissions and leaves feature switches unchanged. Integration tests used a simulated upstream. **Cloud file operations on live 115 accounts remain unverified.** If you already use this feature, recheck details and previews after upgrading without confirming any cloud changes.
+
+### Upgrading from v0.4.2 or v0.4.1
+
+Both upgrade paths keep schema 4 and existing permissions. A direct upgrade from v0.4.1 also includes the v0.4.2 folder alignment fix in both pickers. Both public Compose templates keep `DECK_ENABLE_CLOUD_FILEOPS` off by default.
+
+1. **Stop 115Deck and make a cold backup of the entire `/data` volume**, including hidden files and any SQLite WAL/SHM files. Verify the backup. Securely save the original v0.4.2 or v0.4.1 image digest, configuration and any external `DECK_MASTER_KEY`.
+2. Change only `image` to the published v0.4.3 multi-architecture reference pinned by its immutable digest. Keep all settings, including the current `DECK_ENABLE_CLOUD_FILEOPS` value, the `/data` volume, read-only source mounts (`:ro`) and any separate download volume. Restart and check that `GET /api/v1/health` reports `version=0.4.3` and `db.schema_version=4`.
+3. **To roll back**, stop 115Deck, set aside the upgraded data and restore the full cold backup into an empty data directory. Restore the original configuration, matching master key and saved v0.4.2 or v0.4.1 image digest. Restart and verify the original version and schema 4. Restoring the backup reverts later local changes. Review key permissions and revocations before reconnecting clients.
+
 ## [0.4.2] - 2026-12-23
 
 ### Fixed
@@ -162,7 +180,8 @@ Initial **v0.1 MVP** release of **115Deck**, a self-hosted, single-container (`A
 - Bilingual documentation (`README.md` and `README.zh-CN.md`), architecture design (`docs/design.md`), API contract (`docs/api.md`), protocol spike report (`docs/protocol-spike.md`), and complete third-party dependency license inventory (`THIRD_PARTY_NOTICES.md`).
 - Hardened CI & local verification scripts: `scripts/check-licenses.sh` (D1 permissive license whitelist + `node_modules` `LICENSE` text inspection + `THIRD_PARTY_NOTICES.md` sync check), `scripts/check-hygiene.sh` (public repository hygiene & secret scan), and `scripts/smoke-e2e.sh` (end-to-end cold-start smoke test used in GitHub Actions multi-arch Docker CI).
 
-[Unreleased]: https://github.com/CosmoGao/115deck/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/CosmoGao/115deck/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/CosmoGao/115deck/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/CosmoGao/115deck/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/CosmoGao/115deck/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/CosmoGao/115deck/compare/v0.3.0...v0.4.0
