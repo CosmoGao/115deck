@@ -214,11 +214,12 @@ function RemoteFilePickerModal({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <nav aria-label="115 云端文件路径" className="flex flex-wrap items-center gap-1 min-w-0">
             {crumbs.map((c, idx) => (
-              <span key={`${c.cid}-${idx}`} className="inline-flex items-center gap-1">
-                {idx > 0 ? <IconChevronRight size={16} className="deck-text-muted" /> : null}
+              <span key={`${c.cid}-${idx}`} className="inline-flex min-w-0 items-center gap-1">
+                {idx > 0 ? <IconChevronRight size={16} className="deck-text-muted shrink-0" /> : null}
                 <Button
                   variant={idx === crumbs.length - 1 ? "secondary" : "ghost"}
                   compact
+                  className="deck-btn-wrap"
                   onClick={() => jumpCrumb(idx)}
                   aria-current={idx === crumbs.length - 1 ? "location" : undefined}
                 >
@@ -265,7 +266,7 @@ function RemoteFilePickerModal({
             <span className="deck-text-muted">正在从 115 拉取目录与文件列表…</span>
           </div>
         ) : orderedEntries.length === 0 ? (
-          <div className="deck-subpanel deck-text-muted">当前目录（{currentPath}）为空。</div>
+          <div className="deck-subpanel deck-text-muted wrap-anywhere">当前目录（{currentPath}）为空。</div>
         ) : (
           <div className="deck-table-wrap">
             <table className="deck-table">
@@ -287,14 +288,10 @@ function RemoteFilePickerModal({
                   <tr key={`${entry.is_dir ? "d" : "f"}-${entry.file_id || entry.pick_code}-${entry.name}`}>
                     <td>
                       {entry.is_dir ? (
-                        <button
-                          type="button"
-                          className="deck-btn deck-btn-ghost deck-btn-compact w-full justify-start"
-                          onClick={() => enterDir(entry)}
-                        >
+                        <Button variant="ghost" compact className="deck-dir-entry" onClick={() => enterDir(entry)}>
                           <IconFolder size={16} />
-                          <span className="break-all text-left">{entry.name}</span>
-                        </button>
+                          <span>{entry.name}</span>
+                        </Button>
                       ) : (
                         <div className="flex items-center gap-2">
                           <IconFileText size={16} className="deck-text-muted shrink-0" />
