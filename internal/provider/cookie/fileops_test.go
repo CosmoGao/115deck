@@ -240,6 +240,14 @@ func TestCookieAncestorLookup(t *testing.T) {
 		err    error
 	}{
 		{"已有目录链", []string{`{"fid":7,"cid":12,"n":"demo","s":24,"path":[{"cid":0},{"cid":10},{"cid":12}]}`}, full, nil},
+		{"详情路径含文件", []string{`{"fid":7,"cid":12,"n":"demo","s":24,"path":[{"cid":0},{"cid":10,"fc":1},{"cid":12}]}`}, nil, invalid},
+		{"补查路径含文件", []string{file, `{"fid":7,"paths":[{"cid":0},{"cid":10,"file_category":"1"},{"cid":12}]}`}, nil, invalid},
+		{"面包屑父目录为文件", []string{file, empty, `{"cid":12,"path":[{"cid":0},{"cid":10},{"cid":12,"pid":10,"fc":"1"}]}`}, nil, invalid},
+		{"回溯前段含文件", []string{file, empty, empty, `{"cid":12,"pid":10,"n":"dir","paths":[{"cid":0},{"cid":10,"file_category":1}]}`}, nil, invalid},
+		{"回溯目录自身标为文件", []string{file, empty, empty, `{"cid":12,"pid":10,"n":"dir","paths":[{"cid":0},{"cid":10},{"cid":12,"fc":1}]}`}, nil, invalid},
+		{"补查目录自身标为文件", []string{`{"cid":7,"pid":12,"n":"dir"}`, `{"paths":[{"cid":0},{"cid":12},{"cid":7,"fc":1}]}`}, nil, invalid},
+		{"路径类型字段冲突", []string{file, `{"fid":7,"paths":[{"cid":0},{"cid":12,"file_category":0,"fc":1}]}`}, nil, invalid},
+		{"末尾为目标文件自身", []string{file, `{"paths":[{"cid":0},{"cid":10,"fc":0},{"cid":12,"file_category":"0"},{"fid":7,"pid":12,"fc":1}]}`}, full, nil},
 		{"目录详情无需重复查目录", []string{empty, `{"cid":7,"pid":12,"name":"demo"}`, path}, full, nil},
 		{"目录补查命中", []string{file, `{"file_name":"demo","file_category":1,"size":"24 B","paths":[{"cid":0},{"cid":10},{"cid":12}]}`}, full, nil},
 		{"目录查询拒绝非同一对象", []string{file, `{"name":"other"}`}, nil, invalid},
@@ -257,6 +265,7 @@ func TestCookieAncestorLookup(t *testing.T) {
 		{"祖先前段含源文件", []string{file, noPath, empty, `{"cid":12,"pid":10,"n":"dir","path":[{"cid":0},{"cid":7},{"cid":10}]}`}, nil, invalid},
 		{"祖先为文件", []string{file, noPath, empty, `{"fid":12,"cid":10,"n":"file","s":12}`}, nil, invalid},
 		{"祖先标明为文件", []string{file, noPath, empty, `{"fc":1,"cid":12,"pid":10,"n":"file","s":12}`}, nil, invalid},
+		{"回溯目录类型字段冲突", []string{file, noPath, empty, `{"cid":12,"pid":10,"n":"dir","file_category":0,"fc":1}`}, nil, invalid},
 		{"祖先ID错误", []string{file, noPath, empty, `{"cid":13,"pid":0,"n":"wrong"}`}, nil, invalid},
 		{"祖先ID非法", []string{file, noPath, empty, `{"cid":12,"pid":"01","n":"wrong"}`}, nil, invalid},
 		{"祖先循环", []string{file, noPath, empty, parent, `{"cid":10,"pid":12,"n":"loop"}`}, nil, invalid},

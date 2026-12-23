@@ -131,18 +131,28 @@ func detailPath(item, outer Object) ([]Object, error) {
 	return nil, nil
 }
 
-// 返回值中的布尔值表示尾项确为自身，可用于核实省略 ID 的目录详情。
-func parsePath(item, outer Object, selfID string, allowTrailingSelf bool) ([]provider.PathAncestor, bool, error) {
+// 类型可缺省，但凡是目录节点，所有显式类型字段都必须表示目录。
+func (o Object) validDirectoryKind() bool {
+	for _, key := range []string{"file_category", "fc"} {
+		if _, ok := o[key]; ok && o.text(key) != "0" {
+			return false
+		}
+	}
+	return true
+}
+
+// 单独返回被剔除的自身节点，供调用方核实身份和目录类型。
+func parsePath(item, outer Object, selfID string, allowTrailingSelf bool) ([]provider.PathAncestor, Object, error) {
 	nodes, err := detailPath(item, outer)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
 	chain := make([]provider.PathAncestor, 0, len(nodes))
 	seen := make(map[string]bool, len(nodes))
 	for i, node := range nodes {
 		cid, err := node.consistentID("file_id", "cid", "category_id", "id", "fid")
 		if err != nil || cid == "" || seen[cid] || (i > 0 && cid == "0") {
-			return nil, false, provider.ErrInvalidFileResponse
+			return nil, nil, provider.ErrInvalidFileResponse
 		}
 		// p_cid 不是父目录 ID。尾项为自身时也须先核对父子关系。
 		parent, err := node.consistentID("pid", "parent_id", "parent_cid")
@@ -153,18 +163,22 @@ func parsePath(item, outer Object, selfID string, allowTrailingSelf bool) ([]pro
 			expected = "0"
 		}
 		if err != nil || parent != "" && expected != "" && parent != expected {
-			return nil, false, provider.ErrInvalidFileResponse
+			return nil, nil, provider.ErrInvalidFileResponse
 		}
 		if cid == selfID {
 			if !allowTrailingSelf || i != len(nodes)-1 {
-				return nil, false, provider.ErrInvalidFileResponse
+				return nil, nil, provider.ErrInvalidFileResponse
 			}
-			return chain, true, nil
+			return chain, node, nil
+		}
+		// 允许剔除的尾项可能是目标文件，只有保留的祖先必须为目录。
+		if !node.validDirectoryKind() {
+			return nil, nil, provider.ErrInvalidFileResponse
 		}
 		seen[cid] = true
 		chain = append(chain, provider.PathAncestor{CID: cid, Name: node.text("file_name", "name", "category_name", "n")})
 	}
-	return chain, false, nil
+	return chain, nil, nil
 }
 
 func (o Object) checkedDetail(ch provider.ChannelType, op string, mapError errorMapper) (Object, error) {
@@ -199,7 +213,7 @@ func (o Object) FileInfo(ch provider.ChannelType, id string, category bool, mapE
 	if fileID == "" && len(item) == 0 {
 		return nil, provider.ErrNotFound
 	}
-	if fileID != id || (ch == provider.ChannelOpenAPI && kind != "0" && kind != "1") || (ch == provider.ChannelCookie && isDir && kind == "1") {
+	if fileID != id || (ch == provider.ChannelOpenAPI && kind != "0" && kind != "1") || (ch == provider.ChannelCookie && isDir && !item.validDirectoryKind()) {
 		return nil, provider.ErrInvalidFileResponse
 	}
 	// Cookie 文件的 cid 也是父目录。目录的 cid 则代表自身，不能参与父目录校验。
@@ -219,9 +233,10 @@ func (o Object) FileInfo(ch provider.ChannelType, id string, category bool, mapE
 	if !isDir && (err != nil || size < 0) {
 		return nil, provider.ErrInvalidFileResponse
 	}
-	chain, _, err := parsePath(item, o, id, true)
-	if err != nil {
-		return nil, err
+	chain, self, err := parsePath(item, o, id, true)
+	// 回溯时目录自身也会拼入祖先链，不能因剔除尾项而漏掉文件标记。
+	if err != nil || isDir && !self.validDirectoryKind() {
+		return nil, provider.ErrInvalidFileResponse
 	}
 	if len(chain) > 0 {
 		last := chain[len(chain)-1].CID
@@ -308,10 +323,10 @@ func (o Object) CategoryAncestors(info *provider.FileInfo, mapError errorMapper)
 		verified = verified || matched
 	}
 	chain, self, err := parsePath(item, o, info.FileID, true)
-	if err != nil || len(chain) == 0 && !self {
+	if err != nil || len(chain) == 0 && self == nil {
 		return nil, err
 	}
-	if (!verified && !self) || !completePath(chain, info.ParentCID) {
+	if (!verified && self == nil) || (info.IsDir && !self.validDirectoryKind()) || !completePath(chain, info.ParentCID) {
 		return nil, provider.ErrInvalidFileResponse
 	}
 	return chain, nil

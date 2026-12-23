@@ -71,11 +71,11 @@ OpenAPI 按 ID 的模拟成功响应如下，所有名称均为虚构。
 2. 用列目录的相同参数请求 `GET /files`，指定直属父目录 `cid`、`offset=0`、`limit=1`。只读取面包屑。若回显 `cid` 或 `category_id`，必须与请求一致。目标自身不得出现在面包屑中。仅缺少路径或明确收到自然排序错误 `errNo=20130827` 且无风控、认证错误时继续。
 3. 从直属父目录逐级读取实时详情，最多核对 128 个非根目录。每层必须是所查 ID 的目录。若中途获得完整上段，检查首尾及其与已访问节点没有交集后拼接。否则追溯到 `0` 后按根到父目录的顺序返回。
 
-路径字段按单项 `paths`、单项 `path`、外层 `path`、外层 `paths` 的顺序取首个非空数组。跳过缺失、`null` 和空数组，遇非法类型即拒绝。节点 ID 不得重复，根只能在首位。节点显式给出的 `pid`、`parent_id`、`parent_cid` 须一致，根的父 ID 为 `0`，其余各跳须指向上一项。忽略不表示父目录的 `p_cid`。详情末项为自身时，先校验再剔除。补查得到的链必须从 `0` 到已知直属父目录。
+路径字段按单项 `paths`、单项 `path`、外层 `path`、外层 `paths` 的顺序取首个非空数组。跳过缺失、`null` 和空数组，遇非法类型即拒绝。节点 ID 不得重复，根只能在首位。节点显式给出的 `pid`、`parent_id`、`parent_cid` 须一致，根的父 ID 为 `0`，其余各跳须指向上一项。忽略不表示父目录的 `p_cid`。详情末项为自身时，先核对父子关系再剔除，允许目标文件自身标注为文件。保留的每个祖先节点可以省略类型，若提供 `file_category` 或 `fc`，各字段必须均为目录类型 `0`。补查得到的链必须从 `0` 到已知直属父目录。
 
 父目录或更高祖先不存在时保留目标详情和空数组，由授权层返回 `ancestor_verification_unavailable`，避免回收流程误判目标已删除。身份冲突、跳变、循环或超限返回 `ErrInvalidFileResponse`。每次追加读取均在原 Cookie 通道用 `WaitExtra` 申请账号配额，发前复查熔断，锁定计划还复查原通道。认证失效、风控、取消、重定向及其他请求错误立即中止。客户端路径和本地快照均不参与归属校验。
 
-在仓库根目录运行 `go test -race -count=1 ./internal/mcp -run 'Test(CookieAncestorTransports|AncestorDenials|CookieMoveAfterPreview)'`，可复测七项详情、两批预览、未选文件保留、回收站锁定、授权越界及预览后源文件移动。REST、MCP HTTP 和 stdio 共用同一模拟上游，预期上游写请求为零。
+在仓库根目录运行 `go test -race -count=1 ./internal/mcp -run 'Test(CookieAncestorTransports|CookieFileAncestorRejectsPreview|AncestorDenials|CookieMoveAfterPreview)'`，可复测七项详情、两批预览、未选文件保留、回收站锁定、授权越界及预览后源文件移动。REST、MCP HTTP 和 stdio 共用同一模拟上游，预期上游写请求为零。
 
 ## 回收站和写回执
 

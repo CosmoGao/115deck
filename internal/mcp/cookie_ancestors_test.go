@@ -39,6 +39,7 @@ func (sampleCredentials) RefreshAccessToken(context.Context, int64) (string, int
 
 type ancestorCloud struct {
 	mode                            string
+	fileAncestor                    atomic.Bool
 	movedTo, locked, probes, writes atomic.Int32
 }
 
@@ -70,7 +71,11 @@ func (c *ancestorCloud) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := func(id string) []fields {
 		var nodes []fields
 		for {
-			nodes = append(nodes, fields{"cid": id, "pid": parents[id], "name": names[id], "p_cid": "999"})
+			node := fields{"cid": id, "pid": parents[id], "name": names[id], "p_cid": "999"}
+			if id == "11" && c.fileAncestor.Load() {
+				node["file_category"] = 1
+			}
+			nodes = append(nodes, node)
 			if id == "0" {
 				break
 			}
@@ -204,10 +209,15 @@ func (e *ancestorEnv) rest(t *testing.T, path string, body any, status int, out 
 
 func (e *ancestorEnv) tool(t *testing.T, transport, name string, args any, out any) {
 	t.Helper()
+	e.checkTool(t, transport, name, args, out, false)
+}
+
+func (e *ancestorEnv) checkTool(t *testing.T, transport, name string, args any, out any, wantError bool) {
+	t.Helper()
 	c := mcpTestClient{server: e.Server, transport: transport}
 	var result mcp.ToolCallResult
 	resp := c.rpc(t, e.key, "tools/call", fields{"name": name, "arguments": args}, &result)
-	if resp.Error != nil || result.IsError || len(result.Content) != 1 {
+	if resp.Error != nil || result.IsError != wantError || len(result.Content) != 1 {
 		t.Fatalf("%s %s: %+v %+v", transport, name, resp.Error, result)
 	}
 	if err := json.Unmarshal([]byte(result.Content[0].Text), out); err != nil {
@@ -267,6 +277,47 @@ func TestCookieAncestorTransports(t *testing.T) {
 	}
 }
 
+func organizeSampleItems() []fields {
+	return []fields{
+		{"action": "rename", "file_id": "22", "target_name": "new.txt"},
+		{"action": "move", "file_id": "23", "target_parent_cid": "12"},
+		{"action": "move_and_rename", "file_id": "24", "target_root_cid": "10", "target_rel_path": "output/set/part/a.txt"},
+		{"action": "move_and_rename", "file_id": "25", "target_root_cid": "10", "target_rel_path": "output/set/part/b.txt"},
+	}
+}
+
+func TestCookieFileAncestorRejectsPreview(t *testing.T) {
+	for _, mode := range []string{"category", "breadcrumb"} {
+		t.Run(mode, func(t *testing.T) {
+			e := newAncestorEnv(t, mode)
+			e.upstream.fileAncestor.Store(true)
+			for batch, items := range map[string][]fields{
+				"recycle":  {{"action": "recycle", "file_id": "21"}},
+				"organize": organizeSampleItems(),
+			} {
+				args := fields{"account_id": "demo", "items": items}
+				for _, transport := range []string{"REST", "HTTP", "stdio"} {
+					t.Run(batch+"/"+transport, func(t *testing.T) {
+						var out struct{ Error struct{ Code string } }
+						if transport == "REST" {
+							e.rest(t, planPath, args, http.StatusConflict, &out)
+						} else {
+							e.checkTool(t, transport, previewTool, args, &out, true)
+						}
+						if out.Error.Code != "invalid_file_response" {
+							t.Fatal(out)
+						}
+					})
+				}
+			}
+			plans, err := e.Ops.ListPlans(t.Context(), fileops.ListFilter{AccountID: "demo"})
+			if err != nil || plans.Total != 0 {
+				t.Fatalf("预览被拒后保存了 %d 个计划，错误 %v", plans.Total, err)
+			}
+		})
+	}
+}
+
 func checkAncestorPlans(t *testing.T, e *ancestorEnv, transport string) {
 	t.Helper()
 	preview := func(items ...fields) fileops.Plan {
@@ -295,12 +346,7 @@ func checkAncestorPlans(t *testing.T, e *ancestorEnv, transport string) {
 		!slices.Equal(kept.Names, []string{"five.txt", "four.txt", "keep.txt", "three.txt", "two.txt"}) {
 		t.Fatalf("回收预览不符 %+v", rec)
 	}
-	plan := preview(
-		fields{"action": "rename", "file_id": "22", "target_name": "new.txt"},
-		fields{"action": "move", "file_id": "23", "target_parent_cid": "12"},
-		fields{"action": "move_and_rename", "file_id": "24", "target_root_cid": "10", "target_rel_path": "output/set/part/a.txt"},
-		fields{"action": "move_and_rename", "file_id": "25", "target_root_cid": "10", "target_rel_path": "output/set/part/b.txt"},
-	)
+	plan := preview(organizeSampleItems()...)
 	kept = plan.PreservedSiblings[0]
 	if plan.HasRecycle || len(plan.PlannedMkdirs) != 2 || kept.Count != 2 || !slices.Equal(kept.Names, []string{"keep.txt", "one.txt"}) {
 		t.Fatalf("整理预览不符 %+v", plan)
