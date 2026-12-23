@@ -15,7 +15,7 @@
 
 services:
   115deck:
-    # 升级时请按发布说明固定多架构镜像摘要（如 ghcr.io/cosmogao/115deck:v0.4.2@sha256:<digest>）。
+    # 升级时请按发布说明固定多架构镜像摘要（如 ghcr.io/cosmogao/115deck:v0.4.3@sha256:<digest>）。
     image: ghcr.io/cosmogao/115deck:latest
     container_name: 115deck
     restart: unless-stopped
