@@ -72,13 +72,17 @@ Local downloads stay off until you configure a separate writable volume. The v0.
 
 Administrators can change an active key’s scopes, cloud account and authorized folders in Settings. Clients use the same key with the new permissions on their next request. Upgrading alone grants no additional permissions.
 
+### v0.4.2 — Folder alignment in both pickers
+
+The remote folder picker and the single-file download picker now left-align folder icons and names in the Name column. Long folder names, breadcrumb paths and the folder ID (CID) on the confirmation button wrap as needed. Selection behavior is unchanged.
+
 ---
 
 ## Quick Start (Docker Compose)
 
-**Before upgrading an existing instance**, stop 115Deck and [make a cold backup of the entire `/data` volume](#upgrade). Upgrades from v0.4.0 keep schema 4. Change only the image and keep your configuration and mounts.
+**Before upgrading an existing instance**, stop 115Deck and [make a cold backup of the entire `/data` volume](#upgrade). Upgrades from v0.4.1 keep schema 4. Keep your configuration and mounts and replace only the image reference.
 
-Both Compose templates default to `latest` with cloud file management disabled. The example below pins `ghcr.io/cosmogao/115deck:v0.4.1`. For a reproducible deployment, use the corresponding multi-architecture image digest from [GitHub Releases](https://github.com/CosmoGao/115deck/releases).
+Both public Compose templates default to `latest` with cloud file management disabled. The example below uses the `v0.4.2` tag for a new installation. For upgrades, copy the **Pinned multi-arch image** reference from the v0.4.2 entry in [GitHub Releases](https://github.com/CosmoGao/115deck/releases). It includes the immutable image digest.
 
 1. Prepare persistent `/data` storage and a read-only source directory on the host:
 
@@ -92,7 +96,7 @@ chown -R 10001:10001 ./data
 ```yaml
 services:
   115deck:
-    image: ghcr.io/cosmogao/115deck:v0.4.1
+    image: ghcr.io/cosmogao/115deck:v0.4.2
     container_name: 115deck
     restart: unless-stopped
     stop_grace_period: 20s
@@ -323,9 +327,9 @@ Read every page with `deck_get_fileops_plan` until `has_more=false`. After appro
 
 ---
 
-## v0.4.1 cold backup, upgrade and rollback
+## v0.4.2 cold backup, upgrade and rollback
 
-- **From v0.4.0**. The database stays on schema 4 with no new migrations. Existing API keys retain their scopes, account bindings and authorized folders.
+- **Upgrades from v0.4.1 or v0.4.0** keep schema 4 and require no migration. The upgrade grants no new permissions and changes no defaults. Existing API keys retain their scopes, account bindings and authorized folders.
 - **From v0.3 or earlier**. Startup applies missing migrations in order. Even with file management disabled, `004_v04_fileops.sql` migrates schema 3 to 4. It retains accounts, encrypted credentials, jobs, comparisons, downloads, offline history and API keys. Migrations are forward-only.
 
 ### Critical Files Inside `/data`
@@ -347,7 +351,7 @@ tar -cpzf "$backup" -C ./data .
 tar -dzf "$backup" -C ./data
 ```
 
-In your existing Compose configuration, change only the image to v0.4.1, preferably pinned by its published multi-architecture digest. Preserve the network, environment (including `DECK_ENABLE_CLOUD_FILEOPS`), `/data` volume, read-only sources (`:ro`) and any separate download volume. Do not overwrite your configuration with a public template.
+In your existing Compose configuration, change only `image` to the v0.4.2 reference pinned by its published multi-architecture digest (`ghcr.io/cosmogao/115deck:v0.4.2@sha256:<digest>`). Preserve the network, environment (including the current `DECK_ENABLE_CLOUD_FILEOPS` setting), `/data` volume, read-only sources (`:ro`) and any separate download volume. Both public templates disable cloud file management by default. Do not overwrite your configuration with a template.
 
 ```bash
 docker compose config -q
@@ -357,11 +361,11 @@ docker compose exec -T 115deck /usr/local/bin/115deck healthcheck
 curl -fsS http://127.0.0.1:8115/api/v1/health
 ```
 
-Check that health reports `status=ok`, `version=0.4.1`, `db.schema_version=4`, `db.journal_mode=wal` and `lock.held=true`. Sign in and verify that `fileops_enabled` in `GET /api/v1/capabilities` matches your original setting (default `false`). Check accounts, sync jobs, comparisons, downloads, offline history and key scopes before resuming schedules.
+Check that health reports `status=ok`, `version=0.4.2`, `db.schema_version=4`, `db.journal_mode=wal` and `lock.held=true`. Sign in and verify that `fileops_enabled` in `GET /api/v1/capabilities` matches your original setting (default `false`). Check accounts, sync jobs, comparisons, downloads, offline history and key scopes before resuming schedules.
 
 ### Deterministic rollback
 
-Restoring the snapshot undoes permission changes and key revocations made after the backup. It also discards new local records needed for single-item restoration. Suspend client access, stop 115Deck and keep the upgraded directory intact. Set `backup` to the archive above. A v0.4.0 backup already uses schema 4. Never open schema 4 with a v0.3 or earlier binary.
+Restoring the snapshot undoes permission changes and key revocations made after the backup. It also discards new local records needed for single-item restoration. Suspend client access, stop 115Deck and keep the upgraded directory intact. Set `backup` to the full archive taken before the upgrade. Never open schema 4 with a v0.3 or earlier binary.
 
 ```bash
 set -e
@@ -385,7 +389,7 @@ docker compose exec -T 115deck /usr/local/bin/115deck healthcheck
 curl -fsS http://127.0.0.1:8115/api/v1/health
 ```
 
-Verify the original version, schema and job history. Before reconnecting clients, review key permissions and repeat any necessary revocations. Keep `/downloads` separate. Rolling back cannot undo remote submissions or cloud file changes. If tokens rotated after the backup, reauthorize affected accounts.
+Verify the original version, schema and job history. For a rollback to v0.4.1, expect `version=0.4.1` and `db.schema_version=4`. Before reconnecting clients, review key permissions and repeat any necessary revocations. Keep `/downloads` separate. Rolling back cannot undo remote submissions or cloud file changes. If tokens rotated after the backup, reauthorize affected accounts.
 
 ---
 

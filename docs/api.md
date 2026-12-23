@@ -48,7 +48,7 @@
   ```json
   {
     "status": "ok",
-    "version": "0.4.1",
+    "version": "0.4.2",
     "commit": "<release-commit>",
     "build_date": "<build-date-utc>",
     "go_version": "go1.24.9",
@@ -88,7 +88,7 @@
 - **响应 `200 OK`**：
   ```json
   {
-    "version": "0.4.1",
+    "version": "0.4.2",
     "modules": [
       { "id": "notify", "name": "通知告警", "version": "0.1.0", "enabled": true, "required_capabilities": [], "provided_capabilities": ["notify"] },
       { "id": "sync", "name": "单向增量同步", "version": "0.1.0", "enabled": true, "required_capabilities": ["upload"], "provided_capabilities": ["upload"] },
