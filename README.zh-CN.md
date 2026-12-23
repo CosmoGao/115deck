@@ -11,7 +11,7 @@
 ## 核心安全红线
 
 1. **源目录强制只读挂载（`:ro`）与零写入红线**：所有本地源目录（覆盖单向同步、离线树比对与本地命名深度体检）均按只读（`:ro`）前提设计，115Deck 绝不在源目录执行创建、修改、重命名或删除操作。挂载状态仅通过读取 `/proc/self/mountinfo` 判定（零写文件探测）；若检测到源目录以可写（`rw`）挂载，WebUI 将醒目告警。命名体检生成的安全 POSIX 修复脚本仅限本地体检导出，绝不由容器自动执行，不硬编码宿主机路径，且默认处于 `--dry-run`（`DRY_RUN=1`）预演模式供宿主机人工核对。
-2. **同步只增不删，盘库只读审计**。同步在 API 和 SQLite 两层锁定 `conflict_policy = skip_and_record`，同名异 SHA-1 文件只记入冲突队列。盘库基于元数据缓存审计。只有单独授权的[云端整理模块](#云端整理v040)可以在确认后修改选定的云端文件。
+2. **同步只增不删，盘库只读审计**。同步在 API 和 SQLite 两层锁定 `conflict_policy = skip_and_record`，同名异 SHA-1 文件只记入冲突队列。盘库基于元数据缓存审计。只有单独授权的[云端整理模块](#云端整理v04)可以在确认后修改选定的云端文件。
 3. **零硬编码第三方公共 `AppID`**：仓库与镜像绝不内置任何第三方公共 `AppID`。使用 115 OpenAPI 通道时，由用户在运行时自行填写个人在 115 开放平台申请的 `AppID`。
 4. **单实例 `flock` 与滚动 `refresh_token` 四重防作废**：115 OpenAPI 的 `refresh_token` 刷新后旧令牌立即作废。115Deck 通过进程级独占锁 `flock`（`/data/115deck.lock`，拒绝多实例共享同一 `/data`）、账号级内存互斥锁、单调递增 `token_version` Double-Check、SQLite `BEGIN IMMEDIATE` 事务原子回写与 `/data/auth_state.<account_id>.enc` 加密双写自愈四重防护确保零掉线。
 5. **AES-256-GCM 凭据加密与宽松开源许可基线**：全部 115 令牌、Cookie 与通知密钥均使用 32 字节主密钥（`DECK_MASTER_KEY` 或首次启动原子生成的 `0600` 权限 `/data/.master.key`）加密存储。Go 与前端运行时依赖 100% 遵循宽松开源白名单，零 `GPL`/`AGPL`/`LGPL`/`SSPL` 残留（完整清单见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。
@@ -66,15 +66,19 @@
 
 ### v0.4.0 受控云端文件管理
 
-[云端整理](#云端整理v040)默认关闭。在盘库比对结果或任务页选择文件，预览并确认计划后才能建目录、改名或移动。回收需单独授权并二次确认。原有 `read` 和 `operate` 密钥不会获得云端整理或回收权限。
+[云端整理](#云端整理v04)默认关闭。在盘库比对结果或任务页选择文件，预览并确认计划后才能建目录、改名或移动。回收需单独授权并二次确认。原有 `read` 和 `operate` 密钥不会自动获得云端整理或回收权限。
+
+### v0.4.1 修改已签发的 API Key 权限
+
+管理员可在设置中调整密钥的权限、绑定账号和授权目录。客户端沿用原密钥，从下一次请求起使用新权限。升级本身不会扩大已有授权。
 
 ---
 
 ## 快速上手（Docker Compose）
 
-**已有实例请先停服并[冷备份整个 `/data` 卷](#升级)。** 即使云端整理关闭，启动时仍会将数据库迁移至 schema 4。
+**已有实例请先停服并[冷备份整个 `/data` 卷](#升级)。** 从 v0.4.0 升级时仍使用 schema 4。请保留现有配置和挂载，仅替换镜像。
 
-两份 Compose 模板默认使用 `latest`。下方示例将镜像固定为 `ghcr.io/cosmogao/115deck:v0.4.0`。如需确保每次部署使用相同镜像，可使用 [GitHub Releases](https://github.com/CosmoGao/115deck/releases) 中对应的多架构镜像摘要。
+两份 Compose 模板默认使用 `latest`，云端文件管理默认关闭。下方示例将镜像固定为 `ghcr.io/cosmogao/115deck:v0.4.1`。如需确保每次部署使用相同镜像，可使用 [GitHub Releases](https://github.com/CosmoGao/115deck/releases) 中对应的多架构镜像摘要。
 
 1. 在宿主机准备持久化数据目录与只读同步源目录，并赋予非 root 运行用户（`10001:10001`）对 `/data` 的写权限：
 
@@ -88,7 +92,7 @@ chown -R 10001:10001 ./data
 ```yaml
 services:
   115deck:
-    image: ghcr.io/cosmogao/115deck:v0.4.0
+    image: ghcr.io/cosmogao/115deck:v0.4.1
     container_name: 115deck
     restart: unless-stopped
     stop_grace_period: 20s
@@ -221,7 +225,7 @@ chown -R 10001:10001 /share/Container/115deck/data
 
 在「设置 → API Key 与 CLI / MCP」签发默认 `read` 密钥，选好有效期并立即将一次性明文存入密钥管理器。每个调用方使用独立密钥，丢失时吊销并重新签发。
 
-管理员可在列表中点击生效中密钥的「修改权限」，调整权限、绑定账号和授权目录。保存后从下次请求起生效，密钥和到期时间不变，客户端无需重新配置。
+仅管理员可在列表中选择「修改权限」，且只能修改生效中的密钥。已吊销、已过期或绑定失效的密钥无法修改。保存后，新权限从下次请求起生效，变更会记入安全审计日志。密钥和到期时间不变，客户端无需重新配置。
 
 通过密钥管理器将 `DECK_API_KEY` 注入当前客户端进程。以下命令可使用本机二进制，或在命令前加 `docker compose exec -T -e DECK_API_KEY 115deck` 并将程序名换为 `/usr/local/bin/115deck`。
 
@@ -269,7 +273,7 @@ Streamable HTTP 客户端可直接配置下列地址与请求头。跨主机请�
 
 ---
 
-## 云端整理（v0.4.0）
+## 云端整理（v0.4）
 
 [云端整理模块](docs/design-v0.4.md)在 WebUI、REST API、CLI 与 MCP 中使用相同的权限规则。集成测试通过模拟上游覆盖 OpenAPI 与 Cookie 两个通道，**尚未在真实 115 网盘验证云端文件操作**。
 
@@ -277,7 +281,7 @@ Streamable HTTP 客户端可直接配置下列地址与请求头。跨主机请�
 
 1. **部署开关**。默认不设置 `DECK_ENABLE_CLOUD_FILEOPS` 或保持 `false`，此时可只读核对文件和查看历史计划。启用时在 Compose 环境变量中设为 `"true"`，执行 `docker compose up -d 115deck` 重建服务。登录后查看 `GET /api/v1/capabilities` 的 `fileops_enabled`。改回 `"false"` 并重建即可关闭写入。
 2. **账号策略**。管理员在「设置 → 云端整理策略」打开 `/settings?tab=fileops`，启用指定账号，限定授权根目录 ID（CID）、动作和单批上限。根目录 `0` 覆盖整个网盘，需额外确认。回收与还原需单独开启 `allow_recycle`，默认关闭。
-3. **调用方权限**。自动化客户端在 `/settings?tab=api-keys` 新签发密钥，绑定单个账号和必要的目录。源和目标均须同时满足策略与密钥授权。建目录、改名和移动用 `cloud_organize`，回收和还原用 `cloud_recycle`，两者各自只隐含 `read`。旧 `read` 和 `operate` 密钥仍无法通过本模块写入（REST `403`，MCP `-32003 insufficient_scope`）。
+3. **调用方权限**。管理员在 `/settings?tab=api-keys` 为自动化客户端签发密钥，或从 v0.4.1 起修改生效中密钥的权限。将密钥绑定到单个账号和必要的目录。源和目标均须同时满足策略与密钥授权。建目录、改名和移动用 `cloud_organize`，回收和还原用 `cloud_recycle`，两者各自只隐含 `read`。仅有 `read` 或 `operate` 的密钥无法通过本模块写入（REST `403`，MCP `-32003 insufficient_scope`）。
 4. **逐份确认**。在比对报告中明确勾选条目，或打开 `/tasks?tab=fileops`。预览仅在本地保存计划，不写云端。核对源、目标、冲突、拟建目录 `planned_mkdirs`、同目录保留项 `preserved_siblings` 和锁定通道 `channel_planned`。仅原调用方可在有效期内（默认 30 分钟）用原摘要 `plan_digest` 确认。重复提交同一次确认时沿用相同幂等键。
 
 ### 用 CLI 或 MCP 预览单个文件
@@ -319,9 +323,10 @@ Streamable HTTP 客户端可直接配置下列地址与请求头。跨主机请�
 
 ---
 
-## v0.3 → v0.4.0 停服冷备份升级与回退
+## v0.4.1 停服冷备份、升级与回退
 
-v0.4.0 启动时会执行 `004_v04_fileops.sql`，将 schema 3 升级到 4，即使云端整理关闭也会迁移。账号、加密凭据、同步任务、比对、下载、离线历史与 API Key 均保留。更早版本按序补齐缺失的迁移。数据库仅支持前向迁移。
+- **从 v0.4.0 升级**。数据库保持 schema 4，无新增迁移。已有密钥的权限、账号和目录绑定保持不变。
+- **从 v0.3 或更早版本升级**。启动时按序补齐缺失的迁移。即使云端整理关闭，`004_v04_fileops.sql` 仍会将 schema 3 升级到 4。账号、加密凭据、同步任务、比对、下载、离线历史与 API Key 均保留。数据库仅支持前向迁移。
 
 ### `/data` 目录关键文件清单
 - `115deck.db`、`115deck.db-wal`、`115deck.db-shm`：SQLite 主库与 WAL 日志/共享内存文件。
@@ -342,7 +347,7 @@ tar -cpzf "$backup" -C ./data .
 tar -dzf "$backup" -C ./data
 ```
 
-在 Compose 中固定 v0.4.0 镜像，优先使用正式发布的多架构镜像摘要。所有源目录保持 `:ro`，保留已配置的独立下载卷，保持 `DECK_ENABLE_CLOUD_FILEOPS` 关闭。
+在现有 Compose 配置中仅将镜像切换到 v0.4.1，优先使用正式发布的多架构镜像摘要。保留原来的网络、环境变量（包括 `DECK_ENABLE_CLOUD_FILEOPS` 设置）、`/data` 卷、所有只读源挂载（`:ro`）和已配置的独立下载卷。请勿用公开模板覆盖现有配置。
 
 ```bash
 docker compose config -q
@@ -352,11 +357,11 @@ docker compose exec -T 115deck /usr/local/bin/115deck healthcheck
 curl -fsS http://127.0.0.1:8115/api/v1/health
 ```
 
-确认健康接口返回 `status=ok`、`version=0.4.0`、`db.schema_version=4`、`db.journal_mode=wal` 和 `lock.held=true`。登录后通过 `GET /api/v1/capabilities` 确认 `fileops_enabled=false`。核对账号、同步任务、比对、下载、离线历史和密钥权限后再恢复调度。
+确认健康接口返回 `status=ok`、`version=0.4.1`、`db.schema_version=4`、`db.journal_mode=wal` 和 `lock.held=true`。登录后核对 `GET /api/v1/capabilities` 返回的 `fileops_enabled` 与原配置一致（默认 `false`）。核对账号、同步任务、比对、下载、离线历史和密钥权限后再恢复调度。
 
 ### 确定性回退
 
-恢复到备份时点会丢失之后的数据库变更，包括单项还原所需的本地记录。将 `backup` 指向升级前的归档。先停服，完整保留升级后的目录。禁止用旧程序打开 schema 4 数据库。
+恢复冷备会撤销备份后的权限修改和密钥吊销操作，也会丢失这段时间内新增的单项还原记录。先暂停客户端访问并停服，完整保留升级后的目录。将 `backup` 指向升级前的归档。回退到 v0.4.0 时原库仍为 schema 4。回退到 v0.3 或更早版本时，禁止用旧程序打开 schema 4 数据库。
 
 ```bash
 set -e
@@ -380,7 +385,7 @@ docker compose exec -T 115deck /usr/local/bin/115deck healthcheck
 curl -fsS http://127.0.0.1:8115/api/v1/health
 ```
 
-核对原版本、原 schema 和历史任务。单独保留 `/downloads` 卷，回退不会撤销已提交的云端任务或已执行的云端文件操作。如升级后滚动令牌已刷新，需重新授权对应账号。
+核对原版本、原 schema 和历史任务。恢复客户端访问前，复核密钥权限和吊销状态，必要时重新吊销密钥。单独保留 `/downloads` 卷，回退不会撤销已提交的云端任务或已执行的云端文件操作。如升级后滚动令牌已刷新，需重新授权对应账号。
 
 ---
 
