@@ -13,13 +13,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/CosmoGao/115deck/internal/mcp"
 	"github.com/CosmoGao/115deck/internal/redact"
 )
 
 const (
 	// DefaultServerURL 为 CLI 与 MCP stdio 桥接默认连接的服务端地址。
 	DefaultServerURL = "http://127.0.0.1:8115"
-	// DefaultTimeout 为 CLI 单次 HTTP 请求默认超时。
+	// DefaultTimeout 为除 mcp 外的 CLI 命令单次 HTTP 请求默认超时。
 	DefaultTimeout = 30 * time.Second
 
 	// EnvServerURL 为服务端地址环境变量名。
@@ -185,7 +186,6 @@ func defaultGlobalOptions(getenv func(string) string) GlobalOptions {
 	return GlobalOptions{
 		ServerURL: serverURL,
 		APIKey:    apiKey,
-		Timeout:   DefaultTimeout,
 	}
 }
 
@@ -333,7 +333,15 @@ func (r *runner) newFlagSet(name string) *flag.FlagSet {
 	fs.StringVar(&r.globals.ServerURL, "server", r.globals.ServerURL, "115Deck 服务端地址（环境变量 DECK_SERVER_URL）")
 	fs.StringVar(&r.globals.APIKey, "api-key", r.globals.APIKey, "115Deck 分级 API Key（环境变量 DECK_API_KEY）")
 	fs.BoolVar(&r.globals.JSON, "json", r.globals.JSON, "以结构化 JSON 输出至 stdout")
-	fs.DurationVar(&r.globals.Timeout, "timeout", r.globals.Timeout, "HTTP 请求超时时间（默认 30s）")
+	// 前置 --timeout 已校验为正值。仅在未指定时按命令选默认值，后置参数仍可覆盖。
+	timeout := r.globals.Timeout
+	if timeout == 0 {
+		timeout = DefaultTimeout
+		if name == "mcp" {
+			timeout = mcp.DefaultBridgeHTTPTimeout
+		}
+	}
+	fs.DurationVar(&r.globals.Timeout, "timeout", timeout, "HTTP 请求超时时间")
 	return fs
 }
 

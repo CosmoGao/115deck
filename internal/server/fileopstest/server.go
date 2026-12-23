@@ -34,11 +34,17 @@ type Env struct {
 
 func New(t *testing.T, enabled bool) *Env {
 	t.Helper()
-	return NewWithProvider(t, enabled, nil)
+	return NewWithProvider(t, enabled, nil, FastGuard())
 }
 
-// NewWithProvider 允许用指向模拟 HTTP 上游的协议客户端替代内存云盘。
-func NewWithProvider(t *testing.T, enabled bool, client provider.CloudProvider) *Env {
+// FastGuard 供无需验证实际等待时长的测试使用。
+func FastGuard() *risk.Guard {
+	guard := risk.NewGuard(risk.Config{RequestsPerSecond: 10000, Burst: 10000, Sleep: func(context.Context, time.Duration) error { return nil }})
+	return guard
+}
+
+// NewWithProvider 使用指定的限流器，允许用指向模拟 HTTP 上游的协议客户端替代内存云盘。
+func NewWithProvider(t *testing.T, enabled bool, client provider.CloudProvider, guard *risk.Guard) *Env {
 	t.Helper()
 	ctx := t.Context()
 	d, err := db.Open(ctx, filepath.Join(t.TempDir(), "test.db"))
@@ -68,7 +74,6 @@ func NewWithProvider(t *testing.T, enabled bool, client provider.CloudProvider) 
 		"23": {FileID: "23", Name: "other.txt", ParentCID: "13", Size: 30},
 		"24": {FileID: "24", Name: "token=sample-hidden", ParentCID: "11", Size: 1},
 	}}
-	guard := risk.NewGuard(risk.Config{RequestsPerSecond: 10000, Burst: 10000, Sleep: func(context.Context, time.Duration) error { return nil }})
 	if client == nil {
 		client = c
 	}

@@ -268,6 +268,7 @@ func TestValidationAndRedlines(t *testing.T) {
 		{"no accounts delete command exposed", []string{"accounts", "delete", "--id", "a1"}, cli.ExitUsage},
 		{"no offline delete command exposed", []string{"offline", "delete", "--id", "t1"}, cli.ExitUsage},
 		{"invalid timeout", []string{"--timeout", "0s", "status"}, cli.ExitUsage},
+		{"invalid mcp timeout", []string{"mcp", "--timeout=0s"}, cli.ExitUsage},
 		{"invalid server scheme", []string{"--server", "ftp://127.0.0.1:8115", "accounts", "list"}, cli.ExitUsage},
 		{"download create overwrite forbidden", []string{"download", "create", "--account", "a1", "--source", "file", "--pick-code", "pc1", "--file-name", "a.bin", "--conflict-policy", "overwrite"}, cli.ExitUsage},
 		{"download create missing pick-code", []string{"download", "create", "--account", "a1", "--source", "file", "--file-name", "a.bin"}, cli.ExitUsage},

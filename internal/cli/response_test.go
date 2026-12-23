@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/CosmoGao/115deck/internal/cli"
 	"github.com/CosmoGao/115deck/internal/mcp"
@@ -102,6 +103,47 @@ func runMCPFixture(t *testing.T, input, response string) (string, string) {
 		t.Fatalf("MCP 退出异常或输出泄露测试密钥，退出码 %d", code)
 	}
 	return out.String(), diag.String()
+}
+
+func TestMCPRequestTimeoutAndCancel(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		args   []string
+		cancel bool
+	}{
+		{"前置超时", []string{"--timeout", "200ms", "mcp"}, false},
+		{"后置超时覆盖前置参数", []string{"--timeout=30s", "mcp", "--timeout=200ms"}, false},
+		{"主动取消", []string{"mcp"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				if tc.cancel {
+					cancel()
+				}
+				select {
+				case <-r.Context().Done():
+				case <-time.After(2 * time.Second):
+					t.Error("等待中的 HTTP 请求未被取消")
+				}
+			}))
+			defer srv.Close()
+
+			var out, diag bytes.Buffer
+			code := cli.Run(ctx, tc.args, cli.IO{
+				Stdin:  strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}` + "\n"),
+				Stdout: &out, Stderr: &diag,
+				Getenv: envLookup(map[string]string{cli.EnvServerURL: srv.URL, cli.EnvAPIKey: "fixture-secret"}),
+			})
+			var resp mcp.Response
+			if code != cli.ExitOK || ctx.Err() == context.DeadlineExceeded || json.Unmarshal(out.Bytes(), &resp) != nil ||
+				string(resp.ID) != "1" || resp.Error == nil || resp.Error.Code != mcp.ErrCodeInternalError {
+				t.Fatalf("中断后应返回对应的错误帧并退出，退出码 %d，诊断 %s", code, diag.String())
+			}
+		})
+	}
 }
 
 func TestMCPRejectsInvalidResponses(t *testing.T) {
