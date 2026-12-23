@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-23
+
+### Fixed
+
+- Folder icons and names now align to the left in the Name column of both the remote folder picker and the single-file download picker. Long folder names, breadcrumb paths and the folder ID (CID) on the confirmation button wrap as needed. This display fix leaves selection logic, the backend, APIs and dependencies unchanged.
+
+### Upgrading from v0.4.1
+
+The database stays on schema 4. This update adds no permissions and changes no defaults. Both public Compose templates keep `DECK_ENABLE_CLOUD_FILEOPS` off by default.
+
+1. **Stop 115Deck and make a cold backup of the entire `/data` volume**, including hidden files and any SQLite WAL/SHM files. Verify the backup. Securely save the v0.4.1 image digest, configuration and any external `DECK_MASTER_KEY`.
+2. Change only the image to the published v0.4.2 multi-architecture digest. Keep all settings and volumes, including read-only source mounts (`:ro`). Restart and check that health reports version `0.4.2` and schema 4.
+3. **To roll back**, stop 115Deck, set aside the upgraded data and restore the full cold backup into an empty data directory. Restore the original configuration, matching master key and saved v0.4.1 image digest. Restart and verify version `0.4.1` and schema 4. Restoring the backup reverts later local changes, so review key permissions and revocations before reconnecting clients.
+
 ## [0.4.1] - 2026-12-23
 
 ### Added
@@ -148,7 +162,8 @@ Initial **v0.1 MVP** release of **115Deck**, a self-hosted, single-container (`A
 - Bilingual documentation (`README.md` and `README.zh-CN.md`), architecture design (`docs/design.md`), API contract (`docs/api.md`), protocol spike report (`docs/protocol-spike.md`), and complete third-party dependency license inventory (`THIRD_PARTY_NOTICES.md`).
 - Hardened CI & local verification scripts: `scripts/check-licenses.sh` (D1 permissive license whitelist + `node_modules` `LICENSE` text inspection + `THIRD_PARTY_NOTICES.md` sync check), `scripts/check-hygiene.sh` (public repository hygiene & secret scan), and `scripts/smoke-e2e.sh` (end-to-end cold-start smoke test used in GitHub Actions multi-arch Docker CI).
 
-[Unreleased]: https://github.com/CosmoGao/115deck/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/CosmoGao/115deck/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/CosmoGao/115deck/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/CosmoGao/115deck/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/CosmoGao/115deck/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/CosmoGao/115deck/compare/v0.2.0...v0.3.0

@@ -72,13 +72,17 @@
 
 管理员可在设置中调整密钥的权限、绑定账号和授权目录。客户端沿用原密钥，从下一次请求起使用新权限。升级本身不会扩大已有授权。
 
+### v0.4.2 修复两个选择器中的目录对齐问题
+
+远端目录选择器和下载单文件选择器中的文件夹图标与目录名现在都在名称列左侧对齐。长目录名、面包屑路径和确认按钮中的目录 ID（CID）可按需换行。选择逻辑保持不变。
+
 ---
 
 ## 快速上手（Docker Compose）
 
-**已有实例请先停服并[冷备份整个 `/data` 卷](#升级)。** 从 v0.4.0 升级时仍使用 schema 4。请保留现有配置和挂载，仅替换镜像。
+**已有实例请先停服并[冷备份整个 `/data` 卷](#升级)。** 从 v0.4.1 升级时仍使用 schema 4。请保留现有配置和挂载，仅替换镜像引用。
 
-两份 Compose 模板默认使用 `latest`，云端文件管理默认关闭。下方示例将镜像固定为 `ghcr.io/cosmogao/115deck:v0.4.1`。如需确保每次部署使用相同镜像，可使用 [GitHub Releases](https://github.com/CosmoGao/115deck/releases) 中对应的多架构镜像摘要。
+两份公开 Compose 模板默认使用 `latest`，云端文件管理默认关闭。下方新装示例使用 `v0.4.2` 标签。升级时请从 [GitHub Releases](https://github.com/CosmoGao/115deck/releases) 的 v0.4.2 发布说明中复制 **Pinned multi-arch image** 一项的完整镜像引用，其中包含不可变摘要。
 
 1. 在宿主机准备持久化数据目录与只读同步源目录，并赋予非 root 运行用户（`10001:10001`）对 `/data` 的写权限：
 
@@ -92,7 +96,7 @@ chown -R 10001:10001 ./data
 ```yaml
 services:
   115deck:
-    image: ghcr.io/cosmogao/115deck:v0.4.1
+    image: ghcr.io/cosmogao/115deck:v0.4.2
     container_name: 115deck
     restart: unless-stopped
     stop_grace_period: 20s
@@ -323,9 +327,9 @@ Streamable HTTP 客户端可直接配置下列地址与请求头。跨主机请�
 
 ---
 
-## v0.4.1 停服冷备份、升级与回退
+## v0.4.2 停服冷备份、升级与回退
 
-- **从 v0.4.0 升级**。数据库保持 schema 4，无新增迁移。已有密钥的权限、账号和目录绑定保持不变。
+- **从 v0.4.1 或 v0.4.0 升级**时，数据库保持 schema 4，无新增迁移，不增加权限，也不改变默认开关。已有密钥的权限、账号和目录绑定保持不变。
 - **从 v0.3 或更早版本升级**。启动时按序补齐缺失的迁移。即使云端整理关闭，`004_v04_fileops.sql` 仍会将 schema 3 升级到 4。账号、加密凭据、同步任务、比对、下载、离线历史与 API Key 均保留。数据库仅支持前向迁移。
 
 ### `/data` 目录关键文件清单
@@ -347,7 +351,7 @@ tar -cpzf "$backup" -C ./data .
 tar -dzf "$backup" -C ./data
 ```
 
-在现有 Compose 配置中仅将镜像切换到 v0.4.1，优先使用正式发布的多架构镜像摘要。保留原来的网络、环境变量（包括 `DECK_ENABLE_CLOUD_FILEOPS` 设置）、`/data` 卷、所有只读源挂载（`:ro`）和已配置的独立下载卷。请勿用公开模板覆盖现有配置。
+在现有 Compose 配置中仅修改 `image`，使用正式发布的多架构镜像摘要固定 v0.4.2（`ghcr.io/cosmogao/115deck:v0.4.2@sha256:<digest>`）。保留原来的网络、环境变量（包括 `DECK_ENABLE_CLOUD_FILEOPS` 原设置）、`/data` 卷、所有只读源挂载（`:ro`）和已配置的独立下载卷。两份公开模板均默认关闭云端文件管理，请勿用模板覆盖现有配置。
 
 ```bash
 docker compose config -q
@@ -357,11 +361,11 @@ docker compose exec -T 115deck /usr/local/bin/115deck healthcheck
 curl -fsS http://127.0.0.1:8115/api/v1/health
 ```
 
-确认健康接口返回 `status=ok`、`version=0.4.1`、`db.schema_version=4`、`db.journal_mode=wal` 和 `lock.held=true`。登录后核对 `GET /api/v1/capabilities` 返回的 `fileops_enabled` 与原配置一致（默认 `false`）。核对账号、同步任务、比对、下载、离线历史和密钥权限后再恢复调度。
+确认健康接口返回 `status=ok`、`version=0.4.2`、`db.schema_version=4`、`db.journal_mode=wal` 和 `lock.held=true`。登录后核对 `GET /api/v1/capabilities` 返回的 `fileops_enabled` 与原配置一致（默认 `false`）。核对账号、同步任务、比对、下载、离线历史和密钥权限后再恢复调度。
 
 ### 确定性回退
 
-恢复冷备会撤销备份后的权限修改和密钥吊销操作，也会丢失这段时间内新增的单项还原记录。先暂停客户端访问并停服，完整保留升级后的目录。将 `backup` 指向升级前的归档。回退到 v0.4.0 时原库仍为 schema 4。回退到 v0.3 或更早版本时，禁止用旧程序打开 schema 4 数据库。
+恢复冷备会撤销备份后的权限修改和密钥吊销操作，也会丢失这段时间内新增的单项还原记录。先暂停客户端访问并停服，完整保留升级后的目录。将 `backup` 指向升级前的完整归档。回退到 v0.3 或更早版本时，禁止用旧程序打开 schema 4 数据库。
 
 ```bash
 set -e
@@ -385,7 +389,7 @@ docker compose exec -T 115deck /usr/local/bin/115deck healthcheck
 curl -fsS http://127.0.0.1:8115/api/v1/health
 ```
 
-核对原版本、原 schema 和历史任务。恢复客户端访问前，复核密钥权限和吊销状态，必要时重新吊销密钥。单独保留 `/downloads` 卷，回退不会撤销已提交的云端任务或已执行的云端文件操作。如升级后滚动令牌已刷新，需重新授权对应账号。
+核对原版本、原 schema 和历史任务。回退至 v0.4.1 时，健康接口应返回 `version=0.4.1` 和 `db.schema_version=4`。恢复客户端访问前，复核密钥权限和吊销状态，必要时重新吊销密钥。单独保留 `/downloads` 卷，回退不会撤销已提交的云端任务或已执行的云端文件操作。如升级后滚动令牌已刷新，需重新授权对应账号。
 
 ---
 
