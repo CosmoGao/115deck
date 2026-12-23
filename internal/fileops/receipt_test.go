@@ -110,6 +110,7 @@ func TestReceiptEvidence(t *testing.T) {
 	}{
 		{"source", func(f *fixture) { f.nodes["21"] = f.removed["721"] }, ErrSourcePresent},
 		{"empty", func(f *fixture) { f.bin = nil }, ErrNoCandidate},
+		{"other-source", func(f *fixture) { f.bin[0].SourceFileID = "22" }, ErrNoCandidate},
 		{"other-parent", func(f *fixture) { f.bin[0].CID = "12" }, ErrNoCandidate},
 		{"other-name", func(f *fixture) { f.bin[0].Name = "different" }, ErrNoCandidate},
 		{"size", func(f *fixture) { f.bin[0].Size++ }, ErrNoCandidate},
@@ -125,6 +126,8 @@ func TestReceiptEvidence(t *testing.T) {
 			f := setup(t)
 			f.receipt = "721"
 			p := f.unverified("21")
+			// 即使已知回执与源标识同时命中，仍须逐次核对其他证据。
+			f.bin[0].SourceFileID = "21"
 			f.verify(p, "check", "")
 			tc.change(f)
 			f.verify(p, "apply", tc.code)

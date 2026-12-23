@@ -219,6 +219,9 @@ func TestRecycleReceiptAndControlledRevert(t *testing.T) {
 	f.bin[0].Size++
 	want(t, revert(admin, i.ID), ErrManual)
 	f.bin[0].Size--
+	f.bin[0].SourceFileID = "22"
+	want(t, revert(admin, i.ID), ErrManual)
+	f.bin[0].SourceFileID = i.FileID
 	must(t, revert(admin, i.ID))
 	want(t, revert(admin, i.ID), ErrState)
 	p = f.retry(p)

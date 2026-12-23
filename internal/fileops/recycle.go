@@ -28,7 +28,8 @@ func (r remote) bin(ctx context.Context, offset, limit int64) (*provider.Recycle
 }
 
 func matchesEntry(i *Item, e provider.RecycleBinEntry) bool {
-	return validCID(e.ID) && e.ID != "0" && e.CID == i.BeforeParentCID && e.Name == i.BeforeName && e.Size == i.BeforeSize &&
+	return validCID(e.ID) && e.ID != "0" && (e.SourceFileID == "" || e.SourceFileID == i.FileID) &&
+		e.CID == i.BeforeParentCID && e.Name == i.BeforeName && e.Size == i.BeforeSize &&
 		(!i.ChecksumAvailable || strings.EqualFold(i.BeforeSHA1, e.SHA1)) && !e.DeletedAt.IsZero()
 }
 

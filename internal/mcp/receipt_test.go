@@ -63,7 +63,11 @@ func TestReceiptHTTP(t *testing.T) {
 				case "/files/get_info", "/open/folder/get_info":
 					id := r.URL.Query().Get("file_id")
 					if id == "11" {
-						out["data"] = fields{"file_id": "11", "file_category": 0, "file_name": "input", "parent_id": "10", "path": []fields{{"cid": 0}, {"cid": 10}}}
+						dir := fields{"file_id": "11", "file_category": 0, "file_name": "input", "parent_id": "10", "path": []fields{{"cid": 0}, {"cid": 10}}}
+						if fault == "parent" {
+							dir["cid"] = 12
+						}
+						out["data"] = dir
 					} else if id != "21" {
 						t.Error("意外查询")
 					} else if deleted.Load() == 0 {
@@ -92,10 +96,20 @@ func TestReceiptHTTP(t *testing.T) {
 					binReads.Add(1)
 					rows := []fields{}
 					if stamp := deleted.Load(); stamp != 0 {
-						rows = append(rows, fields{"id": "88", "cid": "11", "file_name": "sample", "file_size": 5, "sha1": sum, "dtime": stamp})
+						row := fields{"id": "88", "cid": "11", "file_name": "sample", "file_size": 5, "sha1": sum, "dtime": stamp}
+						if tc.channel == provider.ChannelOpenAPI {
+							row["fid"] = "21"
+						}
+						rows = append(rows, row)
 					}
 					out["rb_pass"], out["data"], out["count"] = 0, rows, len(rows)
 					switch fault {
+					case "entry-lock":
+						rows[0]["rb_pass"] = 1
+					case "source":
+						rows[0]["fid"] = 23
+					case "source-conflict":
+						rows[0]["file_id"], rows[0]["fid"] = "21", 23
 					case "size":
 						rows[0]["s"] = 6
 					case "name":
@@ -166,17 +180,31 @@ func TestReceiptHTTP(t *testing.T) {
 			}
 			ready.Store(true)
 			// 对同一断点逐一引入冲突，验证两种模式都保留完整原计划，恢复正常后仍可补齐。
-			for _, fault := range []string{"detail", "category", "name", "size", "list"} {
+			for _, test := range []struct {
+				fault           string
+				reason, failure fileops.ErrorCode
+			}{
+				{"detail", fileops.ErrReceiptDetail, ""},
+				{"category", fileops.ErrReceiptCategory, ""},
+				{"parent", "", "invalid_file_response"},
+				{"entry-lock", "", fileops.ErrPasswordLocked},
+				{"source", fileops.ErrNoCandidate, ""},
+				{"source-conflict", "", fileops.ErrRecoverability},
+				{"name", "", fileops.ErrRecoverability},
+				{"size", "", fileops.ErrRecoverability},
+				{"list", "", fileops.ErrRecoverability},
+			} {
+				fault := test.fault
 				if fault == "category" && tc.channel != provider.ChannelCookie {
 					continue
 				}
 				conflict.Store(fault)
 				for _, mode := range []string{"check", "apply"} {
 					args := fields{"plan_id": p.ID, "mode": mode}
-					if fault == "detail" || fault == "category" {
+					if test.reason != "" {
 						var res fileops.ReceiptResult
 						e.tool(t, "HTTP", receiptTool, args, &res)
-						if res.CanApply || res.Applied || string(res.ReasonCode) != "recycle_"+fault+"_unconfirmed" {
+						if res.CanApply || res.Applied || res.ReasonCode != test.reason {
 							t.Fatal(fault, mode, res)
 						}
 					} else {
@@ -186,7 +214,7 @@ func TestReceiptHTTP(t *testing.T) {
 							} `json:"error"`
 						}
 						e.checkTool(t, "HTTP", receiptTool, args, &res, true)
-						if res.Error.Code != string(fileops.ErrRecoverability) {
+						if res.Error.Code != string(test.failure) {
 							t.Fatal(fault, mode, res)
 						}
 					}

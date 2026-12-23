@@ -310,3 +310,66 @@ func TestReceiptWriteIdentity(t *testing.T) {
 		}
 	}
 }
+
+func TestReceiptDirectoryIdentity(t *testing.T) {
+	const dir = `"file_category":0,"file_name":"dir","parent_id":3,"path":[{"cid":0},{"cid":3}]`
+	for _, ch := range []provider.ChannelType{provider.ChannelCookie, provider.ChannelOpenAPI} {
+		for _, ids := range []string{`"file_id":"7"`, `"cid":7`, `"fid":7,"file_id":7,"cid":"7","category_id":7,"id":"7"`} {
+			body := `{"state":true,"cid":7,"data":{` + dir + `,` + ids + `}}`
+			info, err := response(t, body).FileInfo(ch, "7", false, nil)
+			if err != nil || !info.IsDir || info.FileID != "7" || info.ParentCID != "3" {
+				t.Fatal(ch, ids, info, err)
+			}
+		}
+		for _, ids := range []string{
+			`"file_id":7,"cid":8`, `"cid":7,"category_id":8`, `"file_id":7,"fid":9`,
+			`"fid":7,"id":8`, `"cid":7,"file_id":0`, `"file_id":7,"category_id":null`, `"file_id":7,"fc":1`,
+		} {
+			body := `{"state":true,"data":[{` + dir + `,` + ids + `}]}`
+			if _, err := response(t, body).FileInfo(ch, "7", false, nil); !errors.Is(err, provider.ErrInvalidFileResponse) {
+				t.Fatal(ch, ids, err)
+			}
+		}
+		for _, outer := range []string{`"cid":8`, `"id":8`, `"fid":null`, `"pid":7`} {
+			body := `{` + outer + `,"data":{` + dir + `,"file_id":7}}`
+			if _, err := response(t, body).FileInfo(ch, "7", false, nil); !errors.Is(err, provider.ErrInvalidFileResponse) {
+				t.Fatal(ch, outer, err)
+			}
+		}
+	}
+}
+
+func TestReceiptBinEntryEvidence(t *testing.T) {
+	const prefix = `{"state":true,"count":1,"rb_pass":0,"data":{"0":{"id":"8","cid":3,"file_size":5,`
+	for _, ch := range []provider.ChannelType{provider.ChannelCookie, provider.ChannelOpenAPI} {
+		for _, fields := range []string{`"fid":7`, `"file_id":"7"`, `"file_id":7,"fid":"7","rb_pass":false`} {
+			bin, err := response(t, prefix+fields+`}}}`).RecycleBin(ch, Page(0, 1), nil)
+			if err != nil || bin.PasswordLocked || len(bin.Entries) != 1 || bin.Entries[0].ID != "8" || bin.Entries[0].SourceFileID != "7" {
+				t.Fatal(ch, fields, bin, err)
+			}
+		}
+		for _, fields := range []string{
+			`"file_id":"7","fid":6`, `"fid":null`, `"fid":0`, `"file_id":""`, `"file_id":"07"`,
+			`"file_id":[7]`, `"file_ids":"7,8"`, `"rb_pass":null`, `"rb_pass":"unknown"`, `"rb_pass":2`,
+			`"data":{"rb_pass":1}`, `"data":{"fid":7}`,
+		} {
+			if bin, err := response(t, prefix+fields+`}}}`).RecycleBin(ch, Page(0, 1), nil); bin != nil || !errors.Is(err, provider.ErrInvalidFileResponse) {
+				t.Fatal(ch, fields, bin, err)
+			}
+		}
+		// 单项解锁不能证明列表可查，另一条记录的锁定也不能被候选覆盖。
+		for _, body := range []string{
+			`{"state":true,"count":1,"data":[{"id":8,"file_size":5,"rb_pass":0}]}`,
+			`{"state":true,"count":1,"rb_pass":0,"fid":7,"list":[{"id":8,"file_size":5}]}`,
+		} {
+			if _, err := response(t, body).RecycleBin(ch, Page(0, 1), nil); !errors.Is(err, provider.ErrInvalidFileResponse) {
+				t.Fatal(ch, body, err)
+			}
+		}
+		body := `{"state":true,"data":{"rb_pass":"0","count":2,"list":[{"id":8,"file_size":5,"rb_pass":0},{"id":9,"file_size":0,"rb_pass":"1"}]}}`
+		bin, err := response(t, body).RecycleBin(ch, Page(0, 2), nil)
+		if err != nil || !bin.PasswordLocked || len(bin.Entries) != 0 {
+			t.Fatal(ch, bin, err)
+		}
+	}
+}
