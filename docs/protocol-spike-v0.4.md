@@ -12,7 +12,7 @@ OpenAPI 以 `proapi.115.com` 为基址，使用账号的 Bearer 访问令牌。�
 
 | 操作与能力位 | OpenAPI | 独立端 Cookie |
 | --- | --- | --- |
-| 详情 `FileInfo` | `GET /open/folder/get_info?file_id=<id>` | `GET /files/get_info?file_id=<id>`，仅文件明确未命中时再查 `GET /category/get?cid=<id>` |
+| 详情 `FileInfo` | `GET /open/folder/get_info?file_id=<id>` | `GET /files/get_info?file_id=<id>`，明确未命中时查同 ID 目录，命中但缺少祖先时按下节实时补查 |
 | 创建目录 `Mkdir` | 复用 `POST /open/folder/add`，`pid`、`file_name` | 复用 `POST /files/add`，`pid`、`cname` |
 | 改名 `Rename` | `POST /open/ufile/update`，`file_id`、`file_name` | `POST /files/batch_rename`，`files_new_name[<file_id>]=<new_name>` |
 | 移动 `Move` | `POST /open/ufile/move`，`file_ids`、目标 `to_cid` | `POST /files/move`，目标 `pid`、`fid[0]` |
@@ -48,10 +48,34 @@ OpenAPI 按 ID 的模拟成功响应如下，所有名称均为虚构。
 
 - `file_category=0` 表示目录，`1` 表示文件。优先读取 `utime`，无值时使用 `ptime`，按 Unix 秒转 UTC。ID 允许字符串或整数，始终保留十进制精度。不能以浮点数或显示路径代替身份。
 - Cookie 兼容 `data` 单元素数组、对象以及目录详情顶层字段。文件读取 `file_id`、`cid`、`file_name`、`file_size`、`sha1`、`pick_code`、`path`。目录可用 `cid` 表示自身、`pid` 表示父目录。兼容短字段 `fid/n/s/sha/pc`。
-- `paths[]` 或 `path[]` 归一为有序 `ancestors[]`，末尾若为自身则剔除。先比对所有显式父目录字段，再核对祖先链末项。Cookie 文件的 `cid` 必须与同时出现的 `parent_id`、`parent_cid` 和 `pid` 一致，目录自身的 `cid` 不参与比对。多对象响应、身份不符、循环、父目录矛盾和未知文件大小均报错。链缺失时不合成祖先，详情仅供查看，执行器强制校验从根到父目录的授权边界。
+- `paths[]` 或 `path[]` 归一为有序 `ancestors[]`，末尾若为自身则剔除。先比对所有显式父目录字段，再核对祖先链末项。Cookie 文件的 `cid` 必须与同时出现的 `parent_id`、`parent_cid` 和 `pid` 一致，目录自身的 `cid` 不参与比对。多对象响应、身份不符、循环、父目录矛盾和未知文件大小均报错。单响应解析不推算祖先。OpenAPI 缺链时仍仅供查看，Cookie 补查后仍缺链时同样拒绝授权。
 - 读取文件或目录详情时，先核对外层与单项对象的状态和业务码，单元素数组也逐项核对。即使文件字段完整，单项失败也不返回详情。遇风控码立即熔断，禁止继续补查或用于写前复核。
 - `data: []`、明确不存在的业务错误（如 `430004`）归一为 `ErrNotFound`。Cookie 在文件未命中后仍须核对同 ID 的目录结果。不能把超时、认证失效或风控当成不存在。
 - SHA-1 去空白并转大写，缺失时 `checksum_available=false`。仅预览就缺失时可按文件 ID、父 CID、原名和字节数四元组复核。预览有 SHA-1 则写前必须五元组相符，另核对类型、祖先链与目标重名。
+
+### Cookie 详情缺少目录链时的实时补查
+
+`/files/get_info` 可以同时返回文件和目录，但只给直属父目录。旧版在此直接返回，导致即使逐层列目录能看到文件，详情与预览依然无法核实归属。以下两条虚构响应分别来自文件详情和同 ID 的 `/category/get`。
+
+```json
+{"state":true,"data":[{"fid":"21","cid":"11","n":"one.txt","s":24}]}
+```
+
+```json
+{"state":true,"file_category":1,"file_name":"one.txt","size":"24 B","paths":[{"cid":"0"},{"cid":"10","name":"demo"},{"cid":"11","name":"input"}]}
+```
+
+该例用文件名交叉核对身份，目录链为 `0 → 10 → 11`，字节数取自首条响应。根对象、已有链的详情和查询失败均不启动补链。其余情况按以下顺序读取，取得有效链即停止。
+
+1. 若详情尚未使用 `GET /category/get?cid=<id>`，先查该接口。文件和目录均可省略顶层 ID，`size` 可以是展示字符串。逐层核对业务状态、类型、ID、名称、已知提取码和 SHA-1，以及父目录。非空路径至少需 ID、名称、提取码、SHA-1 之一吻合，或尾项为自身。仅返回类型与父目录不足以印证身份。明确未命中或字段一致但无路径时继续。
+2. 用列目录的相同参数请求 `GET /files`，指定直属父目录 `cid`、`offset=0`、`limit=1`。只读取面包屑。若回显 `cid` 或 `category_id`，必须与请求一致。目标自身不得出现在面包屑中。仅缺少路径或明确收到自然排序错误 `errNo=20130827` 且无风控、认证错误时继续。
+3. 从直属父目录逐级读取实时详情，最多核对 128 个非根目录。每层必须是所查 ID 的目录。若中途获得完整上段，检查首尾及其与已访问节点没有交集后拼接。否则追溯到 `0` 后按根到父目录的顺序返回。
+
+路径字段按单项 `paths`、单项 `path`、外层 `path`、外层 `paths` 的顺序取首个非空数组。跳过缺失、`null` 和空数组，遇非法类型即拒绝。节点 ID 不得重复，根只能在首位。节点显式给出的 `pid`、`parent_id`、`parent_cid` 须一致，根的父 ID 为 `0`，其余各跳须指向上一项。忽略不表示父目录的 `p_cid`。详情末项为自身时，先校验再剔除。补查得到的链必须从 `0` 到已知直属父目录。
+
+父目录或更高祖先不存在时保留目标详情和空数组，由授权层返回 `ancestor_verification_unavailable`，避免回收流程误判目标已删除。身份冲突、跳变、循环或超限返回 `ErrInvalidFileResponse`。每次追加读取均在原 Cookie 通道用 `WaitExtra` 申请账号配额，发前复查熔断，锁定计划还复查原通道。认证失效、风控、取消、重定向及其他请求错误立即中止。客户端路径和本地快照均不参与归属校验。
+
+在仓库根目录运行 `go test -race -count=1 ./internal/mcp -run 'Test(CookieAncestorTransports|AncestorDenials|CookieMoveAfterPreview)'`，可复测七项详情、两批预览、未选文件保留、回收站锁定、授权越界及预览后源文件移动。REST、MCP HTTP 和 stdio 共用同一模拟上游，预期上游写请求为零。
 
 ## 回收站和写回执
 

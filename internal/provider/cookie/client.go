@@ -395,6 +395,20 @@ func (c *Client) UserInfo(ctx context.Context) (*provider.UserInfo, error) {
 	}, nil
 }
 
+func listDirQuery(cid string, offset, limit int64) url.Values {
+	query := url.Values{}
+	query.Set("format", "json")
+	query.Set("aid", "1")
+	query.Set("cid", cid)
+	query.Set("show_dir", "1")
+	query.Set("fc_mix", "0")
+	query.Set("o", "user_ptime")
+	query.Set("asc", "0")
+	query.Set("offset", strconv.FormatInt(offset, 10))
+	query.Set("limit", strconv.FormatInt(limit, 10))
+	return query
+}
+
 // ListDir 分页列举指定目录内容。
 func (c *Client) ListDir(ctx context.Context, cid string, offset, limit int64) (*provider.DirListing, error) {
 	cookieHeader, err := c.cookieHeader(ctx)
@@ -414,16 +428,7 @@ func (c *Client) ListDir(ctx context.Context, cid string, offset, limit int64) (
 		limit = provider.MaxListDirLimit
 	}
 
-	query := url.Values{}
-	query.Set("format", "json")
-	query.Set("aid", "1")
-	query.Set("cid", cid)
-	query.Set("show_dir", "1")
-	query.Set("fc_mix", "0")
-	query.Set("o", "user_ptime")
-	query.Set("asc", "0")
-	query.Set("offset", strconv.FormatInt(offset, 10))
-	query.Set("limit", strconv.FormatInt(limit, 10))
+	query := listDirQuery(cid, offset, limit)
 
 	var raw struct {
 		Count  int64     `json:"count"`
@@ -887,6 +892,19 @@ func (c *Client) doCookieJSON(ctx context.Context, op, method, endpoint string, 
 	// 部分接口不带 state 字段（如 uploadinfo 仅带 errno=0）；存在 state=false 或非零错误码时按错误映射。
 	errCode := nonZero(int64(env.Errno), int64(env.ErrNo), int64(env.ErrCode), int64(env.Code))
 	errMsg := nonEmpty(env.Error, env.Message, env.ErrMsg)
+	// 仅父目录路径探测允许自然排序错误回退。保留其他业务码和文本中的风控、认证错误。
+	if op == "getDirPath" && env.ErrNo == 20130827 {
+		errMsg = strings.Join([]string{env.Error, env.Message, env.ErrMsg}, " ")
+		other := nonZero(int64(env.Errno), int64(env.ErrCode), int64(env.Code))
+		if other != 0 {
+			return mapCookieBusinessError(op, status, other, errMsg)
+		}
+		err := mapCookieBusinessError(op, status, errCode, errMsg)
+		if provider.IsRiskTrigger(err) || provider.IsAuthExpired(err) {
+			return err
+		}
+		return errDirectoryOrder
+	}
 	if (env.State.set && !env.State.val) || errCode != 0 {
 		return mapCookieBusinessError(op, status, errCode, errMsg)
 	}

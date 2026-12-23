@@ -34,6 +34,12 @@ type Env struct {
 
 func New(t *testing.T, enabled bool) *Env {
 	t.Helper()
+	return NewWithProvider(t, enabled, nil)
+}
+
+// NewWithProvider 允许用指向模拟 HTTP 上游的协议客户端替代内存云盘。
+func NewWithProvider(t *testing.T, enabled bool, client provider.CloudProvider) *Env {
+	t.Helper()
 	ctx := t.Context()
 	d, err := db.Open(ctx, filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
@@ -63,7 +69,19 @@ func New(t *testing.T, enabled bool) *Env {
 		"24": {FileID: "24", Name: "token=sample-hidden", ParentCID: "11", Size: 1},
 	}}
 	guard := risk.NewGuard(risk.Config{RequestsPerSecond: 10000, Burst: 10000, Sleep: func(context.Context, time.Duration) error { return nil }})
-	mgr := accounts.NewManager(accounts.ManagerConfig{DB: d, RiskGuard: guard, OpenAPIProviderFactory: func(string) provider.CloudProvider { return c }})
+	if client == nil {
+		client = c
+	}
+	cfg := accounts.ManagerConfig{DB: d, RiskGuard: guard}
+	if client.Capabilities().Channel == provider.ChannelCookie {
+		if _, err := d.ExecContext(ctx, "UPDATE accounts SET routing_mode='cookie_only'; UPDATE auth_credentials SET auth_type='cookie'"); err != nil {
+			t.Fatal(err)
+		}
+		cfg.CookieProviderFactory = func(string) provider.CloudProvider { return client }
+	} else {
+		cfg.OpenAPIProviderFactory = func(string) provider.CloudProvider { return client }
+	}
+	mgr := accounts.NewManager(cfg)
 	for _, id := range []string{"demo", "other"} {
 		if _, err := mgr.RefreshRouter(ctx, id); err != nil {
 			t.Fatal(err)
