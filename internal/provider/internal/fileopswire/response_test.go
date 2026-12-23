@@ -122,3 +122,105 @@ func TestRecycleBinValidatesEveryLockAndEntry(t *testing.T) {
 		t.Fatal(bin, err)
 	}
 }
+
+func TestDetailPathSelection(t *testing.T) {
+	const detail = `"file_id":7,"file_category":1,"file_name":"demo","size_byte":1,"parent_id":12`
+	const path = `[{"cid":0,"pid":0},{"cid":12,"pid":0,"p_cid":99}]`
+	for _, fields := range []string{
+		`"paths":` + path + `,"path":[{"cid":9}]}`,
+		`"paths":null,"path":` + path + `}`,
+		`"paths":[ ],"path":null},"path":` + path + `,"paths":[{"cid":9}]`,
+		`"paths":null,"path":[]},"path":[],"paths":` + path,
+	} {
+		o := response(t, `{"data":{`+detail+`,`+fields+`}`)
+		f, err := o.FileInfo(provider.ChannelOpenAPI, "7", false, nil)
+		if err != nil || len(f.Ancestors) != 2 || f.Ancestors[0].CID != "0" || f.Ancestors[1].CID != "12" {
+			t.Errorf("%s: %+v %v", fields, f, err)
+		}
+	}
+	for _, invalid := range []string{`""`, `0`, `{}`, `[null]`, `[{"cid":0},{"cid":12,"pid":9}]`,
+		`[{"cid":0},{"cid":12},{"cid":7,"pid":9}]`} {
+		o := response(t, `{"data":{`+detail+`,"paths":`+invalid+`},"path":`+path+`}`)
+		if _, err := o.FileInfo(provider.ChannelCookie, "7", false, nil); !errors.Is(err, provider.ErrInvalidFileResponse) {
+			t.Errorf("非法路径被跳过 %s: %v", invalid, err)
+		}
+	}
+}
+
+func TestCategoryAncestors(t *testing.T) {
+	info := &provider.FileInfo{FileID: "7", ParentCID: "12", Name: "demo", PickCode: "sample", SHA1: "ABC"}
+	const paths = `"paths":[{"file_id":0},{"category_id":12,"parent_id":"0","p_cid":77}]`
+	for _, body := range []string{
+		`{"file_category":1,"file_name":"demo","size":"12.3 MB",` + paths + `}`,
+		`{"data":[{"fc":"1","cid":"12","pc":"sample",` + paths + `}]}`,
+		`{"data":{"sha":"abc","pid":12,"paths":null},` + paths + `}`,
+		`{"file_id":7,"data":{"paths":[],"path":[{"id":0},{"fid":12}]}}`,
+		`{"paths":[{"cid":0},{"id":12},{"fid":7,"pid":12}]}`,
+	} {
+		chain, err := response(t, body).CategoryAncestors(info, nil)
+		if err != nil || len(chain) != 2 || chain[0].CID != "0" || chain[1].CID != "12" {
+			t.Errorf("%s: %+v %v", body, chain, err)
+		}
+	}
+	for _, fields := range []string{
+		`"file_id":7,"fid":8`, `"file_name":"demo","n":"other"`, `"category_name":null`,
+		`"file_category":1,"fc":0`, `"pick_code":"sample","pc":"other"`, `"sha1":"abc","sha":"def"`,
+		`"cid":11`, `"parent_id":null`, `"parent_cid":13`, `"pid":"012"`,
+	} {
+		o := response(t, `{"name":"demo","data":{`+fields+`,`+paths+`}}`)
+		if _, err := o.CategoryAncestors(info, nil); !errors.Is(err, provider.ErrInvalidFileResponse) {
+			t.Errorf("未拒绝冲突 %s: %v", fields, err)
+		}
+	}
+	for _, body := range []string{
+		`{` + paths + `}`, `{"cid":12,"fc":1,` + paths + `}`, `{"file_id":8,"data":{"fid":7,` + paths + `}}`,
+		`{"name":"other"}`, `{"fid":7,"paths":[{"cid":12}]}`, `{"fid":7,"paths":[{"cid":0}]}`,
+		`{"fid":7,"paths":[{"cid":7}]}`, `{"fid":7,"paths":[{"cid":0},{"cid":7},{"cid":12}]}`,
+	} {
+		if _, err := response(t, body).CategoryAncestors(info, nil); !errors.Is(err, provider.ErrInvalidFileResponse) {
+			t.Errorf("无效印证 %s: %v", body, err)
+		}
+	}
+	for _, body := range []string{`{}`, `{"data":[]}`, `{"data":null}`, `{"data":{}}`} {
+		if _, err := response(t, body).CategoryAncestors(info, nil); !errors.Is(err, provider.ErrNotFound) {
+			t.Errorf("%s: %v", body, err)
+		}
+	}
+	for _, body := range []string{`{"state":true}`, `{"fid":7,"paths":[]}`, `{"fc":1,"paths":null}`} {
+		if chain, err := response(t, body).CategoryAncestors(info, nil); err != nil || chain != nil {
+			t.Errorf("%s: %v %v", body, chain, err)
+		}
+	}
+	dir := &provider.FileInfo{FileID: "7", IsDir: true, Name: "demo", ParentCID: "12"}
+	for _, fields := range []string{`"cid":7`, `"category_id":7`, `"category_name":"demo","sha1":"","pc":""`} {
+		if chain, err := response(t, `{"fc":0,"pid":12,`+fields+`,`+paths+`}`).CategoryAncestors(dir, nil); err != nil || len(chain) != 2 {
+			t.Errorf("%s: %v %v", fields, chain, err)
+		}
+	}
+	for _, fields := range []string{`"cid":12`, `"category_id":0`, `"fc":1`} {
+		if _, err := response(t, `{"name":"demo",`+fields+`,`+paths+`}`).CategoryAncestors(dir, nil); !errors.Is(err, provider.ErrInvalidFileResponse) {
+			t.Errorf("%s: %v", fields, err)
+		}
+	}
+}
+
+func TestDirPathAncestors(t *testing.T) {
+	body := `{"cid":12,"path":null,"paths":[{"cid":0,"pid":"0"},{"cid":10,"parent_cid":0},{"cid":12,"pid":10,"parent_id":10,"p_cid":88}]}`
+	chain, err := response(t, body).DirPathAncestors("7", "12", nil)
+	if err != nil || len(chain) != 3 || chain[1].CID != "10" {
+		t.Fatal(chain, err)
+	}
+	for _, body := range []string{
+		`{"cid":0}`, `{"cid":12,"category_id":0}`, `{"cid":null}`, `{"path":{}}`,
+		`{"path":[{"cid":0,"pid":1},{"cid":12}]}`, `{"path":[{"cid":12}]}`,
+		`{"path":[{"cid":0},{"cid":11}]}`, `{"path":[{"cid":0},{"cid":7},{"cid":12}]}`,
+		`{"path":[{"cid":0},{"cid":12},{"cid":7}]}`, `{"path":[{"cid":0},{"cid":12},{"cid":12}]}`,
+		`{"path":[{"cid":0},{"cid":10},{"cid":12,"pid":0}]}`, `{"path":[{"cid":0},{"cid":12,"pid":0,"parent_cid":9}]}`,
+		`{"path":[{"cid":0},{"cid":12,"id":10}]}`, `{"path":[{"cid":0},{"cid":12,"pid":null}]}`,
+		`{"path":[{"cid":0},{"cid":"01"},{"cid":12}]}`, `{"path":[{"cid":1},{"cid":0},{"cid":12}]}`,
+	} {
+		if _, err := response(t, body).DirPathAncestors("7", "12", nil); !errors.Is(err, provider.ErrInvalidFileResponse) {
+			t.Errorf("%s: %v", body, err)
+		}
+	}
+}

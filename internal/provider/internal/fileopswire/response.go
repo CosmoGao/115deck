@@ -98,11 +98,90 @@ func (o Object) single() (Object, error) {
 	return data, nil
 }
 
-func (o Object) FileInfo(ch provider.ChannelType, id string, category bool, mapError errorMapper) (*provider.FileInfo, error) {
-	op := "getFileInfo"
-	if category {
-		op = "getCategory"
+// 同一 ID 的别名一旦出现就必须有效且一致，缺失时返回空串。
+func (o Object) consistentID(keys ...string) (string, error) {
+	var id string
+	for _, key := range keys {
+		if _, ok := o[key]; !ok {
+			continue
+		}
+		value := o.text(key)
+		if !ValidID(value, true) || (id != "" && id != value) {
+			return "", provider.ErrInvalidFileResponse
+		}
+		id = value
 	}
+	return id, nil
+}
+
+// 空数组和 null 不能遮蔽后续路径。非法类型则必须中止。
+func detailPath(item, outer Object) ([]Object, error) {
+	for _, raw := range []json.RawMessage{item["paths"], item["path"], outer["path"], outer["paths"]} {
+		if raw == nil {
+			continue
+		}
+		var nodes []Object
+		if json.Unmarshal(raw, &nodes) != nil {
+			return nil, provider.ErrInvalidFileResponse
+		}
+		if len(nodes) > 0 {
+			return nodes, nil
+		}
+	}
+	return nil, nil
+}
+
+// 类型可缺省，但凡是目录节点，所有显式类型字段都必须表示目录。
+func (o Object) validDirectoryKind() bool {
+	for _, key := range []string{"file_category", "fc"} {
+		if _, ok := o[key]; ok && o.text(key) != "0" {
+			return false
+		}
+	}
+	return true
+}
+
+// 单独返回被剔除的自身节点，供调用方核实身份和目录类型。
+func parsePath(item, outer Object, selfID string, allowTrailingSelf bool) ([]provider.PathAncestor, Object, error) {
+	nodes, err := detailPath(item, outer)
+	if err != nil {
+		return nil, nil, err
+	}
+	chain := make([]provider.PathAncestor, 0, len(nodes))
+	seen := make(map[string]bool, len(nodes))
+	for i, node := range nodes {
+		cid, err := node.consistentID("file_id", "cid", "category_id", "id", "fid")
+		if err != nil || cid == "" || seen[cid] || (i > 0 && cid == "0") {
+			return nil, nil, provider.ErrInvalidFileResponse
+		}
+		// p_cid 不是父目录 ID。尾项为自身时也须先核对父子关系。
+		parent, err := node.consistentID("pid", "parent_id", "parent_cid")
+		expected := ""
+		if i > 0 {
+			expected = chain[i-1].CID
+		} else if cid == "0" {
+			expected = "0"
+		}
+		if err != nil || parent != "" && expected != "" && parent != expected {
+			return nil, nil, provider.ErrInvalidFileResponse
+		}
+		if cid == selfID {
+			if !allowTrailingSelf || i != len(nodes)-1 {
+				return nil, nil, provider.ErrInvalidFileResponse
+			}
+			return chain, node, nil
+		}
+		// 允许剔除的尾项可能是目标文件，只有保留的祖先必须为目录。
+		if !node.validDirectoryKind() {
+			return nil, nil, provider.ErrInvalidFileResponse
+		}
+		seen[cid] = true
+		chain = append(chain, provider.PathAncestor{CID: cid, Name: node.text("file_name", "name", "category_name", "n")})
+	}
+	return chain, nil, nil
+}
+
+func (o Object) checkedDetail(ch provider.ChannelType, op string, mapError errorMapper) (Object, error) {
 	if err := o.CheckStatus(ch, op, mapError); err != nil {
 		return nil, err
 	}
@@ -111,6 +190,18 @@ func (o Object) FileInfo(ch provider.ChannelType, id string, category bool, mapE
 		return nil, err
 	}
 	if err := item.CheckStatus(ch, op, mapError); err != nil {
+		return nil, err
+	}
+	return item, nil
+}
+
+func (o Object) FileInfo(ch provider.ChannelType, id string, category bool, mapError errorMapper) (*provider.FileInfo, error) {
+	op := "getFileInfo"
+	if category {
+		op = "getCategory"
+	}
+	item, err := o.checkedDetail(ch, op, mapError)
+	if err != nil {
 		return nil, err
 	}
 	fileID := item.text("file_id", "fid")
@@ -122,7 +213,7 @@ func (o Object) FileInfo(ch provider.ChannelType, id string, category bool, mapE
 	if fileID == "" && len(item) == 0 {
 		return nil, provider.ErrNotFound
 	}
-	if fileID != id || (ch == provider.ChannelOpenAPI && kind != "0" && kind != "1") || (category && kind == "1") {
+	if fileID != id || (ch == provider.ChannelOpenAPI && kind != "0" && kind != "1") || (ch == provider.ChannelCookie && isDir && !item.validDirectoryKind()) {
 		return nil, provider.ErrInvalidFileResponse
 	}
 	// Cookie 文件的 cid 也是父目录。目录的 cid 则代表自身，不能参与父目录校验。
@@ -130,16 +221,9 @@ func (o Object) FileInfo(ch provider.ChannelType, id string, category bool, mapE
 	if ch == provider.ChannelCookie && !isDir {
 		parentKeys = append(parentKeys, "cid")
 	}
-	var parent string
-	for _, key := range parentKeys {
-		if _, ok := item[key]; !ok {
-			continue
-		}
-		candidate := item.text(key)
-		if !ValidID(candidate, true) || (parent != "" && parent != candidate) {
-			return nil, provider.ErrInvalidFileResponse
-		}
-		parent = candidate
+	parent, err := item.consistentID(parentKeys...)
+	if err != nil {
+		return nil, err
 	}
 	name := item.text("file_name", "category_name", "name", "n")
 	if name == "" && id != "0" {
@@ -149,37 +233,10 @@ func (o Object) FileInfo(ch provider.ChannelType, id string, category bool, mapE
 	if !isDir && (err != nil || size < 0) {
 		return nil, provider.ErrInvalidFileResponse
 	}
-	chain := []provider.PathAncestor{}
-	paths := item["paths"]
-	if paths == nil {
-		paths = item["path"]
-	}
-	if paths == nil {
-		paths = o["path"]
-	}
-	if paths == nil {
-		paths = o["paths"]
-	}
-	if paths != nil {
-		var nodes []Object
-		if json.Unmarshal(paths, &nodes) != nil {
-			return nil, provider.ErrInvalidFileResponse
-		}
-		seen := map[string]bool{}
-		for i, n := range nodes {
-			cid := n.text("file_id", "cid", "category_id", "id", "fid")
-			if !ValidID(cid, true) || seen[cid] || (i > 0 && cid == "0") {
-				return nil, provider.ErrInvalidFileResponse
-			}
-			if cid == id {
-				if i != len(nodes)-1 {
-					return nil, provider.ErrInvalidFileResponse
-				}
-				break
-			}
-			seen[cid] = true
-			chain = append(chain, provider.PathAncestor{CID: cid, Name: n.text("file_name", "name", "category_name", "n")})
-		}
+	chain, self, err := parsePath(item, o, id, true)
+	// 回溯时目录自身也会拼入祖先链，不能因剔除尾项而漏掉文件标记。
+	if err != nil || isDir && !self.validDirectoryKind() {
+		return nil, provider.ErrInvalidFileResponse
 	}
 	if len(chain) > 0 {
 		last := chain[len(chain)-1].CID
@@ -198,6 +255,100 @@ func (o Object) FileInfo(ch provider.ChannelType, id string, category bool, mapE
 	}
 	return &provider.FileInfo{FileID: id, ParentCID: parent, Ancestors: chain, Name: name, IsDir: isDir, Size: size,
 		SHA1: sha, ChecksumAvailable: sha != "", PickCode: item.text("pick_code", "pc"), UpdatedAt: updated, ChannelUsed: ch}, nil
+}
+
+// categoryMatch 逐项核对已有详情。类型和父目录只能排除矛盾，不能独立证明身份。
+func (o Object) categoryMatch(info *provider.FileInfo) (bool, error) {
+	kind := "1"
+	idKeys := []string{"file_id", "fid"}
+	parentKeys := []string{"parent_id", "parent_cid", "pid"}
+	if info.IsDir {
+		kind = "0"
+		idKeys = append(idKeys, "cid", "category_id")
+	} else {
+		parentKeys = append(parentKeys, "cid")
+	}
+	matched := false
+	for _, field := range []struct {
+		keys     []string
+		want     string
+		identity bool
+	}{
+		{idKeys, info.FileID, true},
+		{[]string{"file_name", "category_name", "name", "n"}, info.Name, true},
+		{[]string{"pick_code", "pc"}, info.PickCode, true},
+		{[]string{"sha1", "sha"}, info.SHA1, true},
+		{[]string{"file_category", "fc"}, kind, false},
+		{parentKeys, info.ParentCID, false},
+	} {
+		if field.want == "" {
+			continue
+		}
+		for _, key := range field.keys {
+			if _, ok := o[key]; !ok {
+				continue
+			}
+			value := o.text(key)
+			if value != field.want && !((key == "sha1" || key == "sha") && strings.EqualFold(value, field.want)) {
+				return false, provider.ErrInvalidFileResponse
+			}
+			matched = matched || field.identity
+		}
+	}
+	return matched, nil
+}
+
+func completePath(chain []provider.PathAncestor, parentCID string) bool {
+	return len(chain) > 0 && chain[0].CID == "0" && chain[len(chain)-1].CID == parentCID
+}
+
+// CategoryAncestors 只从同一对象的补查结果提取祖先，不用展示用的 size 覆盖字节数。
+func (o Object) CategoryAncestors(info *provider.FileInfo, mapError errorMapper) ([]provider.PathAncestor, error) {
+	item, err := o.checkedDetail(provider.ChannelCookie, "getCategory", mapError)
+	if err != nil {
+		return nil, err
+	}
+	if len(item) == 0 {
+		return nil, provider.ErrNotFound
+	}
+	verified, err := item.categoryMatch(info)
+	if err != nil {
+		return nil, err
+	}
+	if _, nested := o["data"]; nested {
+		matched, err := o.categoryMatch(info)
+		if err != nil {
+			return nil, err
+		}
+		verified = verified || matched
+	}
+	chain, self, err := parsePath(item, o, info.FileID, true)
+	if err != nil || len(chain) == 0 && self == nil {
+		return nil, err
+	}
+	if (!verified && self == nil) || (info.IsDir && !self.validDirectoryKind()) || !completePath(chain, info.ParentCID) {
+		return nil, provider.ErrInvalidFileResponse
+	}
+	return chain, nil
+}
+
+// DirPathAncestors 只核对父目录的面包屑，列表数据不参与构造路径。
+func (o Object) DirPathAncestors(selfID, parentCID string, mapError errorMapper) ([]provider.PathAncestor, error) {
+	if err := o.CheckStatus(provider.ChannelCookie, "listDir", mapError); err != nil {
+		return nil, err
+	}
+	id, err := o.consistentID("cid", "category_id")
+	if err != nil || id != "" && id != parentCID {
+		return nil, provider.ErrInvalidFileResponse
+	}
+	chain, _, err := parsePath(nil, o, selfID, false)
+	if err != nil || len(chain) == 0 {
+		return nil, err
+	}
+	if !completePath(chain, parentCID) {
+		return nil, provider.ErrInvalidFileResponse
+	}
+	return chain, nil
 }
 
 type errorMapper func(string, int, int64, string) error

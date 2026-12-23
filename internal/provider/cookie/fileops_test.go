@@ -7,10 +7,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/CosmoGao/115deck/internal/provider"
+	"github.com/CosmoGao/115deck/internal/provider/internal/fileopshttp"
 	"github.com/CosmoGao/115deck/internal/risk"
 )
 
@@ -212,6 +216,142 @@ func TestFileOpsNestedRiskStopsDetailLookup(t *testing.T) {
 			info, err := router.GetFileInfo(t.Context(), "1")
 			if info != nil || !provider.IsCaptchaRequired(err) || !guard.State("demo").Paused {
 				t.Fatalf("info=%+v err=%v paused=%t", info, err, guard.State("demo").Paused)
+			}
+		})
+	}
+}
+
+func TestCookieAncestorLookup(t *testing.T) {
+	const (
+		file    = `{"state":true,"data":[{"fid":7,"cid":12,"n":"demo","s":24}]}`
+		missing = `{"state":false,"errno":430004}`
+		empty   = `{"state":true,"data":[]}`
+		noPath  = `{"name":"demo","file_category":1,"size":"24 B"}`
+		path    = `{"cid":12,"path":[{"cid":0},{"cid":10,"pid":0},{"cid":12,"pid":10}]}`
+		parent  = `{"cid":12,"pid":10,"n":"parent"}`
+		root    = `{"cid":10,"pid":0,"n":"root"}`
+	)
+	full := []string{"0", "10", "12"}
+	invalid := provider.ErrInvalidFileResponse
+	for _, tc := range []struct {
+		name   string
+		bodies []string
+		want   []string
+		err    error
+	}{
+		{"已有目录链", []string{`{"fid":7,"cid":12,"n":"demo","s":24,"path":[{"cid":0},{"cid":10},{"cid":12}]}`}, full, nil},
+		{"详情路径含文件", []string{`{"fid":7,"cid":12,"n":"demo","s":24,"path":[{"cid":0},{"cid":10,"fc":1},{"cid":12}]}`}, nil, invalid},
+		{"补查路径含文件", []string{file, `{"fid":7,"paths":[{"cid":0},{"cid":10,"file_category":"1"},{"cid":12}]}`}, nil, invalid},
+		{"面包屑父目录为文件", []string{file, empty, `{"cid":12,"path":[{"cid":0},{"cid":10},{"cid":12,"pid":10,"fc":"1"}]}`}, nil, invalid},
+		{"回溯前段含文件", []string{file, empty, empty, `{"cid":12,"pid":10,"n":"dir","paths":[{"cid":0},{"cid":10,"file_category":1}]}`}, nil, invalid},
+		{"回溯目录自身标为文件", []string{file, empty, empty, `{"cid":12,"pid":10,"n":"dir","paths":[{"cid":0},{"cid":10},{"cid":12,"fc":1}]}`}, nil, invalid},
+		{"补查目录自身标为文件", []string{`{"cid":7,"pid":12,"n":"dir"}`, `{"paths":[{"cid":0},{"cid":12},{"cid":7,"fc":1}]}`}, nil, invalid},
+		{"路径类型字段冲突", []string{file, `{"fid":7,"paths":[{"cid":0},{"cid":12,"file_category":0,"fc":1}]}`}, nil, invalid},
+		{"末尾为目标文件自身", []string{file, `{"paths":[{"cid":0},{"cid":10,"fc":0},{"cid":12,"file_category":"0"},{"fid":7,"pid":12,"fc":1}]}`}, full, nil},
+		{"目录详情无需重复查目录", []string{empty, `{"cid":7,"pid":12,"name":"demo"}`, path}, full, nil},
+		{"目录补查命中", []string{file, `{"file_name":"demo","file_category":1,"size":"24 B","paths":[{"cid":0},{"cid":10},{"cid":12}]}`}, full, nil},
+		{"目录查询拒绝非同一对象", []string{file, `{"name":"other"}`}, nil, invalid},
+		{"目录查询嵌套认证失效", []string{file, `{"data":[{"errno":99}]}`}, nil, provider.ErrAuthExpired},
+		{"目录查询缺失", []string{file, missing, path}, full, nil},
+		{"父目录回显不符", []string{file, noPath, `{"cid":0}`}, nil, invalid},
+		{"父目录缺失", []string{file, noPath, missing}, []string{}, nil},
+		{"祖先缺失", []string{file, noPath, empty, parent, empty, missing}, []string{}, nil},
+		{"逐级查到根", []string{file, noPath, empty, parent, root}, full, nil},
+		{"排序错误", []string{file, noPath, `{"state":false,"errNo":"20130827"}`, parent, root}, full, nil},
+		{"排序错误伴随风控", []string{file, noPath, `{"errNo":20130827,"code":911}`}, nil, provider.ErrCaptchaRequired},
+		{"排序错误伴随认证失效", []string{file, noPath, `{"errNo":20130827,"message":"not login"}`}, nil, provider.ErrAuthExpired},
+		{"祖先自带前段", []string{file, noPath, empty, `{"cid":12,"pid":10,"n":"dir","paths":[{"cid":0},{"cid":10}]}`}, full, nil},
+		{"祖先不以根开始", []string{file, noPath, empty, `{"cid":12,"pid":10,"n":"dir","paths":[{"cid":10}]}`}, nil, invalid},
+		{"祖先前段含源文件", []string{file, noPath, empty, `{"cid":12,"pid":10,"n":"dir","path":[{"cid":0},{"cid":7},{"cid":10}]}`}, nil, invalid},
+		{"祖先为文件", []string{file, noPath, empty, `{"fid":12,"cid":10,"n":"file","s":12}`}, nil, invalid},
+		{"祖先标明为文件", []string{file, noPath, empty, `{"fc":1,"cid":12,"pid":10,"n":"file","s":12}`}, nil, invalid},
+		{"回溯目录类型字段冲突", []string{file, noPath, empty, `{"cid":12,"pid":10,"n":"dir","file_category":0,"fc":1}`}, nil, invalid},
+		{"祖先ID错误", []string{file, noPath, empty, `{"cid":13,"pid":0,"n":"wrong"}`}, nil, invalid},
+		{"祖先ID非法", []string{file, noPath, empty, `{"cid":12,"pid":"01","n":"wrong"}`}, nil, invalid},
+		{"祖先循环", []string{file, noPath, empty, parent, `{"cid":10,"pid":12,"n":"loop"}`}, nil, invalid},
+		{"回到目标", []string{file, noPath, empty, `{"cid":12,"pid":7,"n":"loop"}`}, nil, invalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				i := int(calls.Add(1)) - 1
+				if i >= len(tc.bodies) {
+					t.Errorf("多余补查 %s", r.URL)
+					w.WriteHeader(500)
+					return
+				}
+				want := []string{"/files/get_info?file_id=7", "/category/get?cid=7",
+					"/files?aid=1&asc=0&cid=12&fc_mix=0&format=json&limit=1&o=user_ptime&offset=0&show_dir=1",
+					"/files/get_info?file_id=12", "/files/get_info?file_id=10", "/category/get?cid=10"}
+				if r.Method != "GET" || r.URL.String() != want[i] {
+					t.Errorf("请求 %d: %s %s", i, r.Method, r.URL)
+				}
+				fmt.Fprint(w, tc.bodies[i])
+			}))
+			defer srv.Close()
+			var waits, checks int
+			ctx := fileopshttp.WithGuard(t.Context(), func(context.Context) error {
+				waits++
+				return nil
+			}, func() error {
+				if checks != waits {
+					t.Errorf("发送前配额不符 %d/%d", waits, checks)
+				}
+				checks++
+				return nil
+			})
+			f, err := fileOpsClient(srv.URL).GetFileInfo(ctx, "7")
+			if !errors.Is(err, tc.err) || int(calls.Load()) != len(tc.bodies) || checks != len(tc.bodies) || waits != checks-1 {
+				t.Fatalf("结果=%+v 错误=%v 调用=%d 等待=%d 复查=%d", f, err, calls.Load(), waits, checks)
+			}
+			if err != nil {
+				if f != nil {
+					t.Fatal(f)
+				}
+				return
+			}
+			var got []string
+			for _, node := range f.Ancestors {
+				got = append(got, node.CID)
+			}
+			if f.Ancestors == nil || !slices.Equal(got, tc.want) || f.FileID != "7" || f.ParentCID != "12" {
+				t.Fatalf("详情错误 %+v", f)
+			}
+		})
+	}
+}
+
+func TestCookieAncestorDepth(t *testing.T) {
+	for _, depth := range []int{0, 128, 129} {
+		t.Run(strconv.Itoa(depth), func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.URL.Path != "/files/get_info" {
+					fmt.Fprint(w, `{"state":true,"data":[]}`)
+					return
+				}
+				id, _ := strconv.Atoi(r.URL.Query().Get("file_id"))
+				fmt.Fprintf(w, `{"cid":%d,"pid":%d,"n":"demo"}`, id, max(id-1, 0))
+			}))
+			defer srv.Close()
+			if depth == 0 {
+				f, err := fileOpsClient(srv.URL).GetFileInfo(t.Context(), "0")
+				if err != nil || len(f.Ancestors) != 0 || calls.Load() != 1 {
+					t.Fatal(f, err, calls.Load())
+				}
+				return
+			}
+			f, err := fileOpsClient(srv.URL).GetFileInfo(t.Context(), strconv.Itoa(depth+1))
+			if calls.Load() != 131 {
+				t.Fatal(calls.Load())
+			}
+			if depth == 129 {
+				if !errors.Is(err, provider.ErrInvalidFileResponse) {
+					t.Fatal(f, err)
+				}
+			} else if err != nil || len(f.Ancestors) != depth+1 || f.Ancestors[1].CID != "1" || f.Ancestors[depth].CID != "128" {
+				t.Fatal(f, err)
 			}
 		})
 	}
