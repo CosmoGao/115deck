@@ -66,7 +66,7 @@ func TestRecycleBinFailClosed(t *testing.T) {
 		`{"state":true,"data":{"1":{}}}`,
 		`{"state":true,"data":{"1":{"state":true,"errno":"bad"}}}`,
 	} {
-		if _, err := response(t, body).WriteResult("1", provider.ChannelOpenAPI, "revertRecycle", nil); !errors.Is(err, provider.ErrInvalidFileResponse) {
+		if _, err := response(t, body).WriteResult("1", "", provider.ChannelOpenAPI, "revertRecycle", nil); !errors.Is(err, provider.ErrInvalidFileResponse) {
 			t.Errorf("%s: %v", body, err)
 		}
 	}
@@ -95,12 +95,12 @@ func TestRecycleWarningsAreIndependent(t *testing.T) {
 		`{"state":true,"data":{"warn":0,"7":{"state":true,"warn":false,"warning":"1"}}}`,
 		`{"state":true,"data":{"7":{"state":true,"warn_code":null}}}`,
 	} {
-		if _, err := response(t, body).WriteResult("7", provider.ChannelCookie, "recycle", nil); !errors.Is(err, provider.ErrRecycleWarning) {
+		if _, err := response(t, body).WriteResult("7", "12", provider.ChannelCookie, "recycle", nil); !errors.Is(err, provider.ErrRecycleWarning) {
 			t.Errorf("%s: %v", body, err)
 		}
 	}
 	item := response(t, `{"state":true,"warn":false,"data":{"warning":0,"7":{"state":true,"warn_code":"0","rid":"55"}}}`)
-	if rid, err := item.WriteResult("7", provider.ChannelCookie, "recycle", nil); rid != "55" || err != nil {
+	if rid, err := item.WriteResult("7", "12", provider.ChannelCookie, "recycle", nil); rid != "55" || err != nil {
 		t.Fatalf("rid=%s err=%v", rid, err)
 	}
 }
@@ -230,7 +230,7 @@ func TestReceiptWriteAndBinConflicts(t *testing.T) {
 		`{"state":true,"errno":"","data":"","warning":1}`,
 		`{"state":true,"errno":"","data":{"7":{"state":true,"warn":1}}}`,
 	} {
-		if _, err := response(t, body).WriteResult("7", provider.ChannelCookie, "recycle", nil); !errors.Is(err, provider.ErrRecycleWarning) {
+		if _, err := response(t, body).WriteResult("7", "12", provider.ChannelCookie, "recycle", nil); !errors.Is(err, provider.ErrRecycleWarning) {
 			t.Fatal(err)
 		}
 	}
@@ -242,7 +242,7 @@ func TestReceiptWriteAndBinConflicts(t *testing.T) {
 		`{"state":true,"data":{"unknown":{"rid":"55"}}}`,
 		`{"state":true,"data":[null]}`,
 	} {
-		if _, err := response(t, body).WriteResult("7", provider.ChannelCookie, "recycle", nil); !errors.Is(err, provider.ErrInvalidFileResponse) {
+		if _, err := response(t, body).WriteResult("7", "12", provider.ChannelCookie, "recycle", nil); !errors.Is(err, provider.ErrInvalidFileResponse) {
 			t.Fatal(body, err)
 		}
 	}
@@ -255,6 +255,58 @@ func TestReceiptWriteAndBinConflicts(t *testing.T) {
 	} {
 		if _, err := response(t, body).RecycleBin(provider.ChannelCookie, Page(0, 1), nil); !errors.Is(err, provider.ErrInvalidFileResponse) {
 			t.Fatal(body, err)
+		}
+	}
+}
+
+func TestReceiptBinSingleSource(t *testing.T) {
+	const row = `{"id":9,"file_name":"same","n":"same","file_size":"0","size":0,"s":0}`
+	for _, channel := range []provider.ChannelType{provider.ChannelOpenAPI, provider.ChannelCookie} {
+		for _, payload := range []string{`"list":[` + row + `]`, `"data":{"0":` + row + `}`, `"data":{"list":[` + row + `]}`} {
+			body := `{"state":true,"rb_pass":0,"count":1,` + payload + `}`
+			bin, err := response(t, body).RecycleBin(channel, Page(0, 1), nil)
+			if err != nil || len(bin.Entries) != 1 || bin.Entries[0].Name != "same" || bin.Entries[0].Size != 0 {
+				t.Fatal(payload, bin, err)
+			}
+		}
+		for _, payload := range []string{
+			`"data":[` + row + `],"list":[]`,
+			`"data":{"list":[` + row + `],"data":[]}`,
+			`"data":{"0":` + row + `,"list":[` + row + `]}`,
+			`"0":` + row + `,"data":[` + row + `]`,
+			`"items":[` + row + `],"data":[` + row + `]`,
+			`"has_more":true,"list":[` + row + `]`,
+			`"data":[{"id":9,"file_size":1,"s":"2"}]`,
+			`"data":[{"id":9,"file_size":0,"size":null}]`,
+			`"data":[{"id":9,"file_size":0,"name":"a","n":"b"}]`,
+			`"data":[{"id":9,"file_size":0,"name":"a","name":"b"}]`,
+			`"data":[{"id":9,"file_size":0,"file_name":{},"name":"a"}]`,
+		} {
+			body := `{"state":true,"rb_pass":0,"count":1,` + payload + `}`
+			if bin, err := response(t, body).RecycleBin(channel, Page(0, 1), nil); bin != nil || !errors.Is(err, provider.ErrInvalidFileResponse) {
+				t.Fatal(payload, bin, err)
+			}
+		}
+	}
+}
+
+func TestReceiptWriteIdentity(t *testing.T) {
+	for _, channel := range []provider.ChannelType{provider.ChannelOpenAPI, provider.ChannelCookie} {
+		ok := response(t, `{"state":true,"parent_id":"12","data":{"pid":12,"7":{"fid":7,"cid":12,"tid":9}}}`)
+		if rid, err := ok.WriteResult("7", "12", channel, "recycle", nil); err != nil || rid != "9" {
+			t.Fatal(rid, err)
+		}
+		for _, body := range []string{
+			`{"state":true,"parent_id":10,"data":{"tid":9}}`,
+			`{"state":true,"data":[{"parent_cid":12,"pid":13,"rid":9}]}`,
+			`{"state":true,"data":{"7":{"cid":null,"rid":9}}}`,
+			`{"state":true,"data":{"state":true,"data":{"warning":1}}}`,
+			`{"state":true,"data":{"7":{"state":true,"items":[{"fid":8}]}}}`,
+			`{"state":true,"7":{"rid":9},"data":{"rid":9}}`,
+		} {
+			if rid, err := response(t, body).WriteResult("7", "12", channel, "recycle", nil); rid != "" || !errors.Is(err, provider.ErrInvalidFileResponse) {
+				t.Fatal(body, rid, err)
+			}
 		}
 	}
 }

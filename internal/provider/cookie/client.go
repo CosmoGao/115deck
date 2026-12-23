@@ -874,7 +874,7 @@ func (c *Client) doCookieJSON(ctx context.Context, op, method, endpoint string, 
 	}
 
 	// 详情的缺失码和回收回执均需结合完整对象判断，交给 fileopswire 逐层核验。
-	if op == "getFileInfo" || op == "getCategory" || op == "recycle" {
+	if op == "getFileInfo" || op == "getCategory" || op == "recycle" || op == "listRecycleBin" {
 		if json.Unmarshal(body, dst) != nil {
 			return provider.ErrInvalidFileResponse
 		}

@@ -170,7 +170,7 @@ func (c *Client) fileWrite(ctx context.Context, op, path, id string, form url.Va
 	if err != nil {
 		return "", err
 	}
-	return raw.WriteResult(id, provider.ChannelCookie, op, mapCookieBusinessError)
+	return raw.WriteResult(id, form.Get("pid"), provider.ChannelCookie, op, mapCookieBusinessError)
 }
 
 func (c *Client) Rename(ctx context.Context, fileID, newName string) (*provider.RenameResult, error) {

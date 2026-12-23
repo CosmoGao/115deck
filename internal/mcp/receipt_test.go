@@ -31,10 +31,17 @@ func TestReceiptHTTP(t *testing.T) {
 		{"empty-errno", provider.ChannelCookie, 200, `{"state":true,"errno":""}`, "recycled_pending_verification", "recycle_category_unconfirmed"},
 		{"empty-data", provider.ChannelCookie, 200, `{"state":true,"data":""}`, "recycled_pending_verification", "recycle_category_unconfirmed"},
 		{"lost", provider.ChannelCookie, 503, "", "recycle_requested", "recycle_category_unconfirmed"},
+		{"wrong-parent", provider.ChannelCookie, 200, `{"state":true,"data":{"21":{"pid":10,"rid":88}}}`, "recycle_requested", "recycle_write_invalid"},
+		{"hidden-item", provider.ChannelOpenAPI, 200, `{"state":true,"data":{"state":true,"data":[{"file_id":"99","warning":1}]}}`, "recycle_requested", "recycle_write_invalid"},
 		{"open", provider.ChannelOpenAPI, 200, `{"state":true,"data":{"tid":"88"}}`, "recycled_pending_verification", "recycle_detail_unconfirmed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var ready atomic.Bool
+			var conflict atomic.Value
+			if tc.reason == "recycle_write_invalid" {
+				// 即使后续所有读回都能匹配，也必须先拒绝异常写回执。
+				ready.Store(true)
+			}
 			var writes, lists, binReads atomic.Int32
 			var deleted atomic.Int64
 			sum := strings.Repeat("C", 40)
@@ -50,6 +57,7 @@ func TestReceiptHTTP(t *testing.T) {
 					fmt.Fprint(w, tc.ack)
 					return
 				}
+				fault, _ := conflict.Load().(string)
 				out := fields{"state": true}
 				switch r.URL.Path {
 				case "/files/get_info", "/open/folder/get_info":
@@ -60,6 +68,8 @@ func TestReceiptHTTP(t *testing.T) {
 						t.Error("意外查询")
 					} else if deleted.Load() == 0 {
 						out["data"] = fields{"file_id": "21", "file_category": 1, "file_name": "sample", "size_byte": 5, "sha1": sum, "parent_id": "11", "path": []fields{{"cid": 0}, {"cid": 10}, {"cid": 11}}}
+					} else if fault == "detail" {
+						out["data"], out["error"] = []fields{}, fields{"kind": "unknown"}
 					} else if tc.channel == provider.ChannelCookie {
 						out["errno"], out["data"] = "", []fields{}
 					} else if !ready.Load() {
@@ -68,7 +78,9 @@ func TestReceiptHTTP(t *testing.T) {
 						out = fields{"state": false, "code": 430004}
 					}
 				case "/category/get":
-					if !ready.Load() {
+					if fault == "category" {
+						out["data"], out["error_msg"] = []fields{}, "lookup failed"
+					} else if !ready.Load() {
 						out = fields{"count": 0, "folder_count": 0, "file_name": "", "file_category": 0, "paths": []fields{}}
 					} else {
 						out = fields{"state": false, "errno": 430004}
@@ -83,6 +95,14 @@ func TestReceiptHTTP(t *testing.T) {
 						rows = append(rows, fields{"id": "88", "cid": "11", "file_name": "sample", "file_size": 5, "sha1": sum, "dtime": stamp})
 					}
 					out["rb_pass"], out["data"], out["count"] = 0, rows, len(rows)
+					switch fault {
+					case "size":
+						rows[0]["s"] = 6
+					case "name":
+						rows[0]["n"] = "other"
+					case "list":
+						out["list"] = []fields{{"id": "87", "file_size": 5}}
+					}
 				default:
 					t.Error("意外读取")
 					w.WriteHeader(400)
@@ -127,6 +147,13 @@ func TestReceiptHTTP(t *testing.T) {
 				time.Sleep(5 * time.Millisecond)
 			}
 			i := p.Items[0]
+			if tc.reason == "recycle_write_invalid" {
+				if i.Status != "needs_manual" || i.ReasonCode != tc.reason || i.StepState != tc.step || i.RecycleItemID != "" ||
+					i.RecoveryHint == nil || i.RecoveryHint.RevertEndpoint != "" || i.RecoveryHint.Instructions == "" || writes.Load() != 1 {
+					t.Fatal("异常回执未保留人工核对途径", i)
+				}
+				return
+			}
 			if i.Status != "failed" || i.StepState != tc.step || i.ReasonCode != tc.reason || i.RecoveryHint == nil || i.RecoveryHint.RevertEndpoint != "" || i.RecycleItemID != "" ||
 				(i.RecoveryHint.WriteReasonCode == "recycle_write_server_error") != (tc.status == 503) {
 				t.Fatal(p.Status, i)
@@ -138,6 +165,39 @@ func TestReceiptHTTP(t *testing.T) {
 				t.Fatal(denied)
 			}
 			ready.Store(true)
+			// 对同一断点逐一引入冲突，验证两种模式都保留完整原计划，恢复正常后仍可补齐。
+			for _, fault := range []string{"detail", "category", "name", "size", "list"} {
+				if fault == "category" && tc.channel != provider.ChannelCookie {
+					continue
+				}
+				conflict.Store(fault)
+				for _, mode := range []string{"check", "apply"} {
+					args := fields{"plan_id": p.ID, "mode": mode}
+					if fault == "detail" || fault == "category" {
+						var res fileops.ReceiptResult
+						e.tool(t, "HTTP", receiptTool, args, &res)
+						if res.CanApply || res.Applied || string(res.ReasonCode) != "recycle_"+fault+"_unconfirmed" {
+							t.Fatal(fault, mode, res)
+						}
+					} else {
+						var res struct {
+							Error struct {
+								Code string `json:"code"`
+							} `json:"error"`
+						}
+						e.checkTool(t, "HTTP", receiptTool, args, &res, true)
+						if res.Error.Code != string(fileops.ErrRecoverability) {
+							t.Fatal(fault, mode, res)
+						}
+					}
+					cur, err := env.Ops.GetPlan(ctx, p.ID)
+					if err != nil || !reflect.DeepEqual(cur, p) || writes.Load() != 1 {
+						t.Fatal("冲突补查改变计划或追加云写入", fault, mode, err)
+					}
+				}
+			}
+			conflict.Store("")
+			before = binReads.Load()
 			var check fileops.ReceiptResult
 			e.rest(t, planPath+"/"+p.ID+"/recycle-receipt", fields{"mode": "check"}, 200, &check)
 			got, err := env.Ops.GetPlan(ctx, p.ID)
