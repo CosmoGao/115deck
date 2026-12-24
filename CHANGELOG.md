@@ -6,6 +6,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-24
+
+### Fixed
+
+- **Cookie recycle verification.** A generic `invalid_file_response` could hide which step failed. 115Deck now keeps separate redacted reason codes for the move-to-bin receipt, the original file lookup by ID and the Cookie folder lookup for that same ID. A later lookup failure no longer overwrites the move error in `recovery_hint.write_reason_code`.
+- **Missing files.** A lookup establishes absence only when it returns an empty list on success or a recognized missing-item code, with no conflicting evidence. The Cookie channel also checks the same ID as a folder. 115Deck rejects statistics without an identifier, conflicting or incorrect IDs, parse errors, warnings, authentication failures and risk-control responses as proof of recycling.
+
+### Added
+
+- **Check a missing receipt on the original plan** with `POST /api/v1/modules/fileops/plans/{id}/recycle-receipt` or the MCP tool `deck_verify_cloud_recycle_receipt`. This works for confirmed, single-item recycle plans that failed or were interrupted, including older `recycle_requested` and `recycled_pending_verification` checkpoints.
+- As the original caller with recycle permission, start with read-only `mode=check`. Use `mode=apply` **only if `can_apply=true`**. It repeats verification and saves `recycle_item_id` and `recovery_hint.revert_endpoint` in one local transaction. Look for `applied=true` to confirm success. Neither mode writes to the drive, queues a batch or restores a file. Restoration requires separate confirmation.
+- Both modes recheck access to the original parent folder, confirm the original ID is absent and check `rb_pass` locks on the bin and individual entries. Exactly one new entry must match the original parent, name, size, request time window and SHA-1 when present in the preview. After excluding that entry, 115Deck compares the digest of all remaining recycle-bin IDs with the pre-write snapshot. Later recycling can change the digest and block verification. If evidence is insufficient, keep the checkpoint and check the official 115 client before retention expires. Avoid probing with a general retry.
+
+This patch leaves the frontend unchanged. Integration tests used simulated upstreams and temporary databases. **Cloud file operations on live 115 accounts remain unverified.**
+
+### Upgrading from v0.4.3, v0.4.2 or v0.4.1
+
+All three upgrade paths preserve schema 4, existing checkpoints and configuration. There are no migrations, new dependencies, expanded permissions or changes to feature defaults. Both public Compose templates keep `DECK_ENABLE_CLOUD_FILEOPS` off by default.
+
+1. **Stop 115Deck and make a cold backup of the entire `/data` volume.** Include hidden files, the generated `.master.key` if present and any SQLite WAL/SHM files. Verify the backup. Securely save the original image digest, configuration and any external `DECK_MASTER_KEY`.
+2. Change only `image` to the published v0.4.4 multi-architecture reference pinned by its immutable digest. Keep the existing settings, including `DECK_ENABLE_CLOUD_FILEOPS`, the `/data` volume, read-only source mounts (`:ro`) and any separate download volume.
+3. Restart and verify that `GET /api/v1/health` reports `version=0.4.4` and `db.schema_version=4`. To inspect an old single-item checkpoint without writing to the drive, start with `mode=check` on the original plan.
+4. **To roll back**, stop 115Deck, set aside the upgraded data and restore the complete cold backup into an empty data directory. Restore the original configuration, matching master key and previous image digest. Restart and verify the original version and schema 4. Review key permissions and revocations before reconnecting clients. Restoring local data cannot undo cloud operations.
+
 ## [0.4.3] - 2026-12-23
 
 ### Fixed
@@ -180,7 +204,8 @@ Initial **v0.1 MVP** release of **115Deck**, a self-hosted, single-container (`A
 - Bilingual documentation (`README.md` and `README.zh-CN.md`), architecture design (`docs/design.md`), API contract (`docs/api.md`), protocol spike report (`docs/protocol-spike.md`), and complete third-party dependency license inventory (`THIRD_PARTY_NOTICES.md`).
 - Hardened CI & local verification scripts: `scripts/check-licenses.sh` (D1 permissive license whitelist + `node_modules` `LICENSE` text inspection + `THIRD_PARTY_NOTICES.md` sync check), `scripts/check-hygiene.sh` (public repository hygiene & secret scan), and `scripts/smoke-e2e.sh` (end-to-end cold-start smoke test used in GitHub Actions multi-arch Docker CI).
 
-[Unreleased]: https://github.com/CosmoGao/115deck/compare/v0.4.3...HEAD
+[Unreleased]: https://github.com/CosmoGao/115deck/compare/v0.4.4...HEAD
+[0.4.4]: https://github.com/CosmoGao/115deck/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/CosmoGao/115deck/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/CosmoGao/115deck/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/CosmoGao/115deck/compare/v0.4.0...v0.4.1

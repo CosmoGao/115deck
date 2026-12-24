@@ -80,13 +80,17 @@
 
 文件或目录详情缺少路径时，Cookie 通道会通过只读请求实时补查父目录。若仍无法核实目录归属，整理和回收预览会继续拒绝该项。`115deck mcp` 的 stdio 桥接每帧默认等待 60 秒，避免预览在限流等待期间被 CLI 的 30 秒默认超时提前中断。
 
+### v0.4.4 修复 Cookie 通道回收核验，支持补查回执
+
+Cookie 通道分别保留移入回执、按 ID 查询原文件和补查同 ID 目录的脱敏原因码。只有明确的未命中响应才能证明原文件不存在。单项回收计划若在记录回执前中断，可用原身份[在原计划上补查](docs/api.md#已有计划的安全补查)，核验通过后在本地补齐回执。两步均不写云端、不进入批次执行队列，也不会自动还原文件。
+
 ---
 
 ## 快速上手（Docker Compose）
 
-**已有实例请先停服并[冷备份整个 `/data` 卷](#升级)。** 从 v0.4.2、v0.4.1 或 v0.4.0 升级时仍使用 schema 4。请保留现有配置和挂载，仅替换镜像引用。
+**已有实例请先停服并[冷备份整个 `/data` 卷](#升级)。** 从 v0.4.3、v0.4.2、v0.4.1 或 v0.4.0 升级时仍使用 schema 4。请保留现有配置和挂载，仅替换镜像引用。
 
-两份公开 Compose 模板默认使用 `latest`，云端文件管理默认关闭。下方新装示例使用 `v0.4.3` 标签。待 v0.4.3 正式发布后，升级时请从 [GitHub Releases](https://github.com/CosmoGao/115deck/releases) 对应的发布说明中复制 **Pinned multi-arch image** 一项的完整镜像引用，其中包含不可变摘要。
+两份公开 Compose 模板默认使用 `latest`，云端文件管理默认关闭。下方新装示例使用 `v0.4.4` 标签。待 v0.4.4 正式发布后，升级时请从 [GitHub Releases](https://github.com/CosmoGao/115deck/releases) 对应的发布说明中复制 **Pinned multi-arch image** 一项的完整镜像引用，其中包含不可变摘要。
 
 1. 在宿主机准备持久化数据目录与只读同步源目录，并赋予非 root 运行用户（`10001:10001`）对 `/data` 的写权限：
 
@@ -100,7 +104,7 @@ chown -R 10001:10001 ./data
 ```yaml
 services:
   115deck:
-    image: ghcr.io/cosmogao/115deck:v0.4.3
+    image: ghcr.io/cosmogao/115deck:v0.4.4
     container_name: 115deck
     restart: unless-stopped
     stop_grace_period: 20s
@@ -283,7 +287,7 @@ Streamable HTTP 客户端可直接配置下列地址与请求头。跨主机请�
 
 ## 云端整理（v0.4）
 
-[云端整理模块](docs/design-v0.4.md)在 WebUI、REST API、CLI 与 MCP 中使用相同的权限规则。集成测试通过模拟上游覆盖 OpenAPI 与 Cookie 两个通道，**尚未在真实 115 网盘验证云端文件操作**。
+[云端整理模块](docs/design-v0.4.md)在 WebUI、REST API、CLI 与 MCP 中使用相同的权限规则。集成测试使用临时数据库和模拟上游，覆盖 OpenAPI 与 Cookie 两个通道，**尚未在真实 115 网盘验证云端文件操作**。
 
 ### 按需开启四层授权
 
@@ -334,9 +338,9 @@ Cookie 通道可能需要逐级核实目录归属，每次补查都计入账号�
 
 ---
 
-## v0.4.3 停服冷备份、升级与回退
+## v0.4.4 停服冷备份、升级与回退
 
-- **从 v0.4.2、v0.4.1 或 v0.4.0 升级**时，数据库保持 schema 4，无新增迁移，不增加权限，也不改变默认开关。已有密钥的权限、账号和目录绑定保持不变。从 v0.4.1 或 v0.4.0 直接升级也包含 v0.4.2 的选择器对齐修复。
+- **从 v0.4.3、v0.4.2、v0.4.1 或 v0.4.0 升级**时，数据库保持 schema 4，保留已有断点。无新增迁移或依赖，不扩大权限，也不改变默认开关。已有密钥的权限、账号和目录绑定保持不变。
 - **从 v0.3 或更早版本升级**。启动时按序补齐缺失的迁移。即使云端整理关闭，`004_v04_fileops.sql` 仍会将 schema 3 升级到 4。账号、加密凭据、同步任务、比对、下载、离线历史与 API Key 均保留。数据库仅支持前向迁移。
 
 ### `/data` 目录关键文件清单
@@ -358,7 +362,7 @@ tar -cpzf "$backup" -C ./data .
 tar -dzf "$backup" -C ./data
 ```
 
-在现有 Compose 配置中仅修改 `image`，使用正式发布的多架构镜像摘要固定 v0.4.3（`ghcr.io/cosmogao/115deck:v0.4.3@sha256:<digest>`）。保留原来的网络、环境变量（包括 `DECK_ENABLE_CLOUD_FILEOPS` 原设置）、`/data` 卷、所有只读源挂载（`:ro`）和已配置的独立下载卷。两份公开模板均默认关闭云端文件管理，请勿用模板覆盖现有配置。
+在现有 Compose 配置中仅修改 `image`，使用正式发布的多架构镜像不可变摘要固定 v0.4.4（`ghcr.io/cosmogao/115deck:v0.4.4@sha256:<digest>`）。保留原来的主密钥、网络、环境变量（包括 `DECK_ENABLE_CLOUD_FILEOPS` 原设置）、`/data` 卷、所有只读源挂载（`:ro`）和已配置的独立下载卷。两份公开模板均默认关闭云端文件管理，请勿用模板覆盖现有配置。
 
 ```bash
 docker compose config -q
@@ -368,9 +372,13 @@ docker compose exec -T 115deck /usr/local/bin/115deck healthcheck
 curl -fsS http://127.0.0.1:8115/api/v1/health
 ```
 
-确认健康接口返回 `status=ok`、`version=0.4.3`、`db.schema_version=4`、`db.journal_mode=wal` 和 `lock.held=true`。登录后核对 `GET /api/v1/capabilities` 返回的 `fileops_enabled` 与原配置一致（默认 `false`）。核对账号、同步任务、比对、下载、离线历史和密钥权限后再恢复调度。
+确认健康接口返回 `status=ok`、`version=0.4.4`、`db.schema_version=4`、`db.journal_mode=wal` 和 `lock.held=true`。登录后核对 `GET /api/v1/capabilities` 返回的 `fileops_enabled` 与原配置一致（默认 `false`）。核对账号、同步任务、比对、下载、离线历史和密钥权限后再恢复调度。
 
-若已使用 Cookie 通道管理云端文件，请复核文件和目录详情中的路径，并在已有授权范围内复测整理或回收预览。**复测止于预览，请勿确认执行任何云端变更。**
+**如果旧版单项回收计划缺少回执**，先核对原计划是否已确认执行、状态为 `failed` 或 `interrupted`，且保留 `recycle_requested` 或 `recycled_pending_verification` 断点。
+
+1. 用仍有回收权限的原管理员身份或原密钥，通过[补查接口或 MCP 工具](docs/api.md#已有计划的安全补查)对原计划执行只读检查 `mode=check`。
+2. 仅在 `can_apply=true` 时用 `mode=apply` 重新核验。确认返回 `applied=true` 后，重读原计划，核对 `recycle_item_id` 和 `recovery_hint.revert_endpoint`。两步均不写云端，还原须另行确认。
+3. 核验未通过时保留原断点。即使只有一个候选项，后续回收也可能改变剔除该项后的全量 ID 摘要。请在保留期内通过 115 官方客户端核对，避免重复移入或用通用重试试探。
 
 ### 确定性回退
 
@@ -398,7 +406,7 @@ docker compose exec -T 115deck /usr/local/bin/115deck healthcheck
 curl -fsS http://127.0.0.1:8115/api/v1/health
 ```
 
-核对原版本、原 schema 和历史任务。回退至 v0.4.2、v0.4.1 或 v0.4.0 时，健康接口应返回对应的原版本和 `db.schema_version=4`。恢复客户端访问前，复核密钥权限和吊销状态，必要时重新吊销密钥。单独保留 `/downloads` 卷，回退不会撤销已提交的云端任务或已执行的云端文件操作。如升级后滚动令牌已刷新，需重新授权对应账号。
+核对原版本、原 schema 和历史任务。回退至 v0.4.3、v0.4.2、v0.4.1 或 v0.4.0 时，健康接口应返回对应的原版本和 `db.schema_version=4`。恢复客户端访问前，复核密钥权限和吊销状态，必要时重新吊销密钥。单独保留 `/downloads` 卷，回退不会撤销已提交的云端任务或已执行的云端文件操作。如升级后滚动令牌已刷新，需重新授权对应账号。
 
 ---
 
