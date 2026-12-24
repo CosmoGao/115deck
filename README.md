@@ -468,6 +468,7 @@ done
 - [Protocol Spike Report — v0.1 (ZH)](docs/protocol-spike.md) — 115 OpenAPI vs. independent Cookie protocol verification and dependency rationale.
 - [Protocol Spike Report — v0.2 Tree Snapshot (ZH)](docs/protocol-spike-v0.2.md) — `ListDir` pagination limits (`<= 1150`), native `export_dir` constraints, and dual-strategy fallback design.
 - [Changelog](CHANGELOG.md) — Release notes and version comparisons.
+- [v0.4.4 release verification (ZH)](docs/releases/v0.4.4.md) — Pinned image digest, Linux checksums, Cookie recycle verification, and receipt checks on v0.4.3 plans via REST and MCP.
 - [v0.4.3 release verification (ZH)](docs/releases/v0.4.3.md) — Pinned image digest, Linux checksums, Cookie folder path lookups, MCP stdio timeouts, and upgrade and rollback tests.
 - [v0.4.2 release verification (ZH)](docs/releases/v0.4.2.md) — Pinned image digest, Linux checksums, folder and file picker alignment, and upgrade and rollback tests.
 - [v0.4.1 release verification (ZH)](docs/releases/v0.4.1.md) — Pinned image digest, Linux checksums, API key permissions, and upgrade and rollback tests.
