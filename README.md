@@ -80,13 +80,17 @@ The remote folder picker and the single-file download picker now left-align fold
 
 When a file or folder response omits its path, the Cookie channel now checks parent folders live using read-only requests. Organize and recycle previews still block items whose folder access cannot be verified. The `115deck mcp` stdio bridge now allows 60 seconds per frame by default, so the CLI's 30-second timeout no longer cuts short rate-limited previews.
 
+### v0.4.4 — Cookie recycle verification and missing receipts
+
+The Cookie channel now keeps separate redacted reason codes for the move-to-bin receipt, the file lookup and the folder lookup by the same ID. Ambiguous responses cannot confirm that the file is missing. If a single-item recycle plan stopped before recording its receipt, the original caller can [check the plan](docs/api.md#已有计划的安全补查) and save a verified receipt locally. Neither step writes to the drive, queues a batch or restores the file.
+
 ---
 
 ## Quick Start (Docker Compose)
 
-**Before upgrading an existing instance**, stop 115Deck and [make a cold backup of the entire `/data` volume](#upgrade). Upgrades from v0.4.2, v0.4.1 or v0.4.0 keep schema 4. Keep your configuration and mounts and replace only the image reference.
+**Before upgrading an existing instance**, stop 115Deck and [make a cold backup of the entire `/data` volume](#upgrade). Upgrades from v0.4.3, v0.4.2, v0.4.1 or v0.4.0 keep schema 4. Keep your configuration and mounts and replace only the image reference.
 
-Both public Compose templates default to `latest` with cloud file management disabled. The example below uses the `v0.4.3` tag for a new installation. Once v0.4.3 is published, use the **Pinned multi-arch image** reference from its [GitHub Releases](https://github.com/CosmoGao/115deck/releases) entry for upgrades. It includes the immutable image digest.
+Both public Compose templates default to `latest` with cloud file management disabled. The example below uses the `v0.4.4` tag for a new installation. Once v0.4.4 is published, use the **Pinned multi-arch image** reference from its [GitHub Releases](https://github.com/CosmoGao/115deck/releases) entry for upgrades. It includes the immutable image digest.
 
 1. Prepare persistent `/data` storage and a read-only source directory on the host:
 
@@ -100,7 +104,7 @@ chown -R 10001:10001 ./data
 ```yaml
 services:
   115deck:
-    image: ghcr.io/cosmogao/115deck:v0.4.3
+    image: ghcr.io/cosmogao/115deck:v0.4.4
     container_name: 115deck
     restart: unless-stopped
     stop_grace_period: 20s
@@ -283,7 +287,7 @@ Both transports enforce the same policy. After `initialize`, check `tools/list`.
 
 ## Cloud file management (v0.4)
 
-The [file management module](docs/design-v0.4.md) uses the same permissions in the WebUI, REST API, CLI and MCP. Integration tests simulated both OpenAPI and Cookie operations. **Cloud file operations on live 115 accounts remain unverified.**
+The [file management module](docs/design-v0.4.md) uses the same permissions in the WebUI, REST API, CLI and MCP. Integration tests used temporary databases and simulated upstreams for both OpenAPI and Cookie. **Cloud file operations on live 115 accounts remain unverified.**
 
 ### Enable only the access you need
 
@@ -334,9 +338,9 @@ Read every page with `deck_get_fileops_plan` until `has_more=false`. After appro
 
 ---
 
-## v0.4.3 cold backup, upgrade and rollback
+## v0.4.4 cold backup, upgrade and rollback
 
-- **Upgrades from v0.4.2, v0.4.1 or v0.4.0** keep schema 4 and require no migration. The upgrade grants no new permissions and preserves all feature switch defaults. Existing API keys retain their scopes, account bindings and authorized folders. Upgrades from v0.4.1 or v0.4.0 also include the v0.4.2 picker alignment fix.
+- **Upgrades from v0.4.3, v0.4.2, v0.4.1 or v0.4.0** keep schema 4 and existing checkpoints. There are no migrations, new dependencies, expanded permissions or changes to feature defaults. Existing API keys retain their scopes, account bindings and authorized folders.
 - **From v0.3 or earlier**. Startup applies missing migrations in order. Even with file management disabled, `004_v04_fileops.sql` migrates schema 3 to 4. It retains accounts, encrypted credentials, jobs, comparisons, downloads, offline history and API keys. Migrations are forward-only.
 
 ### Critical Files Inside `/data`
@@ -358,7 +362,7 @@ tar -cpzf "$backup" -C ./data .
 tar -dzf "$backup" -C ./data
 ```
 
-In your existing Compose configuration, change only `image` to the v0.4.3 reference pinned by its published multi-architecture digest (`ghcr.io/cosmogao/115deck:v0.4.3@sha256:<digest>`). Preserve the network, environment (including the current `DECK_ENABLE_CLOUD_FILEOPS` setting), `/data` volume, read-only sources (`:ro`) and any separate download volume. Both public templates disable cloud file management by default. Do not overwrite your configuration with a template.
+In your existing Compose configuration, change only `image` to the v0.4.4 reference pinned by its published multi-architecture digest (`ghcr.io/cosmogao/115deck:v0.4.4@sha256:<digest>`). Keep the same master key, network, environment (including the current `DECK_ENABLE_CLOUD_FILEOPS` setting), `/data` volume, read-only sources (`:ro`) and any separate download volume. Both public templates disable cloud file management by default. Do not overwrite your configuration with a template.
 
 ```bash
 docker compose config -q
@@ -368,9 +372,13 @@ docker compose exec -T 115deck /usr/local/bin/115deck healthcheck
 curl -fsS http://127.0.0.1:8115/api/v1/health
 ```
 
-Check that health reports `status=ok`, `version=0.4.3`, `db.schema_version=4`, `db.journal_mode=wal` and `lock.held=true`. Sign in and verify that `fileops_enabled` in `GET /api/v1/capabilities` matches your original setting (default `false`). Check accounts, sync jobs, comparisons, downloads, offline history and key scopes before resuming schedules.
+Check that health reports `status=ok`, `version=0.4.4`, `db.schema_version=4`, `db.journal_mode=wal` and `lock.held=true`. Sign in and verify that `fileops_enabled` in `GET /api/v1/capabilities` matches your original setting (default `false`). Check accounts, sync jobs, comparisons, downloads, offline history and key scopes before resuming schedules.
 
-If you already use the Cookie channel for file management, recheck file and folder paths and preview permitted organize or recycle actions. **Stop at the preview.** Do not confirm any cloud changes during verification.
+**If an old single-item recycle plan lacks a receipt**, check for a `recycle_requested` or `recycled_pending_verification` checkpoint on a confirmed plan marked `failed` or `interrupted`.
+
+1. As the original caller with recycle permission, use [the receipt endpoint or MCP tool](docs/api.md#已有计划的安全补查) on that plan with read-only `mode=check`.
+2. Use `mode=apply` to recheck the evidence only if `can_apply=true`. Confirm `applied=true` and reopen the plan to verify `recycle_item_id` and `recovery_hint.revert_endpoint`. Both modes leave the drive unchanged. Restoration requires separate confirmation.
+3. If verification fails, keep the checkpoint. Later recycling can change the digest of all other recycle-bin IDs even when one entry matches. Check the official 115 client before retention expires. Do not recycle the file again or use a general retry to probe the result.
 
 ### Deterministic rollback
 
@@ -398,7 +406,7 @@ docker compose exec -T 115deck /usr/local/bin/115deck healthcheck
 curl -fsS http://127.0.0.1:8115/api/v1/health
 ```
 
-Verify the original version, schema and job history. For v0.4.2, v0.4.1 or v0.4.0, health must report the restored version and `db.schema_version=4`. Before reconnecting clients, review key permissions and repeat any necessary revocations. Keep `/downloads` separate. Rolling back cannot undo remote submissions or cloud file changes. If tokens rotated after the backup, reauthorize affected accounts.
+Verify the original version, schema and job history. For v0.4.3, v0.4.2, v0.4.1 or v0.4.0, health must report the restored version and `db.schema_version=4`. Before reconnecting clients, review key permissions and revocation status. Revoke keys again if needed. Keep `/downloads` separate. Rolling back cannot undo remote submissions or cloud file changes. If tokens rotated after the backup, reauthorize affected accounts.
 
 ---
 
